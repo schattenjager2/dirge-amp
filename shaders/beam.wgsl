@@ -5,7 +5,7 @@
 // consecutive segments join seamlessly with no bright dots at the joints.
 
 struct BeamU {
-    params: vec4<f32>, // x: texture size (px), y: spot sigma (px), z: gain
+    params: vec4<f32>, // x: target width (px), y: spot sigma (px), z: gain, w: target height (px)
 };
 @group(0) @binding(0) var<uniform> u: BeamU;
 
@@ -24,7 +24,6 @@ fn vs_beam(
     @location(1) b: vec2<f32>,
     @location(2) e: f32,
 ) -> VOut {
-    let size = u.params.x;
     let r = 4.0 * u.params.y + 1.0;
     let d = b - a;
     let len = length(d);
@@ -40,7 +39,7 @@ fn vs_beam(
     let c = corners[vi];
     let p = a + dir * mix(-r, len + r, c.x) + nrm * (c.y * r);
     var o: VOut;
-    o.pos = vec4<f32>(p.x / size * 2.0 - 1.0, 1.0 - p.y / size * 2.0, 0.0, 1.0);
+    o.pos = vec4<f32>(p.x / u.params.x * 2.0 - 1.0, 1.0 - p.y / u.params.w * 2.0, 0.0, 1.0);
     o.p = p;
     o.a = a;
     o.b = b;

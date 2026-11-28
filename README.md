@@ -26,6 +26,10 @@ is supersampled and the look doesn't change with window size.
 | w | right panel: spectrum / waveform scope |
 | b | scope timebase 5 / 10 / 20 / 50 / 100 ms across the screen |
 | r | scope trigger: free-run / triggered |
+| a | acquisition: sample / average / envelope |
+| A | average / envelope depth: 4 / 16 / 64 / 256 sweeps |
+| m | scope lanes: L/R or mid/side |
+| c | scope CRT phosphor: physical beam with persistence (uses `p`) |
 | up / down | beam brightness |
 | z | zoom 1x / 2x / 4x (both scopes) |
 | p | persistence 15 / 35 / 100 / 300 ms |
@@ -58,9 +62,15 @@ error is reported in the terminal and the last working version stays on screen.
 - Waveform scope: lane centers are zero, outer lines full scale, inner -6 dBFS.
   Triggered mode locks to the steepest rising zero crossing of the low-passed
   mid signal within the previous 30 ms.
+- Acquisition modes follow digital storage scopes. Average is a cumulative
+  mean for the first N sweeps, then a running mean over N; it only resolves
+  structure when sweeps are trigger-locked (in free-run it smears, as on real
+  hardware). Envelope captures extremes instantly and relaxes over N sweeps.
+- Mid/side lanes: mid = (L+R)/2, side = (L-R)/2, same full-scale lines.
 - Playback runs at the file's native sample rate when the device allows it.
 
 ## Env vars
 
 - `DIRGE_STATS=1` prints fps and analysis cost every 2 s
+- `DIRGE_KEYS="w r a"` presses those keys at startup (scripted testing)
 - `DIRGE_MUTE=1` plays silently (the clock still runs), useful for testing

@@ -1,18 +1,20 @@
-// Dual-trace oscilloscope: left channel in the upper lane, right in the lower.
+// Dual-trace oscilloscope: upper lane L (or mid), lower lane R (or side).
 // Each lane's center line is zero; the outer lines are digital full scale.
 
 struct WaveU {
     rect: vec4<f32>, // panel in canvas px
     p: vec4<f32>,    // x: point count, y: gain, z: grid on, w: line width (px)
-    q: vec4<f32>,
+    q: vec4<f32>,    // x: headroom, y: envelope on, z: phosphor on, w: exposure
 };
 @group(0) @binding(0) var<uniform> u: WaveU;
-@group(0) @binding(1) var<storage, read> pts: array<vec2<f32>>;
+// Per point and lane (index = point * 2 + lane): (trace, env low, env high, 0).
+@group(0) @binding(1) var<storage, read> pts: array<vec4<f32>>;
+// Phosphor accumulation, in canvas pixels.
+@group(0) @binding(2) var phosphor: texture_2d<f32>;
 
 const TINT = vec3<f32>(0.55, 0.85, 1.0);
 const GRID = vec3<f32>(0.60, 0.67, 0.75);
 const PANEL = vec3<f32>(0.006, 0.0075, 0.010);
-const HEADROOM = 0.88; // full scale as a fraction of the lane half-height
 
 @vertex
 fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
@@ -31,11 +33,9 @@ fn seg_dist(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     return length(p - (a + ab * t));
 }
 
-fn point(i: i32, ch: i32, x0: f32, dx: f32, yc: f32, amp: f32) -> vec2<f32> {
+fn data(i: i32, lane: i32) -> vec4<f32> {
     let n = i32(u.p.x);
-    let v = pts[clamp(i, 0, n - 1)];
-    let s = select(v.y, v.x, ch == 0);
-    return vec2<f32>(x0 + f32(i) * dx, yc - s * amp);
+    return pts[clamp(i, 0, n - 1) * 2 + lane];
 }
 
 @fragment
@@ -50,7 +50,7 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     let ch = select(1, 0, px.y < r.y + lane_h);
     let y0 = r.y + f32(ch) * lane_h;
     let yc = y0 + lane_h * 0.5;
-    let fs_px = lane_h * 0.5 * HEADROOM; // px from center to full scale
+    let fs_px = lane_h * 0.5 * u.q.x; // px from center to full scale
     var col = PANEL;
 
     if (u.p.z > 0.5) {
@@ -75,27 +75,60 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
         col += GRID * g;
     }
 
-    // Exact distance to the trace polyline near this pixel.
     let n = u.p.x;
+    let envelope = u.q.y > 0.5;
+    let beam = u.q.z > 0.5;
     if (n >= 2.0) {
         let dx = r.z / (n - 1.0);
         let amp = fs_px * u.p.y;
         let fi = (px.x - r.x) / dx;
+
+        // Envelope band: everything recent sweeps passed through.
+        if (envelope) {
+            let i = clamp(i32(floor(fi)), 0, i32(n) - 2);
+            let t = clamp(fi - f32(i), 0.0, 1.0);
+            let e = mix(data(i, ch), data(i + 1, ch), t);
+            let y_hi = yc - e.z * amp;
+            let y_lo = yc - e.y * amp;
+            if (px.y >= y_hi && px.y <= y_lo) {
+                col += TINT * 0.13;
+            }
+        }
+
+        // Exact distances to the trace and envelope edges near this pixel.
         let reach = min(i32(ceil((lw * 4.0 + 1.0) / dx)) + 1, 64);
         let i0 = i32(floor(fi));
         var d = 1e9;
+        var de = 1e9;
         for (var k = -reach; k <= reach; k++) {
             let i = i0 + k;
             if (i < 0 || i >= i32(n) - 1) {
                 continue;
             }
-            let a = point(i, ch, r.x, dx, yc, amp);
-            let b = point(i + 1, ch, r.x, dx, yc, amp);
-            d = min(d, seg_dist(px, a, b));
+            let xa = r.x + f32(i) * dx;
+            let xb = xa + dx;
+            let a = data(i, ch);
+            let b = data(i + 1, ch);
+            d = min(d, seg_dist(px, vec2<f32>(xa, yc - a.x * amp), vec2<f32>(xb, yc - b.x * amp)));
+            if (envelope) {
+                de = min(de, seg_dist(px, vec2<f32>(xa, yc - a.z * amp), vec2<f32>(xb, yc - b.z * amp)));
+                de = min(de, seg_dist(px, vec2<f32>(xa, yc - a.y * amp), vec2<f32>(xb, yc - b.y * amp)));
+            }
         }
-        // Soft phosphor halo under a crisp core.
-        col += TINT * 0.16 * exp(-d / (lw * 3.0));
-        col = mix(col, TINT, cov(d, lw));
+        if (envelope) {
+            col = mix(col, TINT * 0.6, cov(de, lw * 0.4));
+        }
+
+        if (beam) {
+            // Physical beam: brightness follows dwell time, with persistence.
+            let e = textureLoad(phosphor, vec2<i32>(px), 0).r;
+            let v = 1.0 - exp(-max(e, 0.0) * u.q.w);
+            col += mix(TINT * v, vec3<f32>(v), smoothstep(0.55, 1.0, v));
+        } else {
+            // Soft phosphor halo under a crisp core.
+            col += TINT * 0.16 * exp(-d / (lw * 3.0));
+            col = mix(col, TINT, cov(d, lw));
+        }
     }
     return vec4<f32>(col, 1.0);
 }

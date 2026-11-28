@@ -20,6 +20,10 @@ pub const GONIO_SCALE: f32 = 0.47;
 pub const MAX_SEGMENTS: usize = 1 << 16;
 pub const SPEC_COLS: usize = 1600;
 pub const WAVE_MAX_POINTS: usize = 8192;
+/// Waveform scope: full scale as a fraction of each lane's half-height.
+pub const WAVE_HEADROOM: f32 = 0.88;
+/// Waveform phosphor: beam energy per pixel of horizontal sweep.
+const WAVE_BEAM_ENERGY: f32 = 0.6;
 
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const BG: wgpu::Color = wgpu::Color { r: 0.0035, g: 0.0042, b: 0.0055, a: 1.0 };
@@ -74,9 +78,14 @@ pub struct FrameParams<'a> {
     pub grid: bool,
     pub layout: LayoutMode,
     pub right: RightPanel,
-    /// Dual-trace scope points: (L, R) evenly spaced across the timebase.
-    pub wave: &'a [[f32; 2]],
+    /// Waveform scope, per point and lane (index = point * 2 + lane):
+    /// (trace, envelope low, envelope high, 0).
+    pub wave: &'a [[f32; 4]],
     pub wave_gain: f32,
+    pub envelope: bool,
+    /// Draw the waveform trace with the physical beam + persistence.
+    pub phosphor: bool,
+    pub clear_scope: bool,
 }
 
 fn bytes<T: Copy>(v: &[T]) -> &[u8] {
@@ -109,8 +118,12 @@ pub struct Renderer {
     canvas_size: (u32, u32),
     canvas_view: wgpu::TextureView,
     gonio_view: wgpu::TextureView,
+    scope_view: wgpu::TextureView,
     instance_buf: wgpu::Buffer,
+    scope_instance_buf: wgpu::Buffer,
+    scope_segments: Vec<Segment>,
     beam_ubuf: wgpu::Buffer,
+    scope_beam_ubuf: wgpu::Buffer,
     gonio_ubuf: wgpu::Buffer,
     spec_ubuf: wgpu::Buffer,
     spec_sbuf: wgpu::Buffer,
@@ -123,6 +136,7 @@ pub struct Renderer {
     tex_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     beam_bg: wgpu::BindGroup,
+    scope_beam_bg: wgpu::BindGroup,
     gonio_bg: wgpu::BindGroup,
     spec_bg: wgpu::BindGroup,
     wave_bg: wgpu::BindGroup,
@@ -131,6 +145,7 @@ pub struct Renderer {
     empty_layout: wgpu::PipelineLayout,
     gonio_layout: wgpu::PipelineLayout,
     spec_layout: wgpu::PipelineLayout,
+    wave_layout: wgpu::PipelineLayout,
     present_layout: wgpu::PipelineLayout,
     pipes: Pipelines,
     shaders: Vec<Watched>, // beam, gonio, spectrum, present, wave, overlay
@@ -205,6 +220,8 @@ impl Renderer {
         };
         let canvas_view = tex("canvas", canvas_size.0, canvas_size.1);
         let gonio_view = tex("gonio", GONIO_SIZE, GONIO_SIZE);
+        // Waveform phosphor accumulates in canvas pixels.
+        let scope_view = tex("scope", canvas_size.0, canvas_size.1);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -225,12 +242,18 @@ impl Renderer {
             (MAX_SEGMENTS * std::mem::size_of::<Segment>()) as u64,
             wgpu::BufferUsages::VERTEX,
         );
+        let scope_instance_buf = buf(
+            "scope segments",
+            (2 * WAVE_MAX_POINTS * std::mem::size_of::<Segment>()) as u64,
+            wgpu::BufferUsages::VERTEX,
+        );
         let beam_ubuf = buf("beam u", 16, uni);
+        let scope_beam_ubuf = buf("scope beam u", 16, uni);
         let gonio_ubuf = buf("gonio u", 64, uni);
         let spec_ubuf = buf("spec u", 48, uni);
         let spec_sbuf = buf("spec data", (SPEC_COLS * 8) as u64, wgpu::BufferUsages::STORAGE);
         let wave_ubuf = buf("wave u", 48, uni);
-        let wave_sbuf = buf("wave data", (WAVE_MAX_POINTS * 8) as u64, wgpu::BufferUsages::STORAGE);
+        let wave_sbuf = buf("wave data", (WAVE_MAX_POINTS * 2 * 16) as u64, wgpu::BufferUsages::STORAGE);
         let present_ubuf = buf("present u", 32, uni);
         let overlay_ubuf = buf("overlay u", 32, uni);
 
@@ -266,22 +289,18 @@ impl Renderer {
         };
         let beam_bgl = bgl("beam", &[uniform_entry(0, S::VERTEX_FRAGMENT)]);
         let tex_bgl = bgl("textured", &[uniform_entry(0, S::FRAGMENT), tex_entry(1), samp_entry(2)]);
-        let spec_bgl = bgl(
-            "spectrum",
-            &[
-                uniform_entry(0, S::FRAGMENT),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: S::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        );
+        let storage_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: S::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let spec_bgl = bgl("spectrum", &[uniform_entry(0, S::FRAGMENT), storage_entry(1)]);
+        let wave_bgl = bgl("wave", &[uniform_entry(0, S::FRAGMENT), storage_entry(1), tex_entry(2)]);
 
         let bg = |layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry]| {
             device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries })
@@ -294,9 +313,10 @@ impl Renderer {
         }
         let e_samp = |binding| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::Sampler(&sampler) };
         let beam_bg = bg(&beam_bgl, &[e_buf(0, &beam_ubuf)]);
+        let scope_beam_bg = bg(&beam_bgl, &[e_buf(0, &scope_beam_ubuf)]);
         let gonio_bg = bg(&tex_bgl, &[e_buf(0, &gonio_ubuf), e_tex(1, &gonio_view), e_samp(2)]);
         let spec_bg = bg(&spec_bgl, &[e_buf(0, &spec_ubuf), e_buf(1, &spec_sbuf)]);
-        let wave_bg = bg(&spec_bgl, &[e_buf(0, &wave_ubuf), e_buf(1, &wave_sbuf)]);
+        let wave_bg = bg(&wave_bgl, &[e_buf(0, &wave_ubuf), e_buf(1, &wave_sbuf), e_tex(2, &scope_view)]);
         let present_bg = bg(&tex_bgl, &[e_buf(0, &present_ubuf), e_tex(1, &canvas_view), e_samp(2)]);
 
         let pl = |layouts: &[&wgpu::BindGroupLayout]| {
@@ -310,6 +330,7 @@ impl Renderer {
         let empty_layout = pl(&[]);
         let gonio_layout = pl(&[&tex_bgl]);
         let spec_layout = pl(&[&spec_bgl]);
+        let wave_layout = pl(&[&wave_bgl]);
         let present_layout = pl(&[&tex_bgl]);
 
         let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay"]
@@ -326,8 +347,12 @@ impl Renderer {
             canvas_size,
             canvas_view,
             gonio_view,
+            scope_view,
             instance_buf,
+            scope_instance_buf,
+            scope_segments: Vec::with_capacity(2 * WAVE_MAX_POINTS),
             beam_ubuf,
+            scope_beam_ubuf,
             gonio_ubuf,
             spec_ubuf,
             spec_sbuf,
@@ -339,6 +364,7 @@ impl Renderer {
             tex_bgl,
             sampler,
             beam_bg,
+            scope_beam_bg,
             gonio_bg,
             spec_bg,
             wave_bg,
@@ -347,6 +373,7 @@ impl Renderer {
             empty_layout,
             gonio_layout,
             spec_layout,
+            wave_layout,
             present_layout,
             pipes: Pipelines::default(),
             shaders,
@@ -458,7 +485,7 @@ impl Renderer {
             1 => vec![mk(&self.gonio_layout, "vs_full", "fs", HDR, Some(over), &[])],
             2 => vec![mk(&self.spec_layout, "vs_full", "fs", HDR, Some(over), &[])],
             3 => vec![mk(&self.present_layout, "vs_full", "fs", surface_fmt, None, &[])],
-            4 => vec![mk(&self.spec_layout, "vs_full", "fs", HDR, Some(over), &[])],
+            4 => vec![mk(&self.wave_layout, "vs_full", "fs", HDR, Some(over), &[])],
             _ => vec![mk(
                 &self.present_layout,
                 "vs_full",
@@ -572,7 +599,10 @@ impl Renderer {
         let line_px = self.canvas_size.1 as f32 / 1080.0;
         let q = &self.queue;
 
-        q.write_buffer(&self.beam_ubuf, 0, bytes(&[GONIO_SIZE as f32, p.sigma, 1.0, 0.0]));
+        let g_size = GONIO_SIZE as f32;
+        q.write_buffer(&self.beam_ubuf, 0, bytes(&[g_size, p.sigma, 1.0, g_size]));
+        let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
+        q.write_buffer(&self.scope_beam_ubuf, 0, bytes(&[cw, 1.1 * line_px, 1.0, ch]));
         let g = gonio_rect.unwrap_or([0.0; 4]);
         q.write_buffer(
             &self.gonio_ubuf,
@@ -596,14 +626,42 @@ impl Renderer {
         );
         let n = p.spectrum.len().min(SPEC_COLS);
         q.write_buffer(&self.spec_sbuf, 0, bytes(&p.spectrum[..n]));
-        let wn = p.wave.len().min(WAVE_MAX_POINTS);
+        let wn = (p.wave.len() / 2).min(WAVE_MAX_POINTS);
+        let flag = |b: bool| b as u32 as f32;
         q.write_buffer(
             &self.wave_ubuf,
             0,
-            bytes(&[s, [wn as f32, p.wave_gain, p.grid as u32 as f32, line_px], [0.0; 4]]),
+            bytes(&[
+                s,
+                [wn as f32, p.wave_gain, flag(p.grid), line_px],
+                [WAVE_HEADROOM, flag(p.envelope), flag(p.phosphor), p.exposure],
+            ]),
         );
         if wn > 0 {
-            q.write_buffer(&self.wave_sbuf, 0, bytes(&p.wave[..wn]));
+            q.write_buffer(&self.wave_sbuf, 0, bytes(&p.wave[..wn * 2]));
+        }
+
+        // Waveform phosphor: the trace as beam segments in canvas pixels, each
+        // carrying equal time, so steep edges draw faint and slow parts bright.
+        let scope_visible = p.right == RightPanel::Scope && spec_rect.is_some();
+        let scope_beam = p.phosphor && scope_visible && p.decay.is_some() && wn >= 2;
+        self.scope_segments.clear();
+        if scope_beam {
+            let dx = s[2] / (wn - 1) as f32;
+            let lane_h = s[3] * 0.5;
+            let amp = lane_h * 0.5 * WAVE_HEADROOM * p.wave_gain;
+            for lane in 0..2 {
+                let top = s[1] + lane as f32 * lane_h;
+                let yc = top + lane_h * 0.5;
+                let pt = |i: usize| {
+                    let v = p.wave[i * 2 + lane][0];
+                    [s[0] + i as f32 * dx, (yc - v * amp).clamp(top, top + lane_h)]
+                };
+                for i in 0..wn - 1 {
+                    self.scope_segments.push(Segment { a: pt(i), b: pt(i + 1), e: dx * WAVE_BEAM_ENERGY });
+                }
+            }
+            q.write_buffer(&self.scope_instance_buf, 0, bytes(&self.scope_segments));
         }
 
         // Letterbox the canvas into the window, preserving aspect.
@@ -673,6 +731,22 @@ impl Renderer {
                 rp.set_bind_group(0, &self.beam_bg, &[]);
                 rp.set_vertex_buffer(0, self.instance_buf.slice(..));
                 rp.draw(0..6, 0..segs.len() as u32);
+            }
+        }
+
+        if p.clear_scope || scope_beam {
+            let clear = p.clear_scope.then_some(wgpu::Color::TRANSPARENT);
+            let mut rp = pass(&mut enc, &self.scope_view, clear);
+            if let (true, Some(k), Some(decay)) = (scope_beam, p.decay, &self.pipes.decay) {
+                rp.set_pipeline(decay);
+                rp.set_blend_constant(wgpu::Color { r: k as f64, g: k as f64, b: k as f64, a: k as f64 });
+                rp.draw(0..3, 0..1);
+            }
+            if let (Some(beam), false) = (&self.pipes.beam, self.scope_segments.is_empty()) {
+                rp.set_pipeline(beam);
+                rp.set_bind_group(0, &self.scope_beam_bg, &[]);
+                rp.set_vertex_buffer(0, self.scope_instance_buf.slice(..));
+                rp.draw(0..6, 0..self.scope_segments.len() as u32);
             }
         }
 

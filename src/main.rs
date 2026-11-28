@@ -1,6 +1,7 @@
 mod analysis;
 mod audio;
 mod render;
+mod scope;
 mod text;
 
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use analysis::Spectrum;
 use audio::{Player, Track};
 use render::{FrameParams, LayoutMode, Renderer, RightPanel, Segment};
+use scope::{Acquisition, Lanes, Scope, ScopeParams};
 
 const HELP: &str = "\
 dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
@@ -27,6 +29,9 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   w            right panel: spectrum / waveform scope
   b            scope timebase 5 / 10 / 20 / 50 / 100 ms
   r            scope trigger: free-run / triggered
+  a / A        acquisition: sample / average / envelope; A: depth 4-256 sweeps
+  m            scope lanes: L/R or mid/side
+  c            scope CRT phosphor (beam + persistence)
   up/down      beam brightness       z            zoom 1x / 2x / 4x (both scopes)
   p            persistence           t            spectrum tilt 0 / 3 / 4.5 dB/oct
   o            smoothing off / 1/24 / 1/12 / 1/6 octave
@@ -39,6 +44,7 @@ const UPSAMPLE: f64 = 4.0;
 const PERSISTENCE: [f32; 4] = [0.015, 0.035, 0.100, 0.300];
 const ZOOM: [f32; 3] = [1.0, 2.0, 4.0];
 const TIMEBASE_MS: [f64; 5] = [5.0, 10.0, 20.0, 50.0, 100.0];
+const DEPTH: [u32; 4] = [4, 16, 64, 256];
 const TILT: [f32; 3] = [0.0, 3.0, 4.5];
 const SMOOTHING: [f32; 4] = [0.0, 1.0 / 24.0, 1.0 / 12.0, 1.0 / 6.0];
 const SMOOTHING_NAME: [&str; 4] = ["off", "1/24", "1/12", "1/6"];
@@ -54,6 +60,10 @@ struct Knobs {
     right: RightPanel,
     timebase: usize,
     trigger: bool,
+    acquisition: Acquisition,
+    depth: usize,
+    lanes: Lanes,
+    phosphor: bool,
     sync_ms: f64,
     help: bool,
 }
@@ -67,7 +77,9 @@ struct App {
     pending_path: Option<PathBuf>,
     spectrum: Spectrum,
     spec_cols: Vec<[f32; 2]>,
-    wave: Vec<[f32; 2]>,
+    scope: Scope,
+    /// Settings the waveform phosphor image was drawn with; a change clears it.
+    scope_sig: Option<(LayoutMode, Lanes, usize, usize, bool)>,
     segments: Vec<Segment>,
     last_pos: f64,
     last_pt: Option<[f32; 2]>,
@@ -94,7 +106,8 @@ impl App {
             pending_path: path,
             spectrum: Spectrum::new(8192, 4, render::SPEC_COLS),
             spec_cols: vec![[analysis::DB_BOTTOM; 2]; render::SPEC_COLS],
-            wave: Vec::with_capacity(render::WAVE_MAX_POINTS),
+            scope: Scope::default(),
+            scope_sig: None,
             segments: Vec::with_capacity(render::MAX_SEGMENTS),
             last_pos: 0.0,
             last_pt: None,
@@ -116,6 +129,10 @@ impl App {
                 right: RightPanel::Spectrum,
                 timebase: 2,
                 trigger: false,
+                acquisition: Acquisition::Sample,
+                depth: 1,
+                lanes: Lanes::LeftRight,
+                phosphor: false,
                 sync_ms: 0.0,
                 help: false,
             },
@@ -152,6 +169,8 @@ impl App {
                         self.last_pos = 0.0;
                         self.last_pt = None;
                         self.clear_gonio = true;
+                        self.scope.reset();
+                        self.scope_sig = None;
                     }
                     Err(e) => eprintln!("audio output failed: {e}"),
                 }
@@ -194,38 +213,52 @@ impl App {
             Key::Named(NamedKey::ArrowUp) => self.k.exposure *= 1.25,
             Key::Named(NamedKey::ArrowDown) => self.k.exposure /= 1.25,
             Key::Named(NamedKey::Tab) => self.k.layout = self.k.layout.next(),
-            Key::Character(c) => match c.as_str() {
-                "f" => {
-                    if let Some(w) = &self.window {
-                        let fs = w.fullscreen().is_some();
-                        w.set_fullscreen((!fs).then_some(Fullscreen::Borderless(None)));
-                        w.set_cursor_visible(fs);
-                    }
+            Key::Character(c) => self.command(c.as_str()),
+            _ => {}
+        }
+    }
+
+    /// Single-character controls (also used by DIRGE_KEYS for testing).
+    fn command(&mut self, c: &str) {
+        match c {
+            "f" => {
+                if let Some(w) = &self.window {
+                    let fs = w.fullscreen().is_some();
+                    w.set_fullscreen((!fs).then_some(Fullscreen::Borderless(None)));
+                    w.set_cursor_visible(fs);
                 }
-                "g" => self.k.grid = !self.k.grid,
-                "i" => self.k.help = !self.k.help,
-                "z" => {
-                    self.k.zoom = (self.k.zoom + 1) % ZOOM.len();
-                    self.clear_gonio = true;
+            }
+            "g" => self.k.grid = !self.k.grid,
+            "i" => self.k.help = !self.k.help,
+            "z" => {
+                self.k.zoom = (self.k.zoom + 1) % ZOOM.len();
+                self.clear_gonio = true;
+            }
+            "p" => self.k.persistence = (self.k.persistence + 1) % PERSISTENCE.len(),
+            "t" => {
+                self.k.tilt = (self.k.tilt + 1) % TILT.len();
+                self.spectrum.reset();
+            }
+            "w" => {
+                self.k.right = match self.k.right {
+                    RightPanel::Spectrum => RightPanel::Scope,
+                    RightPanel::Scope => RightPanel::Spectrum,
                 }
-                "p" => self.k.persistence = (self.k.persistence + 1) % PERSISTENCE.len(),
-                "t" => {
-                    self.k.tilt = (self.k.tilt + 1) % TILT.len();
-                    self.spectrum.reset();
+            }
+            "b" => self.k.timebase = (self.k.timebase + 1) % TIMEBASE_MS.len(),
+            "r" => self.k.trigger = !self.k.trigger,
+            "a" => self.k.acquisition = self.k.acquisition.next(),
+            "A" => self.k.depth = (self.k.depth + 1) % DEPTH.len(),
+            "m" => {
+                self.k.lanes = match self.k.lanes {
+                    Lanes::LeftRight => Lanes::MidSide,
+                    Lanes::MidSide => Lanes::LeftRight,
                 }
-                "w" => {
-                    self.k.right = match self.k.right {
-                        RightPanel::Spectrum => RightPanel::Scope,
-                        RightPanel::Scope => RightPanel::Spectrum,
-                    }
-                }
-                "b" => self.k.timebase = (self.k.timebase + 1) % TIMEBASE_MS.len(),
-                "r" => self.k.trigger = !self.k.trigger,
-                "o" => self.k.smoothing = (self.k.smoothing + 1) % SMOOTHING.len(),
-                "[" => self.k.sync_ms -= 5.0,
-                "]" => self.k.sync_ms += 5.0,
-                _ => {}
-            },
+            }
+            "c" => self.k.phosphor = !self.k.phosphor,
+            "o" => self.k.smoothing = (self.k.smoothing + 1) % SMOOTHING.len(),
+            "[" => self.k.sync_ms -= 5.0,
+            "]" => self.k.sync_ms += 5.0,
             _ => {}
         }
     }
@@ -297,7 +330,15 @@ impl App {
             if self.k.right == RightPanel::Scope && self.k.layout != LayoutMode::Gonio {
                 let span = TIMEBASE_MS[self.k.timebase] / 1000.0 * sr;
                 let n = ((span * 2.0) as usize).clamp(1024, render::WAVE_MAX_POINTS);
-                analysis::scope(&track, pos, span, n, self.k.trigger, &mut self.wave);
+                let params = ScopeParams {
+                    span,
+                    points: n,
+                    trigger: self.k.trigger,
+                    lanes: self.k.lanes,
+                    acquisition: self.k.acquisition,
+                    depth: DEPTH[self.k.depth],
+                };
+                self.scope.update(&track, pos, &params);
             }
         }
         for (c, (cur, pk)) in
@@ -307,6 +348,9 @@ impl App {
         }
 
         self.sync_help();
+        let sig = (self.k.layout, self.k.lanes, self.k.zoom, self.k.timebase, self.k.phosphor);
+        let clear_scope = self.scope_sig != Some(sig);
+        self.scope_sig = Some(sig);
         let params = FrameParams {
             segments: &self.segments,
             decay: advanced.then(|| (-dt / PERSISTENCE[self.k.persistence]).exp()),
@@ -321,8 +365,11 @@ impl App {
             grid: self.k.grid,
             layout: self.k.layout,
             right: self.k.right,
-            wave: &self.wave,
+            wave: &self.scope.out,
             wave_gain: ZOOM[self.k.zoom],
+            envelope: self.k.acquisition == Acquisition::Envelope,
+            phosphor: self.k.phosphor,
+            clear_scope,
         };
         let analysis_ms = t_analysis.elapsed().as_secs_f32() * 1000.0;
         if let Some(r) = &mut self.renderer {
@@ -373,6 +420,16 @@ impl App {
             ("z", format!("zoom          {}x", ZOOM[k.zoom])),
             ("b", format!("timebase      {} ms", TIMEBASE_MS[k.timebase])),
             ("r", format!("trigger       {}", if k.trigger { "on" } else { "free-run" })),
+            ("a A", format!("acquisition   {}", match k.acquisition {
+                Acquisition::Sample => "sample".to_string(),
+                Acquisition::Average => format!("average ×{}", DEPTH[k.depth]),
+                Acquisition::Envelope => format!("envelope ×{}", DEPTH[k.depth]),
+            })),
+            ("m", format!("lanes         {}", match k.lanes {
+                Lanes::LeftRight => "L / R",
+                Lanes::MidSide => "mid / side",
+            })),
+            ("c", format!("phosphor      {}", on(k.phosphor))),
             ("t", format!("tilt          {} dB/oct", TILT[k.tilt])),
             ("o", format!("smoothing     {}", SMOOTHING_NAME[k.smoothing])),
             ("g", format!("grid          {}", on(k.grid))),
@@ -453,6 +510,9 @@ impl ApplicationHandler for App {
             }
         }
         self.window = Some(window);
+        if let Ok(keys) = std::env::var("DIRGE_KEYS") {
+            keys.split_whitespace().for_each(|k| self.command(k));
+        }
         if let Some(p) = self.pending_path.take() {
             self.load(p);
         }
