@@ -25,7 +25,7 @@ is supersampled and the look doesn't change with window size.
 | left / right | seek 5 s (shift: 30 s) |
 | home | back to start |
 | tab | layout: both / left / right |
-| l | left panel: goniometer / polar / phase portrait / sample histogram |
+| l | left panel: goniometer / polar / phase portrait / sample histogram / cycle return map |
 | d | phase portrait delay: 0.5 / 1 / 2 / 5 / 10 ms; histogram window: 0.5 / 2 / 10 s / whole file |
 | s | histogram scale: linear / log (dBFS) |
 | w | right panel: spectrum / waveform scope / spectrogram / bars (RTA) |
@@ -124,7 +124,7 @@ Shaders in `shaders/` hot-reload on save while the app runs. A shader with an
 error is reported in the terminal and the last working version stays on screen.
 
 - `beam.wgsl` — scope beam (time-integrated moving Gaussian spot) and persistence
-- `gonio.wgsl` — left panel graticules (goniometer, polar, phase), correlation meter
+- `gonio.wgsl` — left panel graticules (goniometer, polar, phase, return map), correlation meter
 - `spectrum.wgsl` — spectrum panel and grid
 - `wave.wgsl` — dual-trace waveform scope (L upper lane, R lower)
 - `present.wgsl` — downscale, sRGB encode, dither
@@ -181,6 +181,17 @@ error is reported in the terminal and the last working version stays on screen.
   Pair shows as hue; P7 shows fresh signal blue-white settling to its
   afterglow; Plotter prints it like a sound spectrograph. Brightness is
   monotonic in level (gamma 2.2 from -90 to 0 dB; up/down adjusts).
+- Cycle return map: rising zero crossings of the mid signal (after band
+  focus, if on), timed to a fraction of a sample by linear interpolation
+  between samples. Each cycle's frequency (x) is plotted against the next
+  cycle's (y) as a beam dot, on log axes from 20 Hz to 20 kHz; persistence
+  applies. The diagonal is where a cycle is as long as the one before it: a
+  steady tone is a single point on it, a glide slides along it, vibrato is a
+  short streak along it, alternating long/short cycles (strong harmonics)
+  sit symmetrically on either side, and noise scatters. On a dense full mix
+  the crossings are dominated by the highs; band focus on low or mid shows
+  the bass or a lead. Pairs outside 20 Hz-20 kHz aren't drawn. In Stereo Pair
+  each dot's hue is its cycle's R vs L energy.
 - Sample histogram: how often each sample value occurs, L growing left from
   the center line and R right, on a log density axis (fraction of samples per
   row, 10⁻⁷ to 10⁻¹; 1025 rows from +1 to -1). Linear scale shows limiter

@@ -15,7 +15,7 @@ struct GonioU {
     bar: vec4<f32>,    // correlation bar in canvas px
     p: vec4<f32>,      // x: correlation, y: zoom, z: scale, w: grid on
     q: vec4<f32>,      // x: exposure, y: line width (px)
-    m: vec4<f32>,      // x: mode (0 gonio, 1 polar, 2 phase), y: polar origin, z: polar radius
+    m: vec4<f32>,      // x: mode (0 gonio, 1 polar, 2 phase, 3 histogram, 4 return map), y: polar origin, z: polar radius
 };
 @group(0) @binding(0) var<uniform> u: GonioU;
 @group(0) @binding(1) var tex: texture_2d<f32>;
@@ -79,6 +79,37 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
                 // L and R spokes at 45 degrees.
                 gl = up * reach * 0.26 * cov((d.x - d.y) * s2, lw) * select(0.0, 1.0, d.x <= 0.0);
                 gr = up * reach * 0.26 * cov((d.x + d.y) * s2, lw) * select(0.0, 1.0, d.x >= 0.0);
+            } else if (mode == 4) {
+                // Cycle return map: log frequency on both axes (RMAP_* in
+                // render.rs), 1-2-5 lines, decades brighter; the diagonal is
+                // where a cycle is as long as the one before it.
+                let lo = 0.11;
+                let hi = 0.97;
+                let q = (px - r.xy) / r.zw;
+                let ux = (q.x - lo) / (hi - lo);
+                let uy = ((1.0 - q.y) - lo) / (hi - lo);
+                let span = r.z * (hi - lo);
+                let inside_x = ux >= 0.0 && ux <= 1.0;
+                let inside_y = uy >= 0.0 && uy <= 1.0;
+                if (inside_x && inside_y) {
+                    let decades = 3.0; // 20 Hz to 20 kHz
+                    for (var k = 0; k < 3; k++) {
+                        let m = array<f32, 3>(1.0, 2.0, 5.0)[k];
+                        let w = select(0.06, 0.13, k == 0);
+                        // Lines at m * 10^n Hz, in chart units.
+                        let off = log(m / 2.0) / log(10.0) / decades;
+                        let gx = fract(ux - off + 1.0) * decades;
+                        let gy = fract(uy - off + 1.0) * decades;
+                        let dx = (gx - round(gx)) / decades * span;
+                        let dy = (gy - round(gy)) / decades * span;
+                        g = max(g, w * max(cov(dx, lw), cov(dy, lw)));
+                    }
+                    g = max(g, 0.26 * cov((ux - uy) * span * s2, lw));      // f(n+1) = f(n)
+                }
+                let fx = select(0.0, 1.0, inside_y);
+                let fy = select(0.0, 1.0, inside_x);
+                g = max(g, 0.30 * fx * (cov(ux * span, lw) + cov((ux - 1.0) * span, lw)));
+                g = max(g, 0.30 * fy * (cov(uy * span, lw) + cov((uy - 1.0) * span, lw)));
             } else {
                 let box_d = max(abs(c.x), abs(c.y));
                 let in_fs = select(0.0, 1.0, box_d <= unit + lw);

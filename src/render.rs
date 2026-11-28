@@ -23,6 +23,11 @@ pub const GONIO_SCALE: f32 = 0.47;
 /// Polar display: origin height and full-scale radius, as fractions of the panel.
 pub const POLAR_ORIGIN_Y: f32 = 0.72;
 pub const POLAR_RADIUS: f32 = 0.44;
+/// Cycle return map: chart edges as fractions of the panel (x from the left,
+/// y from the bottom; the same in gonio.wgsl) and its frequency range.
+pub const RMAP_LO: f32 = 0.11;
+pub const RMAP_HI: f32 = 0.97;
+pub const RMAP_F: (f32, f32) = (20.0, 20_000.0);
 pub const MAX_SEGMENTS: usize = 1 << 16;
 pub const SPEC_COLS: usize = 1600;
 pub const WAVE_MAX_POINTS: usize = 8192;
@@ -64,11 +69,13 @@ pub enum LeftPanel {
     Phase,
     /// Sample histogram: how often each sample value occurs.
     Histogram,
+    /// Each waveform cycle's frequency against the next one's.
+    ReturnMap,
 }
 
 impl LeftPanel {
-    pub const ALL: [LeftPanel; 4] =
-        [LeftPanel::Goniometer, LeftPanel::Polar, LeftPanel::Phase, LeftPanel::Histogram];
+    pub const ALL: [LeftPanel; 5] =
+        [LeftPanel::Goniometer, LeftPanel::Polar, LeftPanel::Phase, LeftPanel::Histogram, LeftPanel::ReturnMap];
 
     pub fn next(self) -> Self {
         let i = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
@@ -262,6 +269,8 @@ pub struct Renderer {
     sg_layout: wgpu::PipelineLayout,
     bars_layout: wgpu::PipelineLayout,
     hist_layout: wgpu::PipelineLayout,
+    meters_layout: wgpu::PipelineLayout,
+    card_layout: wgpu::PipelineLayout,
     sg_blank: Vec<[f32; 2]>,
     label_bgl: wgpu::BindGroupLayout,
     ov_ubuf: wgpu::Buffer,
@@ -283,6 +292,9 @@ pub struct Renderer {
     hist_bg: wgpu::BindGroup,
     hist_labels: Option<(wgpu::Texture, wgpu::BindGroup)>,
     hist_labels_key: String,
+    rmap_ubuf: wgpu::Buffer,
+    rmap_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    rmap_text_key: String,
     card_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
     card_key: String,
     /// Card image size and rule (x, y, width) in image px.
@@ -422,6 +434,7 @@ impl Renderer {
         let sg_ubuf = buf("spectrogram u", 80, uni);
         let ov_ubuf = buf("overview u", 48, uni);
         let card_ubuf = buf("card u", 32, uni);
+        let rmap_ubuf = buf("return map labels u", 32, uni);
         let bars_ubuf = buf("bars u", 64, uni);
         let bars_sbuf = buf("bars data", 64 * 16, wgpu::BufferUsages::STORAGE);
         let hist_ubuf = buf("hist u", 64, uni);
@@ -543,11 +556,14 @@ impl Renderer {
         let wave_layout = pl(&[&wave_bgl, &theme_bgl]);
         let sg_layout = pl(&[&sg_bgl, &theme_bgl, &label_bgl]);
         let ov_layout = pl(&[&spec_bgl, &theme_bgl]);
-        // Separate layout objects even where identical to spec_layout: wgpu
-        // keeps a pipeline's expected uniform sizes across pipelines that
-        // share a layout object, and these uniforms differ in size.
+        // Every canvas pipeline gets its own layout object, even where the
+        // layouts are identical: wgpu keeps a pipeline's expected uniform
+        // sizes across pipelines that share a layout object, and the panels'
+        // uniforms differ in size.
         let bars_layout = pl(&[&spec_bgl, &theme_bgl, &label_bgl]);
         let hist_layout = pl(&[&spec_bgl, &theme_bgl, &label_bgl]);
+        let meters_layout = pl(&[&tex_bgl, &theme_bgl]);
+        let card_layout = pl(&[&tex_bgl, &theme_bgl]);
         let present_layout = pl(&[&tex_bgl]);
 
         let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common", "meters", "spectrogram", "overview", "card", "bars", "hist"]
@@ -586,6 +602,8 @@ impl Renderer {
             sg_layout,
             bars_layout,
             hist_layout,
+            meters_layout,
+            card_layout,
             sg_blank: Vec::new(),
             label_bgl,
             ov_ubuf,
@@ -605,6 +623,9 @@ impl Renderer {
             hist_bg,
             hist_labels: None,
             hist_labels_key: String::new(),
+            rmap_ubuf,
+            rmap_text: None,
+            rmap_text_key: String::new(),
             card_text: None,
             card_key: String::new(),
             card_geom: ([0.0; 2], [0.0; 3]),
@@ -755,10 +776,10 @@ impl Renderer {
             2 => vec![mk(&self.spec_layout, "vs_full", "fs", HDR, Some(over), &[])],
             3 => vec![mk(&self.present_layout, "vs_full", "fs", surface_fmt, None, &[])],
             4 => vec![mk(&self.wave_layout, "vs_full", "fs", HDR, Some(over), &[])],
-            7 => vec![mk(&self.gonio_layout, "vs_full", "fs", HDR, Some(over), &[])],
+            7 => vec![mk(&self.meters_layout, "vs_full", "fs", HDR, Some(over), &[])],
             8 => vec![mk(&self.sg_layout, "vs_full", "fs", HDR, Some(over), &[])],
             9 => vec![mk(&self.ov_layout, "vs_full", "fs", HDR, Some(over), &[])],
-            10 => vec![mk(&self.gonio_layout, "vs_full", "fs", HDR, Some(over), &[])],
+            10 => vec![mk(&self.card_layout, "vs_full", "fs", HDR, Some(over), &[])],
             11 => vec![mk(&self.bars_layout, "vs_full", "fs", HDR, Some(over), &[])],
             12 => vec![mk(&self.hist_layout, "vs_full", "fs", HDR, Some(over), &[])],
             _ => vec![mk(
@@ -1103,6 +1124,22 @@ impl Renderer {
             RightPanel::Bars => p.bars.as_ref().map(|b| crate::labels::Axis::Bars(b.res)),
             RightPanel::Scope => None,
         };
+        // Return map: its axis labels are a text layer drawn with the card shader.
+        let rmap_labels = match (p.left, gonio_rect) {
+            (LeftPanel::ReturnMap, Some(rect)) => {
+                let key = format!("{rect:?}");
+                if key != self.rmap_text_key || self.rmap_text.is_none() {
+                    self.rmap_text_key = key;
+                    let unit = self.canvas_size.1 as f32 / 2160.0;
+                    let img = crate::labels::build_return_map(rect, unit);
+                    let old = self.rmap_text.take();
+                    self.rmap_text = Some(self.upload_text(old, &img, &self.rmap_ubuf));
+                }
+                self.queue.write_buffer(&self.rmap_ubuf, 0, bytes(&[rect, [0.0; 4]]));
+                p.grid
+            }
+            _ => false,
+        };
         if let (Some(h), Some(rect)) = (&p.hist, gonio_rect) {
             self.update_hist_labels(h, rect);
             let unit = self.canvas_size.1 as f32 / 2160.0;
@@ -1351,6 +1388,11 @@ impl Renderer {
             if let (Some(pipe), true) = (&self.pipes.gonio, gonio_rect.is_some()) {
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, &self.gonio_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            if let (Some(pipe), Some((_, bg)), true) = (&self.pipes.card, &self.rmap_text, rmap_labels) {
+                rp.set_pipeline(pipe);
+                rp.set_bind_group(0, bg, &[]);
                 rp.draw(0..3, 0..1);
             }
             if let (Some(pipe), Some((_, lbg)), true) =

@@ -41,7 +41,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
 
   space        play / pause          left/right   seek 5 s (shift: 30 s)
   home         back to start         tab          layout: both / left / right
-  l            left panel: goniometer / polar / phase portrait / sample histogram
+  l            left panel: goniometer / polar / phase portrait / sample histogram / cycle return map
   d            phase portrait delay 0.5 / 1 / 2 / 5 / 10 ms; histogram window 0.5 / 2 / 10 s / whole file
   s            histogram scale: linear / log (dBFS)
   w            right panel: spectrum / waveform scope / spectrogram / bars (RTA)
@@ -79,6 +79,23 @@ const HIST_WINDOW_S: [f64; 3] = [0.5, 2.0, 10.0];
 /// Polar mode draws dots rather than a connected path; this brings their
 /// brightness in line with the line-drawn modes.
 const POLAR_DOT_ENERGY: f32 = 5.0;
+/// Return map: beam energy per plotted cycle.
+const CYCLE_DOT_ENERGY: f32 = 1.5;
+
+/// Zero-crossing state for the cycle return map.
+#[derive(Default)]
+struct Cycles {
+    /// Next frame to examine, and the signal at the frame before it.
+    next: Option<i64>,
+    prev: f32,
+    /// Time of the last rising crossing (frames, sub-sample) and the length
+    /// of the cycle that ended there.
+    last_t: Option<f64>,
+    last_period: Option<f64>,
+    /// L / R energy over the current cycle (for its stereo position).
+    el: f64,
+    er: f64,
+}
 const TILT: [f32; 3] = [0.0, 3.0, 4.5];
 const SMOOTHING: [f32; 4] = [0.0, 1.0 / 24.0, 1.0 / 12.0, 1.0 / 6.0];
 const SMOOTHING_NAME: [&str; 4] = ["off", "1/24", "1/12", "1/6"];
@@ -286,6 +303,7 @@ struct App {
     /// Settings the left-panel beam image was drawn with; a change clears it.
     gonio_sig: Option<(LeftPanel, usize, Band, usize)>,
     segments: Vec<Segment>,
+    cycles: Cycles,
     last_pos: f64,
     last_pt: Option<[f32; 2]>,
     clear_gonio: bool,
@@ -333,6 +351,7 @@ impl App {
             scope_sig: None,
             gonio_sig: None,
             segments: Vec::with_capacity(render::MAX_SEGMENTS),
+            cycles: Cycles::default(),
             last_pos: 0.0,
             last_pt: None,
             clear_gonio: true,
@@ -598,6 +617,9 @@ impl App {
         if delta == 0.0 {
             return false;
         }
+        if self.k.left == LeftPanel::ReturnMap {
+            return self.trace_cycles(src, sr, pos, delta);
+        }
         let mut start = self.last_pos;
         if !(0.0..=0.25 * sr).contains(&delta) {
             // Seek or stall: start fresh from one frame's worth of audio.
@@ -614,8 +636,9 @@ impl App {
             // Stereo position: which channel is louder right now.
             let pan = (r.abs() - l.abs()) / (l.abs() + r.abs()).max(1e-9);
             let p = match mode {
-                // (The histogram doesn't show the beam image.)
-                LeftPanel::Goniometer | LeftPanel::Histogram => {
+                // (The histogram doesn't show the beam image; the return map
+                // has its own tracer.)
+                LeftPanel::Goniometer | LeftPanel::Histogram | LeftPanel::ReturnMap => {
                     let (x, y) = ((r - l) * 0.5, (l + r) * 0.5);
                     [g * 0.5 + x * unit, g * 0.5 - y * unit]
                 }
@@ -657,6 +680,58 @@ impl App {
             k += 1;
         }
         self.last_pt = Some(prev);
+        self.last_pos = pos;
+        true
+    }
+
+    /// Cycle return map: find rising zero crossings of the mid signal (linear
+    /// interpolation between samples gives sub-sample timing), and plot each
+    /// cycle's frequency against the next one's as a beam dot.
+    fn trace_cycles(&mut self, src: &dyn Frames, sr: f64, pos: f64, delta: f64) -> bool {
+        let end = pos.floor() as i64;
+        let stale = self.cycles.next.is_none_or(|n| n > end || (end - n) as f64 > 0.25 * sr);
+        if !(0.0..=0.25 * sr).contains(&delta) || stale {
+            // Seek or stall: start fresh from one frame's worth of audio.
+            let start = (end - (sr / 60.0) as i64).max(1);
+            let (l, r) = src.frame(start - 1);
+            self.cycles = Cycles { next: Some(start), prev: (l + r) * 0.5, ..Default::default() };
+        }
+        let g = render::GONIO_SIZE as f32;
+        let (lo, hi) = (render::RMAP_LO, render::RMAP_HI);
+        let (f0, f1) = render::RMAP_F;
+        let span = (f1 / f0).ln();
+        let chart = |f: f64| -> Option<f32> {
+            let u = ((f as f32) / f0).ln() / span;
+            (0.0..=1.0).contains(&u).then_some(lo + u * (hi - lo))
+        };
+        let c = &mut self.cycles;
+        let mut i = c.next.unwrap_or(end);
+        while i < end {
+            let (l, r) = src.frame(i);
+            let x = (l + r) * 0.5;
+            c.el += (l * l) as f64;
+            c.er += (r * r) as f64;
+            if c.prev < 0.0 && x >= 0.0 {
+                let t = (i - 1) as f64 + (c.prev / (c.prev - x)) as f64;
+                if let Some(lt) = c.last_t {
+                    let period = t - lt;
+                    if let Some(pp) = c.last_period {
+                        if let (Some(a), Some(b)) = (chart(sr / pp), chart(sr / period)) {
+                            let pan = if c.el + c.er > 1e-20 { ((c.er - c.el) / (c.er + c.el)) as f32 } else { 0.0 };
+                            let p = [g * a, g * (1.0 - b)];
+                            self.segments.push(Segment { a: p, b: p, e: CYCLE_DOT_ENERGY, pan });
+                        }
+                    }
+                    c.last_period = Some(period);
+                }
+                c.last_t = Some(t);
+                c.el = 0.0;
+                c.er = 0.0;
+            }
+            c.prev = x;
+            i += 1;
+        }
+        c.next = Some(end);
         self.last_pos = pos;
         true
     }
@@ -941,6 +1016,7 @@ impl App {
                 LeftPanel::Polar => "polar",
                 LeftPanel::Phase => "phase portrait",
                 LeftPanel::Histogram => "sample histogram",
+                LeftPanel::ReturnMap => "cycle return map",
             })),
             ("d", if k.left == LeftPanel::Histogram {
                 format!("window        {}", HIST_WINDOW_S.get(k.hist_window).map_or("whole file".to_string(), |w| format!("{w} s")))

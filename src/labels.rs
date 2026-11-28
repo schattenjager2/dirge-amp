@@ -151,3 +151,24 @@ pub fn build_hist(scale: crate::hist::Scale, caption: &str, rect: [f32; 4], unit
     t.draw(caption, cx, ty, px * 0.9, Align::Center, 0);
     t.image
 }
+
+/// Axis labels for the cycle return map in the left panel `rect`, in the G
+/// channel (drawn in the grid color by card.wgsl).
+pub fn build_return_map(rect: [f32; 4], unit: f32) -> TextImage {
+    use crate::render::{RMAP_F, RMAP_HI, RMAP_LO};
+    let (w, h) = (rect[2].ceil().max(1.0) as u32, rect[3].ceil().max(1.0) as u32);
+    let mut t = TextCanvas::new(w, h);
+    let px = 22.0 * unit;
+    let (fw, fh) = (rect[2], rect[3]);
+    let frac = |f: f32| (f / RMAP_F.0).ln() / (RMAP_F.1 / RMAP_F.0).ln();
+    let x_of = |f: f32| fw * (RMAP_LO + frac(f) * (RMAP_HI - RMAP_LO));
+    let y_of = |f: f32| fh * (1.0 - RMAP_LO - frac(f) * (RMAP_HI - RMAP_LO));
+    let base = fh * (1.0 - RMAP_LO);
+    for (f, name) in FREQS {
+        t.draw(name, x_of(f), base + 34.0 * unit, px, Align::Center, 1);
+        t.draw(name, fw * RMAP_LO - 16.0 * unit, y_of(f), px, Align::Right, 1);
+    }
+    t.draw("this cycle \u{2192}", fw * RMAP_HI, base + 74.0 * unit, px * 0.9, Align::Right, 1);
+    t.draw("\u{2191} next cycle", fw * RMAP_LO + 14.0 * unit, fh * (1.0 - RMAP_HI) + 24.0 * unit, px * 0.9, Align::Left, 1);
+    t.image
+}

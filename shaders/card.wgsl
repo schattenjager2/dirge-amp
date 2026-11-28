@@ -1,10 +1,13 @@
 // File card in the bottom-right margin: pre-rasterized text (src/card.rs;
 // R = title and values, G = captions) and a hairline rule under the title.
-// (common.wgsl is prepended: Theme + stroke.)
+// Also used as a plain text layer over a panel (rule width 0), e.g. the
+// return map's axis labels. Output is premultiplied, so text composites over
+// whatever is below it.
+// (common.wgsl is prepended: Theme.)
 
 struct CardU {
     rect: vec4<f32>, // image placement on the canvas (x, y, w, h)
-    rule: vec4<f32>, // x, y, width in canvas px; w: line width
+    rule: vec4<f32>, // x, y, width in canvas px; w: line width (0 = no rule)
 };
 @group(0) @binding(0) var<uniform> u: CardU;
 @group(0) @binding(1) var text: texture_2d<f32>;
@@ -17,6 +20,11 @@ fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
 }
 
+// Premultiplied "over".
+fn over(acc: vec4<f32>, color: vec3<f32>, a: f32) -> vec4<f32> {
+    return vec4<f32>(color * a + acc.rgb * (1.0 - a), a + acc.a * (1.0 - a));
+}
+
 @fragment
 fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     let px = fp.xy;
@@ -24,29 +32,21 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     if (px.x < r.x || px.y < r.y || px.x >= r.x + r.z || px.y >= r.y + r.w) {
         return vec4<f32>(0.0);
     }
-    var col = theme.bg.rgb;
-    var drawn = false;
+    var acc = vec4<f32>(0.0);
 
     let rl = u.rule;
-    let in_x = clamp(px.x - rl.x + 0.5, 0.0, 1.0) * clamp(rl.x + rl.z - px.x + 0.5, 0.0, 1.0);
-    let rule = in_x * clamp(rl.w * 0.5 + 0.5 - abs(px.y - rl.y), 0.0, 1.0);
-    if (rule > 0.0) {
-        col = stroke(col, rule * 0.55, theme.grid.rgb);
-        drawn = true;
+    if (rl.w > 0.0) {
+        let in_x = clamp(px.x - rl.x + 0.5, 0.0, 1.0) * clamp(rl.x + rl.z - px.x + 0.5, 0.0, 1.0);
+        let rule = in_x * clamp(rl.w * 0.5 + 0.5 - abs(px.y - rl.y), 0.0, 1.0);
+        acc = over(acc, theme.grid.rgb, rule * 0.55);
     }
 
     let size = vec2<i32>(textureDimensions(text));
     let tp = vec2<i32>(floor(px - r.xy));
     if (tp.x >= 0 && tp.y >= 0 && tp.x < size.x && tp.y < size.y) {
         let t = textureLoad(text, tp, 0).rg;
-        if (t.x + t.y > 0.0) {
-            col = stroke(col, t.y, theme.grid.rgb * 0.9);
-            col = stroke(col, t.x * 0.85, theme.trace.rgb);
-            drawn = true;
-        }
+        acc = over(acc, theme.grid.rgb * 0.9, t.y);
+        acc = over(acc, theme.trace.rgb, t.x * 0.85);
     }
-    if (!drawn) {
-        return vec4<f32>(0.0);
-    }
-    return vec4<f32>(col, 1.0);
+    return acc;
 }
