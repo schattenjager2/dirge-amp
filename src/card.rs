@@ -74,6 +74,18 @@ pub fn rate(sr: u32) -> String {
     if sr.is_multiple_of(1000) { format!("{} kHz", sr / 1000) } else { format!("{:.1} kHz", sr as f64 / 1000.0) }
 }
 
+/// The rate the sound hardware is actually running at, and whether that is
+/// the file's own rate: "44.1 kHz · native", "48 kHz · resampled". With
+/// several running streams, the one at the file's rate (if any) is ours.
+pub fn output(hw: &[crate::audio::HwStream], file_rate: u32, app_resampled: bool) -> String {
+    let hit = hw.iter().find(|h| h.rate == file_rate).or(hw.first());
+    match hit {
+        None => "\u{2014}".into(),
+        Some(h) if h.rate == file_rate && !app_resampled => format!("{} \u{00b7} native", rate(h.rate)),
+        Some(h) => format!("{} \u{00b7} resampled", rate(h.rate)),
+    }
+}
+
 /// Elapsed / total, both in the total's format so digits don't shift:
 /// "3:07 / 6:42", "0:12:04 / 1:02:13".
 pub fn counter(pos_secs: f64, total_secs: f64) -> String {

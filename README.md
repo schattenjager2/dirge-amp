@@ -113,6 +113,35 @@ read from the file or the playback clock:
 
 It's hidden when the bottom margin is too small for it.
 
+## Playback path
+
+- The whole file is decoded to 32-bit float in memory (16- and 24-bit
+  samples are represented exactly) and sent to the sound server unprocessed:
+  no EQ, no volume scaling, no dither.
+- MP3 is decoded gapless: the encoder delay and padding the file declares
+  are trimmed, so tracks start and end where the original audio did.
+- The stream asks for the file's own sample rate. If the device refuses, the
+  app resamples with a Kaiser-windowed sinc (64 taps, about 90 dB stopband;
+  error under -100 dB on a test sine) instead.
+- PipeWire runs the hardware at a single rate by default (48 kHz on many
+  systems) and silently resamples everything else. To let it follow each
+  file's rate when nothing else is playing, add
+  `~/.config/pipewire/pipewire.conf.d/rates.conf`:
+
+  ```
+  context.properties = {
+      default.clock.allowed-rates = [ 44100 48000 88200 96000 ]
+  }
+  ```
+
+  then `systemctl --user restart pipewire pipewire-pulse wireplumber`.
+- The file card's OUTPUT field reads what the hardware is actually running
+  at, from the kernel (`/proc/asound/*/pcm*p/*/hw_params`), polled once a
+  second: "44.1 kHz · native" when it matches the file, "48 kHz · resampled"
+  when something along the way converts it. Keep the output volume at 100%
+  and set the listening level on the interface or amplifier, so the samples
+  aren't scaled digitally.
+
 ## Settings
 
 The last-used settings are saved to `~/.config/dirge-viz/settings.conf`

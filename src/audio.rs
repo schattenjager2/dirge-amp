@@ -105,7 +105,10 @@ pub fn decode(path: &Path) -> Result<Track, String> {
         hint.with_extension(ext);
     }
     let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        // Gapless: the reader marks MP3/AAC encoder delay and padding, and
+        // the decoder trims it, so the track starts and ends where the
+        // original audio did.
+        .format(&hint, mss, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
         .map_err(|e| format!("unsupported format: {e}"))?;
     let mut probed = probed;
     let mut tags: Vec<symphonia::core::meta::Tag> = Vec::new();
@@ -235,6 +238,8 @@ struct Shared {
 
 pub struct Player {
     pub track: Arc<Track>,
+    /// True when the device refused the file's rate and we resample.
+    pub resampled: bool,
     shared: Arc<Shared>,
     _stream: cpal::Stream,
 }
@@ -267,7 +272,7 @@ impl Player {
                     buffer_size: cpal::BufferSize::Default,
                 };
                 eprintln!(
-                    "note: device refused {} Hz ({e}); playing at {} Hz with linear resampling",
+                    "note: device refused {} Hz ({e}); playing at {} Hz, resampled (windowed sinc)",
                     track.sample_rate, cfg.sample_rate.0
                 );
                 (build(&device, &cfg, track.clone(), shared.clone())?, cfg.sample_rate.0)
@@ -277,7 +282,8 @@ impl Player {
         if device_rate != track.sample_rate {
             eprintln!("output: {device_rate} Hz (resampled)");
         }
-        Ok(Self { track, shared, _stream: stream })
+        let resampled = device_rate != track.sample_rate;
+        Ok(Self { track, resampled, shared, _stream: stream })
     }
 
     pub fn toggle_pause(&self) {
@@ -311,8 +317,12 @@ fn build(
     shared: Arc<Shared>,
 ) -> Result<cpal::Stream, String> {
     let channels = cfg.channels as usize;
-    // File frames to advance per device frame (1.0 when rates match = no interpolation).
+    // File frames to advance per device frame. When rates match this is 1.0,
+    // the position stays an integer, and samples pass through untouched.
     let step = track.sample_rate as f64 / cfg.sample_rate.0 as f64;
+    // Otherwise: band-limited interpolation, low-passed below the lower of
+    // the two Nyquist frequencies.
+    let sinc = (step != 1.0).then(|| SincTable::new(0.5 * (1.0 / step).min(1.0)));
     let mut pos: f64 = 0.0;
     // DIRGE_MUTE=1: output silence but keep the clock running (for testing).
     let mute = std::env::var_os("DIRGE_MUTE").is_some_and(|v| v != "0");
@@ -340,13 +350,10 @@ fn build(
                 for frame in data.chunks_exact_mut(channels) {
                     let (l, r) = if playing {
                         let i = pos.floor();
-                        let t = (pos - i) as f32;
-                        let (l0, r0) = track.frame(i as i64);
-                        let s = if t == 0.0 {
-                            (l0, r0)
-                        } else {
-                            let (l1, r1) = track.frame(i as i64 + 1);
-                            (l0 + (l1 - l0) * t, r0 + (r1 - r0) * t)
+                        let t = pos - i;
+                        let s = match &sinc {
+                            Some(k) if t != 0.0 || step != 1.0 => k.at(&track, i as i64, t),
+                            _ => track.frame(i as i64),
                         };
                         pos += step;
                         s
@@ -370,4 +377,149 @@ fn build(
             None,
         )
         .map_err(|e| e.to_string())
+}
+
+/// Windowed-sinc interpolation kernel for resampling: a Kaiser-windowed sinc
+/// (beta 9, about 90 dB stopband), cut off at `cutoff` (fraction of the input
+/// rate), tabulated at PHASES fractional positions and linearly interpolated
+/// between them. Each row is normalized to unity gain at DC.
+struct SincTable {
+    rows: Vec<[f32; 2 * SINC_HALF]>,
+}
+
+const SINC_HALF: usize = 32;
+const SINC_PHASES: usize = 256;
+
+fn bessel_i0(x: f64) -> f64 {
+    let (mut sum, mut term, mut k) = (1.0, 1.0, 1.0);
+    while term > 1e-12 * sum {
+        term *= (x / (2.0 * k)) * (x / (2.0 * k));
+        sum += term;
+        k += 1.0;
+    }
+    sum
+}
+
+impl SincTable {
+    fn new(cutoff: f64) -> Self {
+        let fc = cutoff * 0.97; // leave a little transition band
+        let beta = 9.0;
+        let half = SINC_HALF as f64;
+        let rows = (0..=SINC_PHASES)
+            .map(|p| {
+                let frac = p as f64 / SINC_PHASES as f64;
+                let mut row = [0.0f64; 2 * SINC_HALF];
+                for (k, v) in row.iter_mut().enumerate() {
+                    // Distance from the output position to input sample i - HALF + 1 + k.
+                    let t = (k as f64 - half + 1.0) - frac;
+                    let x = 2.0 * fc * t;
+                    let sinc = if x.abs() < 1e-12 { 1.0 } else { (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x) };
+                    let r = t / half;
+                    let w = if r.abs() < 1.0 { bessel_i0(beta * (1.0 - r * r).sqrt()) / bessel_i0(beta) } else { 0.0 };
+                    *v = 2.0 * fc * sinc * w;
+                }
+                let sum: f64 = row.iter().sum();
+                row.map(|v| (v / sum) as f32)
+            })
+            .collect();
+        Self { rows }
+    }
+
+    /// Interpolated stereo frame at track position `i + frac`.
+    #[inline]
+    fn at(&self, track: &Track, i: i64, frac: f64) -> (f32, f32) {
+        let x = frac * SINC_PHASES as f64;
+        let p = (x.floor() as usize).min(SINC_PHASES - 1);
+        let w = (x - p as f64) as f32;
+        let (a, b) = (&self.rows[p], &self.rows[p + 1]);
+        let (mut l, mut r) = (0.0f32, 0.0f32);
+        let base = i - SINC_HALF as i64 + 1;
+        for k in 0..2 * SINC_HALF {
+            let c = a[k] + (b[k] - a[k]) * w;
+            let (sl, sr) = track.frame(base + k as i64);
+            l += sl * c;
+            r += sr * c;
+        }
+        (l, r)
+    }
+}
+
+/// What the sound hardware is doing right now, from the kernel's ALSA state
+/// (/proc/asound): the rate and sample format of each running playback
+/// stream. This is what actually reaches the DAC, after the sound server.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HwStream {
+    pub card: String,
+    pub rate: u32,
+    pub format: String,
+}
+
+pub fn running_hw_streams() -> Vec<HwStream> {
+    let mut out = Vec::new();
+    let Ok(cards) = std::fs::read_dir("/proc/asound") else { return out };
+    for card in cards.flatten() {
+        let name = card.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("card") {
+            continue;
+        }
+        let id = std::fs::read_to_string(card.path().join("id")).unwrap_or_default().trim().to_string();
+        let Ok(pcms) = std::fs::read_dir(card.path()) else { continue };
+        for pcm in pcms.flatten() {
+            let pn = pcm.file_name().to_string_lossy().into_owned();
+            if !(pn.starts_with("pcm") && pn.ends_with('p')) {
+                continue;
+            }
+            let Ok(subs) = std::fs::read_dir(pcm.path()) else { continue };
+            for sub in subs.flatten() {
+                let status = std::fs::read_to_string(sub.path().join("status")).unwrap_or_default();
+                if !status.contains("RUNNING") {
+                    continue;
+                }
+                let params = std::fs::read_to_string(sub.path().join("hw_params")).unwrap_or_default();
+                let field = |k: &str| {
+                    params.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()))
+                };
+                let rate = field("rate:").and_then(|v| v.split_whitespace().next()?.parse().ok());
+                if let Some(rate) = rate {
+                    out.push(HwStream { card: id.clone(), rate, format: field("format:").unwrap_or_default() });
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Resampling a 1 kHz sine from 44.1 to 48 kHz: the output matches the
+    /// exact sine at the new rate to better than -90 dB.
+    #[test]
+    fn sinc_resampler_is_clean() {
+        let (sr_in, sr_out) = (44100.0f64, 48000.0f64);
+        let f = 1000.0;
+        let n = 44100;
+        let samples: Vec<f32> = (0..n)
+            .flat_map(|i| {
+                let v = (2.0 * std::f64::consts::PI * f * i as f64 / sr_in).sin() as f32 * 0.5;
+                [v, v]
+            })
+            .collect();
+        let t = Track { name: "t".into(), sample_rate: sr_in as u32, samples, info: Default::default() };
+        let step = sr_in / sr_out;
+        let k = SincTable::new(0.5 * (1.0 / step).min(1.0));
+        let mut err = 0.0f64;
+        let mut sig = 0.0f64;
+        for j in 1000..40000 {
+            let pos = j as f64 * step;
+            let (l, _) = k.at(&t, pos.floor() as i64, pos - pos.floor());
+            let want = (2.0 * std::f64::consts::PI * f * j as f64 / sr_out).sin() * 0.5;
+            err += (l as f64 - want).powi(2);
+            sig += want * want;
+        }
+        let db = 10.0 * (err / sig).log10();
+        println!("resampler error: {db:.1} dB");
+        assert!(db < -90.0, "{db}");
+    }
 }

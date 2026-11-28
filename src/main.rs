@@ -294,6 +294,9 @@ struct App {
     /// File card: title and (caption, value) columns.
     card_title: String,
     card_fields: Vec<(String, String)>,
+    /// Running hardware playback streams (from /proc/asound), polled ~1/s.
+    hw: Vec<audio::HwStream>,
+    hw_at: Instant,
     pending_path: Option<PathBuf>,
     spectrum: Spectrum,
     spec_cols: Vec<[f32; 2]>,
@@ -344,6 +347,8 @@ impl App {
             readouts_at: Instant::now(),
             card_title: String::new(),
             card_fields: Vec::new(),
+            hw: Vec::new(),
+            hw_at: Instant::now(),
             pending_path: path,
             spectrum: Spectrum::new(8192, 4, render::SPEC_COLS),
             spec_cols: vec![[analysis::DB_BOTTOM; 2]; render::SPEC_COLS],
@@ -856,6 +861,10 @@ impl App {
             self.readouts_at = now;
             self.readouts = self.readout_rows();
         }
+        if self.k.card && now.duration_since(self.hw_at) > Duration::from_secs(1) {
+            self.hw_at = now;
+            self.hw = audio::running_hw_streams();
+        }
         if let (true, Some(p)) = (self.k.card, &self.player) {
             let t = &p.track;
             let i = &t.info;
@@ -866,6 +875,7 @@ impl App {
                 ("FORMAT".into(), format!("{} \u{00b7} {}", i.container, i.encoding())),
                 ("RATE".into(), card::rate(t.sample_rate)),
                 ("CHANNELS".into(), i.channel_name()),
+                ("OUTPUT".into(), card::output(&self.hw, t.sample_rate, p.resampled)),
                 ("TIME".into(), card::counter(pos, t.duration_secs())),
             ];
         }
