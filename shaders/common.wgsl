@@ -68,3 +68,11 @@ fn pan_color(pan: f32) -> vec3<f32> {
     return select(mix(theme.trace.rgb, theme.right.rgb, p), mix(theme.trace.rgb, theme.left.rgb, -p), p < 0.0);
 }
 
+// A signal level already mapped to 0-1. Emissive: glows toward the theme's
+// hot color as it rises. Ink: Beer-Lambert density proportional to level.
+fn level(col: vec3<f32>, v: f32, tint: vec3<f32>) -> vec3<f32> {
+    if (is_ink()) {
+        return col * pow(tint, vec3<f32>(v * 1.6));
+    }
+    return col + mix(tint * v, theme.hot.rgb * v, smoothstep(theme.hot.w, 1.0, v));
+}

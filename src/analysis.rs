@@ -376,7 +376,7 @@ impl Spectrum {
     }
 }
 
-fn catmull_rom(v: &[f32], x: f32) -> f32 {
+pub(crate) fn catmull_rom(v: &[f32], x: f32) -> f32 {
     let i = x.floor() as isize;
     let t = x - i as f32;
     let g = |k: isize| v[(k.clamp(0, v.len() as isize - 1)) as usize];

@@ -4,6 +4,7 @@ mod audio;
 mod render;
 mod scope;
 mod settings;
+mod spectrogram;
 mod strip;
 mod text;
 mod theme;
@@ -24,7 +25,8 @@ use analysis::Spectrum;
 use audio::{Player, Track};
 use analysis::Frames;
 use meters::{FileLoudness, Meters};
-use render::MeterView;
+use render::{MeterView, SpectrogramView};
+use spectrogram::Spectrogram;
 use render::{FrameParams, LayoutMode, LeftPanel, Renderer, RightPanel, Segment};
 use scope::{Acquisition, Band, Lanes, Scope, ScopeParams};
 use theme::Theme;
@@ -36,8 +38,8 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   home         back to start         tab          layout: both / left / right
   l            left panel: goniometer / polar / phase portrait
   d            phase portrait delay 0.5 / 1 / 2 / 5 / 10 ms
-  w            right panel: spectrum / waveform scope
-  b            scope timebase 5 / 10 / 20 / 50 / 100 ms
+  w            right panel: spectrum / waveform scope / spectrogram
+  b            scope timebase 5 / 10 / 20 / 50 / 100 ms; spectrogram span 5 / 10 / 20 / 60 s
   r            scope trigger: free-run / triggered
   a / A        acquisition: sample / average / envelope; A: depth 4-256 sweeps
   m            scope lanes: L/R or mid/side
@@ -58,6 +60,9 @@ const PERSISTENCE: [f32; 4] = [0.015, 0.035, 0.100, 0.300];
 const ZOOM: [f32; 3] = [1.0, 2.0, 4.0];
 const TIMEBASE_MS: [f64; 5] = [5.0, 10.0, 20.0, 50.0, 100.0];
 const DEPTH: [u32; 4] = [4, 16, 64, 256];
+const SPAN_S: [f64; 4] = [5.0, 10.0, 20.0, 60.0];
+/// Spectrogram time grid step for each span.
+const SPAN_GRID_S: [f64; 4] = [0.5, 1.0, 2.0, 5.0];
 const DELAY_MS: [f64; 5] = [0.5, 1.0, 2.0, 5.0, 10.0];
 /// Polar mode draws dots rather than a connected path; this brings their
 /// brightness in line with the line-drawn modes.
@@ -78,6 +83,7 @@ struct Knobs {
     delay: usize,
     right: RightPanel,
     timebase: usize,
+    span: usize,
     trigger: bool,
     acquisition: Acquisition,
     depth: usize,
@@ -126,6 +132,7 @@ impl Knobs {
             format!("acquisition {:?}", self.acquisition),
             format!("depth {}", DEPTH[self.depth]),
             format!("timebase_ms {}", TIMEBASE_MS[self.timebase]),
+            format!("span_s {}", SPAN_S[self.span]),
             format!("trigger {}", on(self.trigger)),
             format!("phosphor {}", on(self.phosphor)),
             format!("persistence_ms {}", (PERSISTENCE[self.persistence] * 1000.0).round()),
@@ -152,7 +159,7 @@ impl Knobs {
             "left" => self.left = pick(&LeftPanel::ALL, v).unwrap_or(self.left),
             "delay_ms" => self.delay = index_of(&DELAY_MS, v).unwrap_or(self.delay),
             "right" => {
-                self.right = pick(&[RightPanel::Spectrum, RightPanel::Scope], v).unwrap_or(self.right)
+                self.right = pick(&RightPanel::ALL, v).unwrap_or(self.right)
             }
             "lanes" => self.lanes = pick(&[Lanes::LeftRight, Lanes::MidSide], v).unwrap_or(self.lanes),
             "band" => self.band = pick(&Band::ALL, v).unwrap_or(self.band),
@@ -174,6 +181,7 @@ impl Knobs {
             }
             "depth" => self.depth = index_of(&DEPTH, v).unwrap_or(self.depth),
             "timebase_ms" => self.timebase = index_of(&TIMEBASE_MS, v).unwrap_or(self.timebase),
+            "span_s" => self.span = index_of(&SPAN_S, v).unwrap_or(self.span),
             "trigger" => self.trigger = flag(v),
             "phosphor" => self.phosphor = flag(v),
             "persistence_ms" => {
@@ -210,6 +218,7 @@ struct App {
     loudness: Option<Arc<FileLoudness>>,
     loudness_rx: Option<Receiver<FileLoudness>>,
     meters: Meters,
+    sg: Spectrogram,
     readouts: Vec<(String, String)>,
     readouts_at: Instant,
     pending_path: Option<PathBuf>,
@@ -249,6 +258,7 @@ impl App {
             loudness: None,
             loudness_rx: None,
             meters: Meters::new(),
+            sg: Spectrogram::new(),
             readouts: Vec::new(),
             readouts_at: Instant::now(),
             pending_path: path,
@@ -281,6 +291,7 @@ impl App {
                 delay: 2,
                 right: RightPanel::Spectrum,
                 timebase: 2,
+                span: 1,
                 trigger: false,
                 acquisition: Acquisition::Sample,
                 depth: 1,
@@ -349,6 +360,7 @@ impl App {
                         self.scope.reset();
                         self.scope_sig = None;
                         self.meters.reset();
+                        self.sg.invalidate();
                         self.loudness = None;
                     }
                     Err(e) => eprintln!("audio output failed: {e}"),
@@ -418,13 +430,14 @@ impl App {
                 self.k.tilt = (self.k.tilt + 1) % TILT.len();
                 self.spectrum.reset();
             }
-            "w" => {
-                self.k.right = match self.k.right {
-                    RightPanel::Spectrum => RightPanel::Scope,
-                    RightPanel::Scope => RightPanel::Spectrum,
+            "w" => self.k.right = self.k.right.next(),
+            "b" => {
+                if self.k.right == RightPanel::Spectrogram {
+                    self.k.span = (self.k.span + 1) % SPAN_S.len();
+                } else {
+                    self.k.timebase = (self.k.timebase + 1) % TIMEBASE_MS.len();
                 }
             }
-            "b" => self.k.timebase = (self.k.timebase + 1) % TIMEBASE_MS.len(),
             "r" => self.k.trigger = !self.k.trigger,
             "a" => self.k.acquisition = self.k.acquisition.next(),
             "A" => self.k.depth = (self.k.depth + 1) % DEPTH.len(),
@@ -534,6 +547,7 @@ impl App {
         }
 
         let t_analysis = Instant::now();
+        let mut sg_pos: Option<(f64, f64)> = None;
         let mut corr = 0.0;
         let mut advanced = false;
         if let Some(player) = &self.player {
@@ -569,6 +583,10 @@ impl App {
             self.spectrum.update(&track, pos, dt);
             corr = analysis::correlation(src, pos, corr_len);
             self.meters.update(&track, self.loudness.as_deref(), pos, dt);
+            if self.k.right == RightPanel::Spectrogram && self.k.layout != LayoutMode::Gonio {
+                self.sg.update(&track, pos, SPAN_S[self.k.span], TILT[self.k.tilt]);
+                sg_pos = Some((pos, sr));
+            }
             if self.k.right == RightPanel::Scope && self.k.layout != LayoutMode::Gonio {
                 let span = TIMEBASE_MS[self.k.timebase] / 1000.0 * sr;
                 let n = ((span * 2.0) as usize).clamp(1024, render::WAVE_MAX_POINTS);
@@ -628,6 +646,18 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes == Lanes::MidSide,
             theme: self.k.theme,
+            spectrogram: sg_pos.map(|(pos, sr)| {
+                let (head, frac) = self.sg.head(pos);
+                SpectrogramView {
+                    uploads: &self.sg.uploads,
+                    reset: self.sg.reset,
+                    head,
+                    frac,
+                    span_secs: SPAN_S[self.k.span] as f32,
+                    now_secs: (pos / sr) as f32,
+                    grid_step: SPAN_GRID_S[self.k.span] as f32,
+                }
+            }),
             meters: self.k.meters.then(|| {
                 let m = &self.meters;
                 let f = |x: f64| x as f32;
@@ -731,12 +761,17 @@ impl App {
             ("w", format!("right panel   {}", match k.right {
                 RightPanel::Spectrum => "spectrum",
                 RightPanel::Scope => "waveform",
+                RightPanel::Spectrogram => "spectrogram",
             })),
             ("", "".into()),
             ("↑ ↓", format!("brightness    {:.1}", k.exposure)),
             ("p", format!("persistence   {:.0} ms", PERSISTENCE[k.persistence] * 1000.0)),
             ("z", format!("zoom          {}x", ZOOM[k.zoom])),
-            ("b", format!("timebase      {} ms", TIMEBASE_MS[k.timebase])),
+            ("b", if k.right == RightPanel::Spectrogram {
+                format!("span          {} s", SPAN_S[k.span])
+            } else {
+                format!("timebase      {} ms", TIMEBASE_MS[k.timebase])
+            }),
             ("r", format!("trigger       {}", if k.trigger { "on" } else { "free-run" })),
             ("a A", format!("acquisition   {}", match k.acquisition {
                 Acquisition::Sample => "sample".to_string(),
@@ -809,6 +844,11 @@ impl App {
                         "scope {} ms/div · {}",
                         TIMEBASE_MS[self.k.timebase] / 10.0,
                         if self.k.trigger { "triggered" } else { "free-run" }
+                    ),
+                    RightPanel::Spectrogram => format!(
+                        "spectrogram {} s · tilt {} dB/oct",
+                        SPAN_S[self.k.span],
+                        TILT[self.k.tilt]
                     ),
                 },
             )

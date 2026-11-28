@@ -76,6 +76,30 @@ impl LeftPanel {
 pub enum RightPanel {
     Spectrum,
     Scope,
+    Spectrogram,
+}
+
+impl RightPanel {
+    pub const ALL: [RightPanel; 3] = [RightPanel::Spectrum, RightPanel::Scope, RightPanel::Spectrogram];
+
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+/// Spectrogram state for this frame (see spectrogram.rs).
+pub struct SpectrogramView<'a> {
+    /// Columns to write: (ring slot, rows of (dB, pan)).
+    pub uploads: &'a [(usize, Vec<[f32; 2]>)],
+    /// Clear the ring first (after a seek or settings change).
+    pub reset: bool,
+    pub head: usize,
+    pub frac: f32,
+    pub span_secs: f32,
+    /// Track time at the right edge, and the time grid step, in seconds.
+    pub now_secs: f32,
+    pub grid_step: f32,
 }
 
 impl LayoutMode {
@@ -121,6 +145,7 @@ pub struct FrameParams<'a> {
     pub theme: Theme,
     /// The meter strip, when shown.
     pub meters: Option<MeterView<'a>>,
+    pub spectrogram: Option<SpectrogramView<'a>>,
 }
 
 /// Live meter values for the strip (dB / LUFS; -200 = no reading).
@@ -156,6 +181,7 @@ struct Pipelines {
     wave: Option<wgpu::RenderPipeline>,
     overlay: Option<wgpu::RenderPipeline>,
     meters: Option<wgpu::RenderPipeline>,
+    spectrogram: Option<wgpu::RenderPipeline>,
 }
 
 pub struct Renderer {
@@ -183,6 +209,11 @@ pub struct Renderer {
     theme_ubuf: wgpu::Buffer,
     theme_bg: wgpu::BindGroup,
     meter_ubuf: wgpu::Buffer,
+    sg_ubuf: wgpu::Buffer,
+    sg_tex: wgpu::Texture,
+    sg_bg: wgpu::BindGroup,
+    sg_layout: wgpu::PipelineLayout,
+    sg_blank: Vec<[f32; 2]>,
     /// Meter strip text layer: texture, bind group, and what it was drawn from.
     meter_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
     meter_text_key: String,
@@ -203,13 +234,13 @@ pub struct Renderer {
     wave_layout: wgpu::PipelineLayout,
     present_layout: wgpu::PipelineLayout,
     pipes: Pipelines,
-    shaders: Vec<Watched>, // beam, gonio, spectrum, present, wave, overlay, common, meters
+    shaders: Vec<Watched>, // beam, gonio, spectrum, present, wave, overlay, common, meters, spectrogram
     frame_no: u32,
 }
 
 /// Index of shaders/common.wgsl, and the shaders it is prepended to.
 const COMMON: usize = 6;
-const PANELS: [usize; 4] = [1, 2, 4, 7];
+const PANELS: [usize; 5] = [1, 2, 4, 7, 8];
 
 fn shader_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shaders")
@@ -318,6 +349,23 @@ impl Renderer {
         let overlay_ubuf = buf("overlay u", 32, uni);
         let theme_ubuf = buf("theme u", 192, uni);
         let meter_ubuf = buf("meter u", 160, uni);
+        let sg_ubuf = buf("spectrogram u", 80, uni);
+        // Spectrogram ring: x = frequency row, y = time column; (dB, pan).
+        let sg_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("spectrogram"),
+            size: wgpu::Extent3d {
+                width: crate::spectrogram::ROWS as u32,
+                height: crate::spectrogram::COLS as u32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let sg_view = sg_tex.create_view(&Default::default());
 
         use wgpu::ShaderStages as S;
         let uniform_entry = |binding, vis| wgpu::BindGroupLayoutEntry {
@@ -364,6 +412,22 @@ impl Renderer {
         let spec_bgl = bgl("spectrum", &[uniform_entry(0, S::FRAGMENT), storage_entry(1)]);
         let wave_bgl = bgl("wave", &[uniform_entry(0, S::FRAGMENT), storage_entry(1), tex_entry(2)]);
         let theme_bgl = bgl("theme", &[uniform_entry(0, S::FRAGMENT)]);
+        let sg_bgl = bgl(
+            "spectrogram",
+            &[
+                uniform_entry(0, S::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: S::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        );
 
         let bg = |layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry]| {
             device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries })
@@ -381,6 +445,7 @@ impl Renderer {
         let spec_bg = bg(&spec_bgl, &[e_buf(0, &spec_ubuf), e_buf(1, &spec_sbuf)]);
         let wave_bg = bg(&wave_bgl, &[e_buf(0, &wave_ubuf), e_buf(1, &wave_sbuf), e_tex(2, &scope_view)]);
         let theme_bg = bg(&theme_bgl, &[e_buf(0, &theme_ubuf)]);
+        let sg_bg = bg(&sg_bgl, &[e_buf(0, &sg_ubuf), e_tex(1, &sg_view)]);
         let present_bg = bg(&tex_bgl, &[e_buf(0, &present_ubuf), e_tex(1, &canvas_view), e_samp(2)]);
 
         let pl = |layouts: &[&wgpu::BindGroupLayout]| {
@@ -395,9 +460,10 @@ impl Renderer {
         let gonio_layout = pl(&[&tex_bgl, &theme_bgl]);
         let spec_layout = pl(&[&spec_bgl, &theme_bgl]);
         let wave_layout = pl(&[&wave_bgl, &theme_bgl]);
+        let sg_layout = pl(&[&sg_bgl, &theme_bgl]);
         let present_layout = pl(&[&tex_bgl]);
 
-        let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common", "meters"]
+        let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common", "meters", "spectrogram"]
             .iter()
             .map(|n| Watched { path: shader_dir().join(format!("{n}.wgsl")), mtime: None })
             .collect();
@@ -427,6 +493,11 @@ impl Renderer {
             theme_ubuf,
             theme_bg,
             meter_ubuf,
+            sg_ubuf,
+            sg_tex,
+            sg_bg,
+            sg_layout,
+            sg_blank: Vec::new(),
             meter_text: None,
             meter_text_key: String::new(),
             overlay: None,
@@ -577,6 +648,7 @@ impl Renderer {
             3 => vec![mk(&self.present_layout, "vs_full", "fs", surface_fmt, None, &[])],
             4 => vec![mk(&self.wave_layout, "vs_full", "fs", HDR, Some(over), &[])],
             7 => vec![mk(&self.gonio_layout, "vs_full", "fs", HDR, Some(over), &[])],
+            8 => vec![mk(&self.sg_layout, "vs_full", "fs", HDR, Some(over), &[])],
             _ => vec![mk(
                 &self.present_layout,
                 "vs_full",
@@ -601,6 +673,7 @@ impl Renderer {
             3 => self.pipes.present = it.next(),
             4 => self.pipes.wave = it.next(),
             7 => self.pipes.meters = it.next(),
+            8 => self.pipes.spectrogram = it.next(),
             _ => self.pipes.overlay = it.next(),
         }
         true
@@ -761,6 +834,42 @@ impl Renderer {
                     [mv.momentary_max, mv.over[0], mv.over[1], line_px],
                     [geom.y_top, geom.y_bot, strip::KNEE_DB, strip::KNEE_FRAC],
                     [strip::BOTTOM_DB, geom.lamp_h, geom.lamp_gap, p.grid as u32 as f32],
+                ]),
+            );
+        }
+        if let (Some(sg), Some(rect)) = (&p.spectrogram, spec_rect) {
+            use crate::spectrogram::{COLS, ROWS, SILENT_DB};
+            let row = |slot: usize| wgpu::TexelCopyTextureInfo {
+                texture: &self.sg_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y: slot as u32, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            };
+            let layout = |rows: u32| wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ROWS as u32 * 8),
+                rows_per_image: Some(rows),
+            };
+            if sg.reset {
+                if self.sg_blank.is_empty() {
+                    self.sg_blank = vec![[SILENT_DB, 0.0]; ROWS * COLS];
+                }
+                let size = wgpu::Extent3d { width: ROWS as u32, height: COLS as u32, depth_or_array_layers: 1 };
+                self.queue.write_texture(row(0), bytes(&self.sg_blank), layout(COLS as u32), size);
+            }
+            for (slot, cells) in sg.uploads {
+                let size = wgpu::Extent3d { width: ROWS as u32, height: 1, depth_or_array_layers: 1 };
+                self.queue.write_texture(row(*slot), bytes(cells), layout(1), size);
+            }
+            self.queue.write_buffer(
+                &self.sg_ubuf,
+                0,
+                bytes(&[
+                    rect,
+                    [COLS as f32, ROWS as f32, sg.head as f32, sg.frac],
+                    [sg.span_secs, p.db_range.0, p.db_range.1, p.grid as u32 as f32],
+                    [line_px, p.exposure / 10.0, sg.now_secs, sg.grid_step],
+                    [p.f_range.0, p.f_range.1, 0.35, 0.0],
                 ]),
             );
         }
@@ -946,6 +1055,7 @@ impl Renderer {
             let (right_pipe, right_bg) = match p.right {
                 RightPanel::Spectrum => (&self.pipes.spectrum, &self.spec_bg),
                 RightPanel::Scope => (&self.pipes.wave, &self.wave_bg),
+                RightPanel::Spectrogram => (&self.pipes.spectrogram, &self.sg_bg),
             };
             if let (Some(pipe), true) = (right_pipe, spec_rect.is_some()) {
                 rp.set_pipeline(pipe);

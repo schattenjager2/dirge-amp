@@ -3,7 +3,7 @@
 A measurement-grade music visualizer. Left panel: goniometer, polar sample
 display, or phase portrait, drawn with a physically modeled CRT beam, plus a
 stereo correlation meter. Right panel: a calibrated log-frequency spectrum
-analyzer or a multi-trace waveform scope. Optional meter strip: true peak,
+analyzer, a multi-trace waveform scope, or a scrolling spectrogram. Optional meter strip: true peak,
 RMS, and EBU R128 loudness. Built for watching, OBS capture, and live use.
 
 ## Run
@@ -27,8 +27,8 @@ is supersampled and the look doesn't change with window size.
 | tab | layout: both / left / right |
 | l | left panel: goniometer / polar / phase portrait |
 | d | phase portrait delay: 0.5 / 1 / 2 / 5 / 10 ms |
-| w | right panel: spectrum / waveform scope |
-| b | scope timebase 5 / 10 / 20 / 50 / 100 ms across the screen |
+| w | right panel: spectrum / waveform scope / spectrogram |
+| b | scope timebase 5 / 10 / 20 / 50 / 100 ms across the screen; spectrogram span 5 / 10 / 20 / 60 s |
 | r | scope trigger: free-run / triggered |
 | a | acquisition: sample / average / envelope |
 | A | average / envelope depth: 4 / 16 / 64 / 256 sweeps |
@@ -96,6 +96,7 @@ error is reported in the terminal and the last working version stays on screen.
 - `spectrum.wgsl` — spectrum panel and grid
 - `wave.wgsl` — dual-trace waveform scope (L upper lane, R lower)
 - `present.wgsl` — downscale, sRGB encode, dither
+- `spectrogram.wgsl` — spectrogram panel (analysis in `src/spectrogram.rs`)
 - `meters.wgsl` — meter strip (layout in `src/strip.rs`)
 - `common.wgsl` — shared theme "material" (emitted light vs. absorbed ink),
   prepended to the gonio, spectrum and wave shaders
@@ -132,6 +133,15 @@ error is reported in the terminal and the last working version stays on screen.
   in time with the full signal and sum back to it exactly. Stack shows all
   three (mono) like a mixer EQ column, triggered on the low band. Levels are
   true, not normalized, so a quiet band reads small; use zoom.
+- Spectrogram: 4096-sample Blackman-Harris STFT, 4x zero-padded, 1024
+  columns across the span and 768 log-frequency rows (20 Hz to 20 kHz),
+  calibrated like the spectrum (tilt applies). Columns are anchored to track
+  time, so the image doesn't depend on frame rate; after a seek, history is
+  recomputed from the file and paints in right to left within a per-frame
+  budget. Each cell also stores stereo position (R vs L power), which Stereo
+  Pair shows as hue; P7 shows fresh signal blue-white settling to its
+  afterglow; Plotter prints it like a sound spectrograph. Brightness is
+  monotonic in level (gamma 2.2 from -90 to 0 dB; up/down adjusts).
 - Playback runs at the file's native sample rate when the device allows it.
 
 ## Env vars
