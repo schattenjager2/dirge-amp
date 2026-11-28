@@ -8,7 +8,6 @@ struct Theme {
     grid: vec4<f32>,
     trace: vec4<f32>,
     hot: vec4<f32>,   // w: tone-mapped level where the hot color takes over
-    glow: vec4<f32>,  // w: halo strength
     after: vec4<f32>, // slow phosphor layer color; w: weight (0 = none)
     left: vec4<f32>,
     right: vec4<f32>,
@@ -36,7 +35,7 @@ fn stroke(col: vec3<f32>, c: f32, color: vec3<f32>) -> vec3<f32> {
     return mix(col, color, c);
 }
 
-// Diffuse light (fills, halos, grid). Emissive: adds light. Ink: a wash
+// Diffuse light (fills, grid). Emissive: adds light. Ink: a wash
 // whose density grows with `amount`.
 fn wash(col: vec3<f32>, amount: f32, color: vec3<f32>) -> vec3<f32> {
     if (is_ink()) {

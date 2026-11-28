@@ -56,7 +56,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   h            theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter
   v            meter strip on/off
   n / N        overview waveform on/off; N: span 30 s / 1 min / 2 min
-  j            file card on/off (format, rate, channels, time)
+  j            file card on/off (format, rate, channels, output, tempo, time)
   up/down      beam brightness       z            zoom 1x / 2x / 4x (both scopes)
   p            persistence           t            spectrum tilt 0 / 3 / 4.5 dB/oct
   o            smoothing off / 1/24 / 1/12 / 1/6 octave

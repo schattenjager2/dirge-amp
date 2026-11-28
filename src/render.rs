@@ -429,7 +429,7 @@ impl Renderer {
             buf("wave data", (WAVE_MAX_POINTS * MAX_WAVE_LANES * 16) as u64, wgpu::BufferUsages::STORAGE);
         let present_ubuf = buf("present u", 32, uni);
         let overlay_ubuf = buf("overlay u", 32, uni);
-        let theme_ubuf = buf("theme u", 192, uni);
+        let theme_ubuf = buf("theme u", 176, uni);
         let meter_ubuf = buf("meter u", 160, uni);
         let sg_ubuf = buf("spectrogram u", 80, uni);
         let ov_ubuf = buf("overview u", 48, uni);

@@ -36,8 +36,6 @@ struct Spec {
     hot: [f32; 3],
     /// Signal level (0-1, after tone mapping) where the hot color takes over.
     hot_start: f32,
-    glow: [f32; 3],
-    glow_strength: f32,
     /// Slow phosphor layer (P7): color, weight, and decay time multiplier.
     after: [f32; 3],
     after_weight: f32,
@@ -79,8 +77,6 @@ impl Theme {
                     trace,
                     hot: [1.0, 1.0, 1.0],
                     hot_start: 0.55,
-                    glow: trace,
-                    glow_strength: 0.16,
                     after: none,
                     after_weight: 0.0,
                     after_decay: 1.0,
@@ -101,8 +97,6 @@ impl Theme {
                     trace,
                     hot: [0.72, 1.0, 0.78],
                     hot_start: 0.75,
-                    glow: trace,
-                    glow_strength: 0.20,
                     after: none,
                     after_weight: 0.0,
                     after_decay: 1.0,
@@ -123,8 +117,6 @@ impl Theme {
                     trace,
                     hot: [0.92, 0.95, 1.0],
                     hot_start: 0.6,
-                    glow: trace,
-                    glow_strength: 0.14,
                     after: [0.62, 0.86, 0.10],
                     after_weight: 0.18,
                     after_decay: 4.0,
@@ -145,8 +137,6 @@ impl Theme {
                     trace,
                     hot: [1.0, 1.0, 1.0],
                     hot_start: 0.65,
-                    glow: trace,
-                    glow_strength: 0.12,
                     after: none,
                     after_weight: 0.0,
                     after_decay: 1.0,
@@ -167,8 +157,6 @@ impl Theme {
                     trace,
                     hot: [1.0, 0.36, 0.03],
                     hot_start: 0.6,
-                    glow: trace,
-                    glow_strength: 0.24,
                     after: none,
                     after_weight: 0.0,
                     after_decay: 1.0,
@@ -191,8 +179,6 @@ impl Theme {
                     trace: ink,
                     hot: ink,
                     hot_start: 1.0,
-                    glow: ink,
-                    glow_strength: 0.0,
                     after: none,
                     after_weight: 0.0,
                     after_decay: 1.0,
@@ -208,7 +194,7 @@ impl Theme {
     }
 
     /// Theme uniform for the shaders (matches `Theme` in shaders/common.wgsl).
-    pub fn uniform(self) -> [[f32; 4]; 12] {
+    pub fn uniform(self) -> [[f32; 4]; 11] {
         let s = self.spec();
         let v = |c: [f32; 3], w: f32| [c[0], c[1], c[2], w];
         [
@@ -217,7 +203,6 @@ impl Theme {
             v(s.grid, 0.0),
             v(s.trace, 0.0),
             v(s.hot, s.hot_start),
-            v(s.glow, s.glow_strength),
             v(s.after, s.after_weight),
             v(s.left, 0.0),
             v(s.right, 0.0),

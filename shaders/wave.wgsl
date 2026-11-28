@@ -135,8 +135,7 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
             let e = textureLoad(phosphor, vec2<i32>(px), 0);
             col = beam(col, e.r, e.g, u.q.w, tint);
         } else {
-            // Soft phosphor halo under a crisp core.
-            col = wash(col, theme.glow.w * exp(-d / (lw * 3.0)), tint);
+            // Vector mode: a crisp antialiased stroke, nothing else.
             col = stroke(col, cov(d, lw), tint);
         }
     }
