@@ -42,7 +42,7 @@ is supersampled and the look doesn't change with window size.
 | p | persistence 15 / 35 / 100 / 300 ms |
 | t | spectrum tilt 0 / 3 / 4.5 dB/oct |
 | o | spectrum smoothing off / 1/24 / 1/12 / 1/6 octave |
-| g | grid on/off |
+| g | grid and axis labels on/off |
 | f | fullscreen |
 | [ / ] | visual sync -/+ 5 ms |
 | i | show / hide on-screen help (with current settings) |
@@ -98,6 +98,9 @@ error is reported in the terminal and the last working version stays on screen.
 - `present.wgsl` — downscale, sRGB encode, dither
 - `spectrogram.wgsl` — spectrogram panel (analysis in `src/spectrogram.rs`)
 - `meters.wgsl` — meter strip (layout in `src/strip.rs`)
+- Axis labels (spectrum: Hz along the bottom, -30/-60 dB at left;
+  spectrogram: Hz at left) are rasterized once per layout in `src/labels.rs`
+  and drawn in the grid color with a faint halo in the panel's own color.
 - `common.wgsl` — shared theme "material" (emitted light vs. absorbed ink),
   prepended to the gonio, spectrum and wave shaders
 

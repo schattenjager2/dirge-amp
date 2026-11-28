@@ -214,6 +214,10 @@ pub struct Renderer {
     sg_bg: wgpu::BindGroup,
     sg_layout: wgpu::PipelineLayout,
     sg_blank: Vec<[f32; 2]>,
+    label_bgl: wgpu::BindGroupLayout,
+    /// Right-panel axis labels: texture, bind group, and what they were drawn for.
+    labels: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    labels_key: String,
     /// Meter strip text layer: texture, bind group, and what it was drawn from.
     meter_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
     meter_text_key: String,
@@ -412,6 +416,7 @@ impl Renderer {
         let spec_bgl = bgl("spectrum", &[uniform_entry(0, S::FRAGMENT), storage_entry(1)]);
         let wave_bgl = bgl("wave", &[uniform_entry(0, S::FRAGMENT), storage_entry(1), tex_entry(2)]);
         let theme_bgl = bgl("theme", &[uniform_entry(0, S::FRAGMENT)]);
+        let label_bgl = bgl("labels", &[tex_entry(0)]);
         let sg_bgl = bgl(
             "spectrogram",
             &[
@@ -458,9 +463,9 @@ impl Renderer {
         let beam_layout = pl(&[&beam_bgl]);
         let empty_layout = pl(&[]);
         let gonio_layout = pl(&[&tex_bgl, &theme_bgl]);
-        let spec_layout = pl(&[&spec_bgl, &theme_bgl]);
+        let spec_layout = pl(&[&spec_bgl, &theme_bgl, &label_bgl]);
         let wave_layout = pl(&[&wave_bgl, &theme_bgl]);
-        let sg_layout = pl(&[&sg_bgl, &theme_bgl]);
+        let sg_layout = pl(&[&sg_bgl, &theme_bgl, &label_bgl]);
         let present_layout = pl(&[&tex_bgl]);
 
         let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common", "meters", "spectrogram"]
@@ -498,6 +503,9 @@ impl Renderer {
             sg_bg,
             sg_layout,
             sg_blank: Vec::new(),
+            label_bgl,
+            labels: None,
+            labels_key: String::new(),
             meter_text: None,
             meter_text_key: String::new(),
             overlay: None,
@@ -759,6 +767,44 @@ impl Renderer {
         }
     }
 
+    /// Re-rasterize the right panel's axis labels when the panel or its mode changes.
+    fn update_labels(&mut self, axis: crate::labels::Axis, rect: [f32; 4], p: &FrameParams) {
+        let key = format!("{axis:?}{rect:?}{:?}{:?}", p.f_range, p.db_range);
+        if key == self.labels_key && self.labels.is_some() {
+            return;
+        }
+        self.labels_key = key;
+        let unit = self.canvas_size.1 as f32 / 2160.0;
+        let img = crate::labels::build(axis, rect, unit, p.f_range, p.db_range);
+        let size = wgpu::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 };
+        if !self.labels.as_ref().is_some_and(|(t, _)| t.size() == size) {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("labels"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rg8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("labels"),
+                layout: &self.label_bgl,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
+            });
+            self.labels = Some((tex, bg));
+        }
+        let (tex, _) = self.labels.as_ref().unwrap();
+        self.queue.write_texture(
+            tex.as_image_copy(),
+            &img.pixels,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(img.width * 2), rows_per_image: None },
+            size,
+        );
+    }
+
     /// Re-rasterize the strip's text layer when its content or size changes.
     fn update_meter_text(&mut self, geom: &strip::Geom, readouts: &[(String, String)]) {
         let key = format!("{:?}{:?}", geom.rect, readouts);
@@ -836,6 +882,14 @@ impl Renderer {
                     [strip::BOTTOM_DB, geom.lamp_h, geom.lamp_gap, p.grid as u32 as f32],
                 ]),
             );
+        }
+        let axis = match p.right {
+            RightPanel::Spectrum => Some(crate::labels::Axis::Spectrum),
+            RightPanel::Spectrogram => Some(crate::labels::Axis::Spectrogram),
+            RightPanel::Scope => None,
+        };
+        if let (Some(axis), Some(rect)) = (axis, spec_rect) {
+            self.update_labels(axis, rect, p);
         }
         if let (Some(sg), Some(rect)) = (&p.spectrogram, spec_rect) {
             use crate::spectrogram::{COLS, ROWS, SILENT_DB};
@@ -1057,9 +1111,13 @@ impl Renderer {
                 RightPanel::Scope => (&self.pipes.wave, &self.wave_bg),
                 RightPanel::Spectrogram => (&self.pipes.spectrogram, &self.sg_bg),
             };
-            if let (Some(pipe), true) = (right_pipe, spec_rect.is_some()) {
+            let labels_ready = p.right == RightPanel::Scope || self.labels.is_some();
+            if let (Some(pipe), true, true) = (right_pipe, spec_rect.is_some(), labels_ready) {
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, right_bg, &[]);
+                if let (true, Some((_, lbg))) = (p.right != RightPanel::Scope, &self.labels) {
+                    rp.set_bind_group(2, lbg, &[]);
+                }
                 rp.draw(0..3, 0..1);
             }
             if let (Some(pipe), Some((_, bg)), true) =

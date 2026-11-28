@@ -9,6 +9,20 @@ struct SpecU {
 @group(0) @binding(0) var<uniform> u: SpecU;
 @group(0) @binding(1) var<storage, read> spec: array<vec2<f32>>;
 
+// Axis labels (src/labels.rs): R = text, G = halo (text dilated a few px).
+@group(2) @binding(0) var labels: texture_2d<f32>;
+
+fn labels_over(col: vec3<f32>, px: vec2<f32>, origin: vec2<f32>, halo: f32) -> vec3<f32> {
+    let size = vec2<i32>(textureDimensions(labels));
+    let p = vec2<i32>(floor(px - origin));
+    if (p.x < 0 || p.y < 0 || p.x >= size.x || p.y >= size.y) {
+        return col;
+    }
+    let t = textureLoad(labels, p, 0).rg;
+    let c = mix(col, theme.panel.rgb, t.y * halo);
+    return stroke(c, t.x * 0.8, theme.grid.rgb);
+}
+
 @vertex
 fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
     let x = f32((vi << 1u) & 2u);
@@ -104,5 +118,8 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     col = stroke(col, cov(dp, lw * 0.45), theme.peak.rgb);
     col = stroke(col, cov(dc, lw), theme.trace.rgb);
 
+    if (u.p.w > 0.5) {
+        col = labels_over(col, px, r.xy, 0.5);
+    }
     return vec4<f32>(col, 1.0);
 }

@@ -1,4 +1,5 @@
 mod analysis;
+mod labels;
 mod meters;
 mod audio;
 mod render;
@@ -328,16 +329,25 @@ impl App {
             }
         });
         self.loading = Some((name, rx));
+        self.loudness = None;
         self.loudness_rx = Some(lrx);
     }
 
     fn poll_loading(&mut self) {
-        if let Some(rx) = &self.loudness_rx {
-            if let Ok(l) = rx.try_recv() {
-                self.loudness = Some(Arc::new(l));
-                self.loudness_rx = None;
+        self.poll_track();
+        // Only after the track is in place: for short files the analysis can
+        // finish in the same frame the track arrives.
+        if self.loading.is_none() {
+            if let Some(rx) = &self.loudness_rx {
+                if let Ok(l) = rx.try_recv() {
+                    self.loudness = Some(Arc::new(l));
+                    self.loudness_rx = None;
+                }
             }
         }
+    }
+
+    fn poll_track(&mut self) {
         let Some((_, rx)) = &self.loading else { return };
         let Ok(result) = rx.try_recv() else { return };
         self.loading = None;
@@ -361,7 +371,6 @@ impl App {
                         self.scope_sig = None;
                         self.meters.reset();
                         self.sg.invalidate();
-                        self.loudness = None;
                     }
                     Err(e) => eprintln!("audio output failed: {e}"),
                 }
