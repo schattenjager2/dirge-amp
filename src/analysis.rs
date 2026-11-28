@@ -71,7 +71,7 @@ fn sinc(x: f64) -> f64 {
 
 /// Pearson correlation of L and R over the `len` frames ending at `pos`.
 /// +1 = mono, 0 = uncorrelated/wide, -1 = out of phase.
-pub fn correlation(track: &Track, pos: f64, len: usize) -> f32 {
+pub fn correlation<S: Frames + ?Sized>(track: &S, pos: f64, len: usize) -> f32 {
     let end = pos as i64;
     let (mut lr, mut ll, mut rr) = (0.0f64, 0.0f64, 0.0f64);
     for i in (end - len as i64)..end {

@@ -1,8 +1,9 @@
 # dirge-viz
 
-A measurement-grade music visualizer: goniometer (vectorscope) with a
-physically modeled CRT beam, stereo correlation meter, and either a calibrated
-log-frequency spectrum analyzer or a dual-trace waveform scope. Built for watching, OBS capture, and live use.
+A measurement-grade music visualizer. Left panel: goniometer, polar sample
+display, or phase portrait, drawn with a physically modeled CRT beam, plus a
+stereo correlation meter. Right panel: a calibrated log-frequency spectrum
+analyzer or a multi-trace waveform scope. Built for watching, OBS capture, and live use.
 
 ## Run
 
@@ -23,13 +24,15 @@ is supersampled and the look doesn't change with window size.
 | left / right | seek 5 s (shift: 30 s) |
 | home | back to start |
 | tab | layout: both / left / right |
+| l | left panel: goniometer / polar / phase portrait |
+| d | phase portrait delay: 0.5 / 1 / 2 / 5 / 10 ms |
 | w | right panel: spectrum / waveform scope |
 | b | scope timebase 5 / 10 / 20 / 50 / 100 ms across the screen |
 | r | scope trigger: free-run / triggered |
 | a | acquisition: sample / average / envelope |
 | A | average / envelope depth: 4 / 16 / 64 / 256 sweeps |
 | m | scope lanes: L/R or mid/side |
-| e | scope band: full / low / mid / high / stack |
+| e | band focus: full / low / mid / high / stack (both panels and the correlation meter) |
 | c | scope CRT phosphor: physical beam with persistence (uses `p`) |
 | h | theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter |
 | up / down | beam brightness |
@@ -70,7 +73,7 @@ Shaders in `shaders/` hot-reload on save while the app runs. A shader with an
 error is reported in the terminal and the last working version stays on screen.
 
 - `beam.wgsl` — scope beam (time-integrated moving Gaussian spot) and persistence
-- `gonio.wgsl` — scope panel, graticule, correlation meter
+- `gonio.wgsl` — left panel graticules (goniometer, polar, phase), correlation meter
 - `spectrum.wgsl` — spectrum panel and grid
 - `wave.wgsl` — dual-trace waveform scope (L upper lane, R lower)
 - `present.wgsl` — downscale, sRGB encode, dither
@@ -84,6 +87,16 @@ error is reported in the terminal and the last working version stays on screen.
   tilt pivots at 1 kHz.
 - Scope: every sample is drawn, Lanczos-3 upsampled 4x between samples. Outer
   diamond = digital full scale; inner = -6 dBFS. Mono is vertical.
+- Polar: angle = stereo position from mid/side (polarity folded into the
+  upper half; mono straight up, L/R at 45 degrees, out-of-phase flat),
+  radius = max(|L|, |R|), so the outer semicircle is digital full scale.
+  Drawn as dots, since folding would otherwise create false connecting lines.
+- Phase portrait: x = mid signal now, y = mid signal a fixed delay earlier
+  (a delay embedding). Tones draw ellipses, harmonics nested loops, decays
+  spiral inward, noise fills in. The delay is a fixed user choice.
+- Band focus also filters the left panel and the correlation meter (stack
+  shows full range there): the low-band goniometer and correlation are a
+  direct "is the bass mono?" check.
 - Waveform scope: lane centers are zero, outer lines full scale, inner -6 dBFS.
   Triggered mode locks to the steepest rising zero crossing of the low-passed
   mid signal within the previous 30 ms.

@@ -19,6 +19,9 @@ use crate::theme::Theme;
 pub const GONIO_SIZE: u32 = 2048;
 /// Fraction of the goniometer texture from center to the full-scale diamond tip.
 pub const GONIO_SCALE: f32 = 0.47;
+/// Polar display: origin height and full-scale radius, as fractions of the panel.
+pub const POLAR_ORIGIN_Y: f32 = 0.72;
+pub const POLAR_RADIUS: f32 = 0.44;
 pub const MAX_SEGMENTS: usize = 1 << 16;
 pub const SPEC_COLS: usize = 1600;
 pub const WAVE_MAX_POINTS: usize = 8192;
@@ -45,6 +48,26 @@ pub enum LayoutMode {
     Both,
     Gonio,
     Right,
+}
+
+/// What the left-hand panel shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LeftPanel {
+    /// Vectorscope: mid vertical, side horizontal.
+    Goniometer,
+    /// Polar sample: angle = stereo position, radius = level.
+    Polar,
+    /// Delay embedding: the signal against itself a moment earlier.
+    Phase,
+}
+
+impl LeftPanel {
+    pub const ALL: [LeftPanel; 3] = [LeftPanel::Goniometer, LeftPanel::Polar, LeftPanel::Phase];
+
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
 }
 
 /// What the right-hand panel shows.
@@ -81,6 +104,7 @@ pub struct FrameParams<'a> {
     pub f_range: (f32, f32),
     pub grid: bool,
     pub layout: LayoutMode,
+    pub left: LeftPanel,
     pub right: RightPanel,
     /// Waveform scope, per point and lane (index = point * lanes + lane):
     /// (trace, envelope low, envelope high, 0).
@@ -263,7 +287,7 @@ impl Renderer {
         );
         let beam_ubuf = buf("beam u", 16, uni);
         let scope_beam_ubuf = buf("scope beam u", 16, uni);
-        let gonio_ubuf = buf("gonio u", 64, uni);
+        let gonio_ubuf = buf("gonio u", 80, uni);
         let spec_ubuf = buf("spec u", 48, uni);
         let spec_sbuf = buf("spec data", (SPEC_COLS * 8) as u64, wgpu::BufferUsages::STORAGE);
         let wave_ubuf = buf("wave u", 64, uni);
@@ -653,6 +677,7 @@ impl Renderer {
                 bar_rect,
                 [p.corr, p.zoom, GONIO_SCALE, p.grid as u32 as f32],
                 [p.exposure, line_px, 0.0, 0.0],
+                [p.left as u32 as f32, POLAR_ORIGIN_Y, POLAR_RADIUS, 0.0],
             ]),
         );
         let s = spec_rect.unwrap_or([0.0; 4]);

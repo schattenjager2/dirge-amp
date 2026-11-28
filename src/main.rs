@@ -20,7 +20,8 @@ use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
 
 use analysis::Spectrum;
 use audio::{Player, Track};
-use render::{FrameParams, LayoutMode, Renderer, RightPanel, Segment};
+use analysis::Frames;
+use render::{FrameParams, LayoutMode, LeftPanel, Renderer, RightPanel, Segment};
 use scope::{Acquisition, Band, Lanes, Scope, ScopeParams};
 use theme::Theme;
 
@@ -29,6 +30,8 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
 
   space        play / pause          left/right   seek 5 s (shift: 30 s)
   home         back to start         tab          layout: both / left / right
+  l            left panel: goniometer / polar / phase portrait
+  d            phase portrait delay 0.5 / 1 / 2 / 5 / 10 ms
   w            right panel: spectrum / waveform scope
   b            scope timebase 5 / 10 / 20 / 50 / 100 ms
   r            scope trigger: free-run / triggered
@@ -50,6 +53,10 @@ const PERSISTENCE: [f32; 4] = [0.015, 0.035, 0.100, 0.300];
 const ZOOM: [f32; 3] = [1.0, 2.0, 4.0];
 const TIMEBASE_MS: [f64; 5] = [5.0, 10.0, 20.0, 50.0, 100.0];
 const DEPTH: [u32; 4] = [4, 16, 64, 256];
+const DELAY_MS: [f64; 5] = [0.5, 1.0, 2.0, 5.0, 10.0];
+/// Polar mode draws dots rather than a connected path; this brings their
+/// brightness in line with the line-drawn modes.
+const POLAR_DOT_ENERGY: f32 = 5.0;
 const TILT: [f32; 3] = [0.0, 3.0, 4.5];
 const SMOOTHING: [f32; 4] = [0.0, 1.0 / 24.0, 1.0 / 12.0, 1.0 / 6.0];
 const SMOOTHING_NAME: [&str; 4] = ["off", "1/24", "1/12", "1/6"];
@@ -62,6 +69,8 @@ struct Knobs {
     smoothing: usize,
     grid: bool,
     layout: LayoutMode,
+    left: LeftPanel,
+    delay: usize,
     right: RightPanel,
     timebase: usize,
     trigger: bool,
@@ -88,12 +97,21 @@ fn index_of<T: Copy + Into<f64>>(list: &[T], v: &str) -> Option<usize> {
 }
 
 impl Knobs {
+    fn crossover(&self) -> analysis::Crossover {
+        analysis::Crossover {
+            low_hz: self.band_low_hz.min(self.band_high_hz),
+            high_hz: self.band_high_hz.max(self.band_low_hz),
+        }
+    }
+
     /// Settings file contents (see settings.rs). The help overlay isn't saved.
     fn to_text(&self) -> String {
         let on = |b: bool| if b { "on" } else { "off" };
         [
             format!("theme {:?}", self.theme),
             format!("layout {:?}", self.layout),
+            format!("left {:?}", self.left),
+            format!("delay_ms {}", DELAY_MS[self.delay]),
             format!("right {:?}", self.right),
             format!("lanes {:?}", self.lanes),
             format!("band {:?}", self.band),
@@ -124,6 +142,8 @@ impl Knobs {
                 self.layout = pick(&[LayoutMode::Both, LayoutMode::Gonio, LayoutMode::Right], v)
                     .unwrap_or(self.layout)
             }
+            "left" => self.left = pick(&LeftPanel::ALL, v).unwrap_or(self.left),
+            "delay_ms" => self.delay = index_of(&DELAY_MS, v).unwrap_or(self.delay),
             "right" => {
                 self.right = pick(&[RightPanel::Spectrum, RightPanel::Scope], v).unwrap_or(self.right)
             }
@@ -184,6 +204,8 @@ struct App {
     scope: Scope,
     /// Settings the waveform phosphor image was drawn with; a change clears it.
     scope_sig: Option<(LayoutMode, Lanes, Band, usize, usize, bool)>,
+    /// Settings the left-panel beam image was drawn with; a change clears it.
+    gonio_sig: Option<(LeftPanel, usize, Band, usize)>,
     segments: Vec<Segment>,
     last_pos: f64,
     last_pt: Option<[f32; 2]>,
@@ -215,6 +237,7 @@ impl App {
             spec_cols: vec![[analysis::DB_BOTTOM; 2]; render::SPEC_COLS],
             scope: Scope::default(),
             scope_sig: None,
+            gonio_sig: None,
             segments: Vec::with_capacity(render::MAX_SEGMENTS),
             last_pos: 0.0,
             last_pt: None,
@@ -235,6 +258,8 @@ impl App {
                 smoothing: 0,
                 grid: true,
                 layout: LayoutMode::Both,
+                left: LeftPanel::Goniometer,
+                delay: 2,
                 right: RightPanel::Spectrum,
                 timebase: 2,
                 trigger: false,
@@ -370,6 +395,8 @@ impl App {
             }
             "c" => self.k.phosphor = !self.k.phosphor,
             "e" => self.k.band = self.k.band.next(),
+            "l" => self.k.left = self.k.left.next(),
+            "d" => self.k.delay = (self.k.delay + 1) % DELAY_MS.len(),
             "h" => self.k.theme = self.k.theme.next(),
             "o" => self.k.smoothing = (self.k.smoothing + 1) % SMOOTHING.len(),
             "[" => self.k.sync_ms -= 5.0,
@@ -378,11 +405,11 @@ impl App {
         }
     }
 
-    /// Build this frame's beam path: every sub-sample from where the last frame
-    /// stopped up to the current position, so no audio is skipped.
-    fn trace_beam(&mut self, track: &Track, pos: f64) -> bool {
+    /// Build this frame's beam path for the left panel: every sub-sample from
+    /// where the last frame stopped up to the current position, so no audio is
+    /// skipped. `src` is the full track or a band-filtered excerpt of it.
+    fn trace_beam(&mut self, src: &dyn Frames, sr: f64, pos: f64) -> bool {
         self.segments.clear();
-        let sr = track.sample_rate as f64;
         let delta = pos - self.last_pos;
         if delta == 0.0 {
             return false;
@@ -394,24 +421,53 @@ impl App {
             self.last_pt = None;
         }
         let g = render::GONIO_SIZE as f32;
-        let unit = ZOOM[self.k.zoom] * render::GONIO_SCALE * g;
-        let map = |(l, r): (f32, f32)| {
-            let (x, y) = ((r - l) * 0.5, (l + r) * 0.5);
-            [g * 0.5 + x * unit, g * 0.5 - y * unit]
+        let zoom = ZOOM[self.k.zoom];
+        let unit = zoom * render::GONIO_SCALE * g;
+        let mode = self.k.left;
+        let tau = DELAY_MS[self.k.delay] / 1000.0 * sr;
+        let point = |t: f64| -> ([f32; 2], f32) {
+            let (l, r) = analysis::sample_at(src, t);
+            // Stereo position: which channel is louder right now.
+            let pan = (r.abs() - l.abs()) / (l.abs() + r.abs()).max(1e-9);
+            let p = match mode {
+                LeftPanel::Goniometer => {
+                    let (x, y) = ((r - l) * 0.5, (l + r) * 0.5);
+                    [g * 0.5 + x * unit, g * 0.5 - y * unit]
+                }
+                LeftPanel::Polar => {
+                    // Angle from mid/side (polarity folded into the upper half),
+                    // radius = the louder channel, so full scale is a semicircle.
+                    let (mut m, mut sd) = ((l + r) * 0.5, (r - l) * 0.5);
+                    if m < 0.0 {
+                        (m, sd) = (-m, -sd);
+                    }
+                    let phi = sd.atan2(m);
+                    let rad = l.abs().max(r.abs()) * zoom * render::POLAR_RADIUS * g;
+                    [g * 0.5 + rad * phi.sin(), render::POLAR_ORIGIN_Y * g - rad * phi.cos()]
+                }
+                LeftPanel::Phase => {
+                    let (l0, r0) = analysis::sample_at(src, t - tau);
+                    let (x, y) = ((l + r) * 0.5, (l0 + r0) * 0.5);
+                    [g * 0.5 + x * unit, g * 0.5 - y * unit]
+                }
+            };
+            (p, pan)
         };
         // Energy per segment, normalized so brightness doesn't depend on sample rate.
-        let e = (48_000.0 / (sr * UPSAMPLE)) as f32;
+        let mut e = (48_000.0 / (sr * UPSAMPLE)) as f32;
+        let dots = mode == LeftPanel::Polar;
+        if dots {
+            e *= POLAR_DOT_ENERGY;
+        }
         // Sub-sample grid is anchored to absolute track time, so the path is
         // identical regardless of frame timing.
         let mut k = (start * UPSAMPLE).floor() as i64 + 1;
         let k_end = (pos * UPSAMPLE).floor() as i64;
-        let mut prev = self.last_pt.unwrap_or_else(|| map(analysis::sample_at(track, start)));
+        let mut prev = self.last_pt.unwrap_or_else(|| point(start).0);
         while k <= k_end {
-            let (l, r) = analysis::sample_at(track, k as f64 / UPSAMPLE);
-            let p = map((l, r));
-            // Stereo position: which channel is louder right now.
-            let pan = (r.abs() - l.abs()) / (l.abs() + r.abs()).max(1e-9);
-            self.segments.push(Segment { a: prev, b: p, e, pan });
+            let (p, pan) = point(k as f64 / UPSAMPLE);
+            let a = if dots { p } else { prev };
+            self.segments.push(Segment { a, b: p, e, pan });
             prev = p;
             k += 1;
         }
@@ -440,11 +496,34 @@ impl App {
             let track = player.track.clone();
             let sr = track.sample_rate as f64;
             let pos = (player.audible_pos() - self.k.sync_ms / 1000.0 * sr).max(0.0);
-            advanced = self.trace_beam(&track, pos);
+            // Band focus applies to the left panel and correlation meter too
+            // (the stack has no single stereo image, so it shows full range).
+            let band = match self.k.band {
+                Band::Low => Some(0),
+                Band::Mid => Some(1),
+                Band::High => Some(2),
+                Band::Full | Band::Stack => None,
+            };
+            let corr_len = (sr * 0.1) as usize;
+            let excerpt = band.map(|b| {
+                let tau = DELAY_MS[self.k.delay] / 1000.0 * sr;
+                let back = (pos - self.last_pos).clamp(sr / 60.0, 0.25 * sr).max(corr_len as f64) + tau;
+                let xo = self.k.crossover();
+                let pad = (0.05 * sr).max(6.0 * sr / xo.low_hz as f64);
+                let from = (pos - back - pad).floor() as i64 - 8;
+                let to = (pos + pad).ceil() as i64 + 8;
+                let [lo, mid, hi] = analysis::split_bands(&track, from, to, xo);
+                [lo, mid, hi].into_iter().nth(b).unwrap()
+            });
+            let src: &dyn Frames = match &excerpt {
+                Some(e) => e,
+                None => &*track,
+            };
+            advanced = self.trace_beam(src, sr, pos);
             self.spectrum.tilt = TILT[self.k.tilt];
             self.spectrum.smoothing = SMOOTHING[self.k.smoothing];
             self.spectrum.update(&track, pos, dt);
-            corr = analysis::correlation(&track, pos, (sr * 0.1) as usize);
+            corr = analysis::correlation(src, pos, corr_len);
             if self.k.right == RightPanel::Scope && self.k.layout != LayoutMode::Gonio {
                 let span = TIMEBASE_MS[self.k.timebase] / 1000.0 * sr;
                 let n = ((span * 2.0) as usize).clamp(1024, render::WAVE_MAX_POINTS);
@@ -454,10 +533,7 @@ impl App {
                     trigger: self.k.trigger,
                     lanes: self.k.lanes,
                     band: self.k.band,
-                    crossover: analysis::Crossover {
-                        low_hz: self.k.band_low_hz.min(self.k.band_high_hz),
-                        high_hz: self.k.band_high_hz.max(self.k.band_low_hz),
-                    },
+                    crossover: self.k.crossover(),
                     acquisition: self.k.acquisition,
                     depth: DEPTH[self.k.depth],
                 };
@@ -470,6 +546,12 @@ impl App {
             *c = [*cur, *pk];
         }
 
+        let gsig = (self.k.left, self.k.delay, self.k.band, self.k.zoom);
+        if self.gonio_sig != Some(gsig) {
+            self.gonio_sig = Some(gsig);
+            self.clear_gonio = true;
+            self.last_pt = None;
+        }
         self.sync_help();
         let sig = (self.k.layout, self.k.lanes, self.k.band, self.k.zoom, self.k.timebase, self.k.phosphor);
         let clear_scope = self.scope_sig != Some(sig);
@@ -487,6 +569,7 @@ impl App {
             f_range: (analysis::F_MIN, analysis::F_MAX),
             grid: self.k.grid,
             layout: self.k.layout,
+            left: self.k.left,
             right: self.k.right,
             wave: &self.scope.out,
             wave_lanes: self.scope.lanes(),
@@ -553,6 +636,12 @@ impl App {
                 LayoutMode::Gonio => "left only",
                 LayoutMode::Right => "right only",
             })),
+            ("l", format!("left panel    {}", match k.left {
+                LeftPanel::Goniometer => "goniometer",
+                LeftPanel::Polar => "polar",
+                LeftPanel::Phase => "phase portrait",
+            })),
+            ("d", format!("delay         {} ms", DELAY_MS[k.delay])),
             ("w", format!("right panel   {}", match k.right {
                 RightPanel::Spectrum => "spectrum",
                 RightPanel::Scope => "waveform",
