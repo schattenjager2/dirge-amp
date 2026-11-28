@@ -1,8 +1,10 @@
 mod analysis;
+mod meters;
 mod audio;
 mod render;
 mod scope;
 mod settings;
+mod strip;
 mod text;
 mod theme;
 
@@ -21,6 +23,8 @@ use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
 use analysis::Spectrum;
 use audio::{Player, Track};
 use analysis::Frames;
+use meters::{FileLoudness, Meters};
+use render::MeterView;
 use render::{FrameParams, LayoutMode, LeftPanel, Renderer, RightPanel, Segment};
 use scope::{Acquisition, Band, Lanes, Scope, ScopeParams};
 use theme::Theme;
@@ -40,6 +44,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   e            scope band: full / low / mid / high / stack (crossover 246 / 2484 Hz)
   c            scope CRT phosphor (beam + persistence)
   h            theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter
+  v            meter strip on/off
   up/down      beam brightness       z            zoom 1x / 2x / 4x (both scopes)
   p            persistence           t            spectrum tilt 0 / 3 / 4.5 dB/oct
   o            smoothing off / 1/24 / 1/12 / 1/6 octave
@@ -83,6 +88,7 @@ struct Knobs {
     band_high_hz: f32,
     phosphor: bool,
     theme: Theme,
+    meters: bool,
     sync_ms: f64,
     help: bool,
 }
@@ -128,6 +134,7 @@ impl Knobs {
             format!("tilt {}", TILT[self.tilt]),
             format!("smoothing {}", SMOOTHING_NAME[self.smoothing]),
             format!("grid {}", on(self.grid)),
+            format!("meters {}", on(self.meters)),
             format!("sync_ms {}", self.sync_ms),
         ]
         .join("\n")
@@ -186,6 +193,7 @@ impl Knobs {
                 self.smoothing = SMOOTHING_NAME.iter().position(|n| *n == v).unwrap_or(self.smoothing)
             }
             "grid" => self.grid = flag(v),
+            "meters" => self.meters = flag(v),
             "sync_ms" => self.sync_ms = v.parse().unwrap_or(self.sync_ms),
             _ => {}
         }
@@ -197,7 +205,13 @@ struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     player: Option<Player>,
-    loading: Option<(String, Receiver<Result<Track, String>>)>,
+    loading: Option<(String, Receiver<Result<Arc<Track>, String>>)>,
+    /// Whole-file loudness analysis, computed in the background after loading.
+    loudness: Option<Arc<FileLoudness>>,
+    loudness_rx: Option<Receiver<FileLoudness>>,
+    meters: Meters,
+    readouts: Vec<(String, String)>,
+    readouts_at: Instant,
     pending_path: Option<PathBuf>,
     spectrum: Spectrum,
     spec_cols: Vec<[f32; 2]>,
@@ -232,6 +246,11 @@ impl App {
             renderer: None,
             player: None,
             loading: None,
+            loudness: None,
+            loudness_rx: None,
+            meters: Meters::new(),
+            readouts: Vec::new(),
+            readouts_at: Instant::now(),
             pending_path: path,
             spectrum: Spectrum::new(8192, 4, render::SPEC_COLS),
             spec_cols: vec![[analysis::DB_BOTTOM; 2]; render::SPEC_COLS],
@@ -271,6 +290,7 @@ impl App {
                 band_high_hz: 2484.0,
                 phosphor: false,
                 theme: Theme::Ice,
+                meters: true,
                 sync_ms: 0.0,
                 help: false,
             },
@@ -281,13 +301,32 @@ impl App {
         let (tx, rx) = channel();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         eprintln!("loading {}", path.display());
-        std::thread::spawn(move || {
-            let _ = tx.send(audio::decode(&path));
+        let (ltx, lrx) = channel();
+        std::thread::spawn(move || match audio::decode(&path) {
+            Ok(track) => {
+                let track = Arc::new(track);
+                let _ = tx.send(Ok(track.clone()));
+                // Then the whole-file loudness pass; playback has already started.
+                let t = Instant::now();
+                let loud = FileLoudness::analyze(&track);
+                eprintln!("loudness analysis: {:.1} s", t.elapsed().as_secs_f32());
+                let _ = ltx.send(loud);
+            }
+            Err(e) => {
+                let _ = tx.send(Err(e));
+            }
         });
         self.loading = Some((name, rx));
+        self.loudness_rx = Some(lrx);
     }
 
     fn poll_loading(&mut self) {
+        if let Some(rx) = &self.loudness_rx {
+            if let Ok(l) = rx.try_recv() {
+                self.loudness = Some(Arc::new(l));
+                self.loudness_rx = None;
+            }
+        }
         let Some((_, rx)) = &self.loading else { return };
         let Ok(result) = rx.try_recv() else { return };
         self.loading = None;
@@ -300,7 +339,7 @@ impl App {
                     track.duration_secs()
                 );
                 self.player = None; // stop the old stream before opening a new one
-                match Player::new(Arc::new(track)) {
+                match Player::new(track) {
                     Ok(p) => {
                         self.player = Some(p);
                         self.spectrum.reset();
@@ -309,6 +348,8 @@ impl App {
                         self.clear_gonio = true;
                         self.scope.reset();
                         self.scope_sig = None;
+                        self.meters.reset();
+                        self.loudness = None;
                     }
                     Err(e) => eprintln!("audio output failed: {e}"),
                 }
@@ -398,6 +439,9 @@ impl App {
             "l" => self.k.left = self.k.left.next(),
             "d" => self.k.delay = (self.k.delay + 1) % DELAY_MS.len(),
             "h" => self.k.theme = self.k.theme.next(),
+            "v" => self.k.meters = !self.k.meters,
+            // Named-key tokens for DIRGE_KEYS (never produced by typing).
+            "tab" => self.k.layout = self.k.layout.next(),
             "o" => self.k.smoothing = (self.k.smoothing + 1) % SMOOTHING.len(),
             "[" => self.k.sync_ms -= 5.0,
             "]" => self.k.sync_ms += 5.0,
@@ -524,6 +568,7 @@ impl App {
             self.spectrum.smoothing = SMOOTHING[self.k.smoothing];
             self.spectrum.update(&track, pos, dt);
             corr = analysis::correlation(src, pos, corr_len);
+            self.meters.update(&track, self.loudness.as_deref(), pos, dt);
             if self.k.right == RightPanel::Scope && self.k.layout != LayoutMode::Gonio {
                 let span = TIMEBASE_MS[self.k.timebase] / 1000.0 * sr;
                 let n = ((span * 2.0) as usize).clamp(1024, render::WAVE_MAX_POINTS);
@@ -552,6 +597,10 @@ impl App {
             self.clear_gonio = true;
             self.last_pt = None;
         }
+        if now.duration_since(self.readouts_at) > Duration::from_millis(125) || self.readouts.is_empty() {
+            self.readouts_at = now;
+            self.readouts = self.readout_rows();
+        }
         self.sync_help();
         let sig = (self.k.layout, self.k.lanes, self.k.band, self.k.zoom, self.k.timebase, self.k.phosphor);
         let clear_scope = self.scope_sig != Some(sig);
@@ -579,6 +628,20 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes == Lanes::MidSide,
             theme: self.k.theme,
+            meters: self.k.meters.then(|| {
+                let m = &self.meters;
+                let f = |x: f64| x as f32;
+                MeterView {
+                    peak: m.peak.map(f),
+                    rms: m.rms.map(f),
+                    hold: m.hold.map(f),
+                    over: m.over,
+                    momentary: m.momentary.map_or(-200.0, f),
+                    short_term: m.short_term.map_or(-200.0, f),
+                    momentary_max: m.momentary_max.map_or(-200.0, f),
+                    readouts: &self.readouts,
+                }
+            }),
         };
         let analysis_ms = t_analysis.elapsed().as_secs_f32() * 1000.0;
         if let Some(r) = &mut self.renderer {
@@ -622,6 +685,29 @@ impl App {
             self.saved_settings = text;
             self.settings_changed = None;
         }
+    }
+
+    /// Meter strip readouts. Whole-file figures show "…" until the background
+    /// analysis finishes.
+    fn readout_rows(&self) -> Vec<(String, String)> {
+        let file = self.loudness.as_deref();
+        let pending = self.player.is_some() && file.is_none();
+        let show = |x: Option<f64>, unit: &str| match x {
+            Some(v) => format!("{}{unit}", strip::num(v, 1)),
+            None if pending => "…".to_string(),
+            None => "—".to_string(),
+        };
+        let m = &self.meters;
+        let tp = file.map(|f| f.true_peak_db);
+        let plr = file.and_then(|f| Some(f.true_peak_db - f.integrated?));
+        vec![
+            ("M".into(), show(m.momentary, "")),
+            ("S".into(), show(m.short_term, "")),
+            ("I".into(), show(file.and_then(|f| f.integrated), " LUFS")),
+            ("LRA".into(), show(file.and_then(|f| f.lra), " LU")),
+            ("TP max".into(), show(tp, " dBTP")),
+            ("PLR".into(), show(plr, " LU")),
+        ]
     }
 
     fn help_rows(&self) -> Vec<(String, String)> {
@@ -670,6 +756,7 @@ impl App {
             })),
             ("c", format!("phosphor      {}", on(k.phosphor))),
             ("h", format!("theme         {}", k.theme.name())),
+            ("v", format!("meters        {}", on(k.meters))),
             ("t", format!("tilt          {} dB/oct", TILT[k.tilt])),
             ("o", format!("smoothing     {}", SMOOTHING_NAME[k.smoothing])),
             ("g", format!("grid          {}", on(k.grid))),

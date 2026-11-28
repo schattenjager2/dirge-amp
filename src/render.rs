@@ -14,6 +14,7 @@ use std::time::SystemTime;
 
 use winit::window::Window;
 
+use crate::strip;
 use crate::theme::Theme;
 
 pub const GONIO_SIZE: u32 = 2048;
@@ -118,6 +119,21 @@ pub struct FrameParams<'a> {
     pub clear_scope: bool,
     pub mid_side: bool,
     pub theme: Theme,
+    /// The meter strip, when shown.
+    pub meters: Option<MeterView<'a>>,
+}
+
+/// Live meter values for the strip (dB / LUFS; -200 = no reading).
+pub struct MeterView<'a> {
+    pub peak: [f32; 2],
+    pub rms: [f32; 2],
+    pub hold: [f32; 2],
+    pub over: [f32; 2],
+    pub momentary: f32,
+    pub short_term: f32,
+    pub momentary_max: f32,
+    /// (label, value) rows for the readout block.
+    pub readouts: &'a [(String, String)],
 }
 
 fn bytes<T: Copy>(v: &[T]) -> &[u8] {
@@ -139,6 +155,7 @@ struct Pipelines {
     present: Option<wgpu::RenderPipeline>,
     wave: Option<wgpu::RenderPipeline>,
     overlay: Option<wgpu::RenderPipeline>,
+    meters: Option<wgpu::RenderPipeline>,
 }
 
 pub struct Renderer {
@@ -165,6 +182,10 @@ pub struct Renderer {
     overlay_ubuf: wgpu::Buffer,
     theme_ubuf: wgpu::Buffer,
     theme_bg: wgpu::BindGroup,
+    meter_ubuf: wgpu::Buffer,
+    /// Meter strip text layer: texture, bind group, and what it was drawn from.
+    meter_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    meter_text_key: String,
     /// Help overlay bind group and image size, when shown.
     overlay: Option<(wgpu::BindGroup, u32, u32)>,
     tex_bgl: wgpu::BindGroupLayout,
@@ -182,13 +203,13 @@ pub struct Renderer {
     wave_layout: wgpu::PipelineLayout,
     present_layout: wgpu::PipelineLayout,
     pipes: Pipelines,
-    shaders: Vec<Watched>, // beam, gonio, spectrum, present, wave, overlay, common
+    shaders: Vec<Watched>, // beam, gonio, spectrum, present, wave, overlay, common, meters
     frame_no: u32,
 }
 
 /// Index of shaders/common.wgsl, and the shaders it is prepended to.
 const COMMON: usize = 6;
-const PANELS: [usize; 3] = [1, 2, 4];
+const PANELS: [usize; 4] = [1, 2, 4, 7];
 
 fn shader_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shaders")
@@ -296,6 +317,7 @@ impl Renderer {
         let present_ubuf = buf("present u", 32, uni);
         let overlay_ubuf = buf("overlay u", 32, uni);
         let theme_ubuf = buf("theme u", 192, uni);
+        let meter_ubuf = buf("meter u", 160, uni);
 
         use wgpu::ShaderStages as S;
         let uniform_entry = |binding, vis| wgpu::BindGroupLayoutEntry {
@@ -375,7 +397,7 @@ impl Renderer {
         let wave_layout = pl(&[&wave_bgl, &theme_bgl]);
         let present_layout = pl(&[&tex_bgl]);
 
-        let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common"]
+        let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common", "meters"]
             .iter()
             .map(|n| Watched { path: shader_dir().join(format!("{n}.wgsl")), mtime: None })
             .collect();
@@ -404,6 +426,9 @@ impl Renderer {
             overlay_ubuf,
             theme_ubuf,
             theme_bg,
+            meter_ubuf,
+            meter_text: None,
+            meter_text_key: String::new(),
             overlay: None,
             tex_bgl,
             sampler,
@@ -551,6 +576,7 @@ impl Renderer {
             2 => vec![mk(&self.spec_layout, "vs_full", "fs", HDR, Some(over), &[])],
             3 => vec![mk(&self.present_layout, "vs_full", "fs", surface_fmt, None, &[])],
             4 => vec![mk(&self.wave_layout, "vs_full", "fs", HDR, Some(over), &[])],
+            7 => vec![mk(&self.gonio_layout, "vs_full", "fs", HDR, Some(over), &[])],
             _ => vec![mk(
                 &self.present_layout,
                 "vs_full",
@@ -574,6 +600,7 @@ impl Renderer {
             2 => self.pipes.spectrum = it.next(),
             3 => self.pipes.present = it.next(),
             4 => self.pipes.wave = it.next(),
+            7 => self.pipes.meters = it.next(),
             _ => self.pipes.overlay = it.next(),
         }
         true
@@ -617,34 +644,88 @@ impl Renderer {
         });
     }
 
-    /// Panel rectangles in canvas pixels: (scope square, correlation bar, spectrum).
-    fn layout(&self, mode: LayoutMode) -> (Option<[f32; 4]>, [f32; 4], Option<[f32; 4]>) {
+    /// Panel rectangles in canvas pixels: (left square, correlation bar,
+    /// right panel, meter strip).
+    #[allow(clippy::type_complexity)]
+    fn layout(
+        &self,
+        mode: LayoutMode,
+        meters: bool,
+    ) -> (Option<[f32; 4]>, [f32; 4], Option<[f32; 4]>, Option<[f32; 4]>) {
         let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
         let m = 0.06 * ch;
         let gap = 0.02 * ch;
         let bar_h = 0.025 * ch;
+        let strip_w = 0.17 * ch;
+        // Right edge of the panel area: the strip (and a gap) take the rest.
+        let right_edge = if meters { cw - m - strip_w - 0.6 * m } else { cw - m };
+        let strip = |y: f32, h: f32| meters.then_some([cw - m - strip_w, y, strip_w, h]);
         match mode {
             LayoutMode::Both => {
-                let s = 0.66 * ch;
+                let s = if meters { 0.62 } else { 0.66 } * ch;
                 let total = s + gap + bar_h;
                 let y = (ch - total) / 2.0;
                 let sx = m + s + m;
                 (
                     Some([m, y, s, s]),
                     [m, y + s + gap, s, bar_h],
-                    Some([sx, y, cw - sx - m, total]),
+                    Some([sx, y, right_edge - sx, total]),
+                    strip(y, total),
                 )
             }
             LayoutMode::Gonio => {
                 let s = 0.78 * ch;
                 let total = s + gap + bar_h;
-                let (x, y) = ((cw - s) / 2.0, (ch - total) / 2.0);
-                (Some([x, y, s, s]), [x, y + s + gap, s, bar_h], None)
+                let (x, y) = ((m + right_edge) / 2.0 - s / 2.0, (ch - total) / 2.0);
+                (Some([x, y, s, s]), [x, y + s + gap, s, bar_h], None, strip(y, total))
             }
             LayoutMode::Right => {
-                (None, [0.0; 4], Some([m, 0.15 * ch, cw - 2.0 * m, 0.7 * ch]))
+                let (y, h) = (0.15 * ch, 0.7 * ch);
+                (None, [0.0; 4], Some([m, y, right_edge - m, h]), strip(y, h))
             }
         }
+    }
+
+    /// Re-rasterize the strip's text layer when its content or size changes.
+    fn update_meter_text(&mut self, geom: &strip::Geom, readouts: &[(String, String)]) {
+        let key = format!("{:?}{:?}", geom.rect, readouts);
+        if key == self.meter_text_key && self.meter_text.is_some() {
+            return;
+        }
+        self.meter_text_key = key;
+        let img = strip::rasterize(geom, readouts);
+        let size = wgpu::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 };
+        let reuse = self.meter_text.as_ref().is_some_and(|(t, _)| t.size() == size);
+        if !reuse {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("meter text"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rg8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("meters"),
+                layout: &self.tex_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.meter_ubuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                ],
+            });
+            self.meter_text = Some((tex, bg));
+        }
+        let (tex, _) = self.meter_text.as_ref().unwrap();
+        self.queue.write_texture(
+            tex.as_image_copy(),
+            &img.pixels,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(img.width * 2), rows_per_image: None },
+            size,
+        );
     }
 
     pub fn render(&mut self, p: &FrameParams) {
@@ -660,8 +741,29 @@ impl Renderer {
             }
         };
         let target = frame.texture.create_view(&Default::default());
-        let (gonio_rect, bar_rect, spec_rect) = self.layout(p.layout);
+        let (gonio_rect, bar_rect, spec_rect, strip_rect) = self.layout(p.layout, p.meters.is_some());
         let line_px = self.canvas_size.1 as f32 / 1080.0;
+        if let (Some(mv), Some(rect)) = (&p.meters, strip_rect) {
+            let geom = strip::geometry(rect, self.canvas_size.1 as f32);
+            self.update_meter_text(&geom, mv.readouts);
+            let b = &geom.bars;
+            self.queue.write_buffer(
+                &self.meter_ubuf,
+                0,
+                bytes(&[
+                    rect,
+                    b[0],
+                    b[1],
+                    b[2],
+                    b[3],
+                    [mv.peak[0], mv.peak[1], mv.rms[0], mv.rms[1]],
+                    [mv.hold[0], mv.hold[1], mv.momentary, mv.short_term],
+                    [mv.momentary_max, mv.over[0], mv.over[1], line_px],
+                    [geom.y_top, geom.y_bot, strip::KNEE_DB, strip::KNEE_FRAC],
+                    [strip::BOTTOM_DB, geom.lamp_h, geom.lamp_gap, p.grid as u32 as f32],
+                ]),
+            );
+        }
         let q = &self.queue;
 
         let g_size = GONIO_SIZE as f32;
@@ -848,6 +950,13 @@ impl Renderer {
             if let (Some(pipe), true) = (right_pipe, spec_rect.is_some()) {
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, right_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            if let (Some(pipe), Some((_, bg)), true) =
+                (&self.pipes.meters, &self.meter_text, strip_rect.is_some())
+            {
+                rp.set_pipeline(pipe);
+                rp.set_bind_group(0, bg, &[]);
                 rp.draw(0..3, 0..1);
             }
         }

@@ -3,7 +3,8 @@
 A measurement-grade music visualizer. Left panel: goniometer, polar sample
 display, or phase portrait, drawn with a physically modeled CRT beam, plus a
 stereo correlation meter. Right panel: a calibrated log-frequency spectrum
-analyzer or a multi-trace waveform scope. Built for watching, OBS capture, and live use.
+analyzer or a multi-trace waveform scope. Optional meter strip: true peak,
+RMS, and EBU R128 loudness. Built for watching, OBS capture, and live use.
 
 ## Run
 
@@ -35,6 +36,7 @@ is supersampled and the look doesn't change with window size.
 | e | band focus: full / low / mid / high / stack (both panels and the correlation meter) |
 | c | scope CRT phosphor: physical beam with persistence (uses `p`) |
 | h | theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter |
+| v | meter strip on/off |
 | up / down | beam brightness |
 | z | zoom 1x / 2x / 4x (both scopes) |
 | p | persistence 15 / 35 / 100 / 300 ms |
@@ -62,6 +64,23 @@ noise, flicker, chromatic aberration).
 | Sodium | amber gas discharge | narrow-band amber that deepens rather than whitening |
 | Plotter | pen plotter on engineering paper | ink absorbs light (Beer-Lambert): slow pen movement pools darker, crossings darken; peak hold in red pen |
 
+## Meter strip
+
+- **L / R**: true peak (4x oversampled, so intersample peaks count) as the
+  dim bar with IEC-style fall (20 dB / 1.7 s) and a 2 s peak hold; RMS over
+  300 ms as the bright body. Above -1 dBTP the peak shows in the warning
+  color; the lamp above each bar lights for 3 s after a peak over 0 dBTP.
+- **M / S**: ITU-R BS.1770-4 / EBU R128 momentary (400 ms) and short-term
+  (3 s) loudness, K-weighted; M shows its maximum since load (or last seek).
+- **Readouts**: M and S live; I (gated integrated loudness), LRA (EBU Tech
+  3342 loudness range), TP max and PLR (true peak minus integrated) are
+  computed over the whole file in the background after loading (about 3 s
+  per hour of audio), so they describe the entire track or set.
+- One scale serves dB and LUFS: 0 to -24 gets the top 70%, -24 to -60 the rest.
+- Tests check K-weighting against the standard's 48 kHz coefficients, the
+  EBU Tech 3341 -23 LUFS reference tone (44.1 and 48 kHz), and true-peak
+  detection of a peak that falls between samples.
+
 ## Settings
 
 The last-used settings are saved to `~/.config/dirge-viz/settings.conf`
@@ -77,6 +96,7 @@ error is reported in the terminal and the last working version stays on screen.
 - `spectrum.wgsl` — spectrum panel and grid
 - `wave.wgsl` — dual-trace waveform scope (L upper lane, R lower)
 - `present.wgsl` — downscale, sRGB encode, dither
+- `meters.wgsl` — meter strip (layout in `src/strip.rs`)
 - `common.wgsl` — shared theme "material" (emitted light vs. absorbed ink),
   prepended to the gonio, spectrum and wave shaders
 

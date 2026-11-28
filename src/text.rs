@@ -51,3 +51,61 @@ pub fn rasterize(rows: &[(String, String)], px: f32) -> TextImage {
     }
     TextImage { width, height, pixels }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Right,
+    Center,
+}
+
+/// A blank RG8 coverage image to draw positioned text into. Channels are
+/// free for the caller to assign meaning (e.g. R = values, G = labels).
+pub struct TextCanvas {
+    font: FontRef<'static>,
+    pub image: TextImage,
+}
+
+impl TextCanvas {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            font: FontRef::try_from_slice(FONT).expect("bundled font"),
+            image: TextImage { width, height, pixels: vec![0; (width * height * 2) as usize] },
+        }
+    }
+
+    pub fn width_of(&self, text: &str, px: f32) -> f32 {
+        let sf = self.font.as_scaled(PxScale::from(px));
+        text.chars().map(|c| sf.h_advance(self.font.glyph_id(c))).sum()
+    }
+
+    /// Draw `text` with its digits vertically centered on `y_center`.
+    pub fn draw(&mut self, text: &str, x: f32, y_center: f32, px: f32, align: Align, channel: usize) {
+        let scale = PxScale::from(px);
+        let sf = self.font.as_scaled(scale);
+        let w = self.width_of(text, px);
+        let mut pen = match align {
+            Align::Left => x,
+            Align::Right => x - w,
+            Align::Center => x - w * 0.5,
+        };
+        // DejaVu digit height is ~0.73 em; center that on y_center.
+        let baseline = y_center + px * 0.365;
+        let (iw, ih) = (self.image.width as i32, self.image.height as i32);
+        for c in text.chars() {
+            let id = self.font.glyph_id(c);
+            let glyph = id.with_scale_and_position(scale, point(pen, baseline));
+            pen += sf.h_advance(id);
+            let Some(outline) = self.font.outline_glyph(glyph) else { continue };
+            let b = outline.px_bounds();
+            let pixels = &mut self.image.pixels;
+            outline.draw(|gx, gy, cov| {
+                let (px, py) = (b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32);
+                if px >= 0 && py >= 0 && px < iw && py < ih {
+                    let i = ((py * iw + px) * 2) as usize + channel;
+                    pixels[i] = pixels[i].max((cov.clamp(0.0, 1.0) * 255.0) as u8);
+                }
+            });
+        }
+    }
+}
