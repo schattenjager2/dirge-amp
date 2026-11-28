@@ -230,7 +230,7 @@ mod tests {
             let v = (2.0 * PI * 1000.0 * i as f64 / sr as f64).sin() as f32;
             samples.extend_from_slice(&[v, 0.0]);
         }
-        let t = Track { name: "t".into(), sample_rate: sr, samples };
+        let t = Track { name: "t".into(), sample_rate: sr, samples, info: Default::default() };
         let mut s = Spectrogram::new();
         s.map_rows(sr);
         s.hop = 480.0;

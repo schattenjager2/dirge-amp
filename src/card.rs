@@ -1,0 +1,114 @@
+//! The file card: a small spec block in the bottom-right margin, like the
+//! label on a tape. A title line, a hairline rule, then columns of small
+//! letter-spaced captions over their values, right-aligned to the margin.
+//! Everything on it is read from the file or the playback clock.
+//!
+//! Image channels: R = title and values, G = captions. The rule is drawn by
+//! the shader, so it stays one hairline at any size.
+
+use crate::text::{Align, TextCanvas, TextImage};
+
+pub struct CardImage {
+    pub image: TextImage,
+    /// Rule: (x, y, width) in image px.
+    pub rule: [f32; 3],
+}
+
+const TITLE_PX: f32 = 30.0;
+const CAPTION_PX: f32 = 17.0;
+const VALUE_PX: f32 = 26.0;
+const COLUMN_GAP: f32 = 56.0;
+/// Extra space between caption letters (4K px).
+const TRACKING: f32 = 3.5;
+/// Longest title before it's shortened with an ellipsis.
+const MAX_TITLE_CHARS: usize = 64;
+
+/// `fields` are (caption, value) columns, left to right; `unit` is canvas px
+/// per 4K px.
+pub fn build(title: &str, fields: &[(String, String)], unit: f32) -> CardImage {
+    let u = unit;
+    let title: String = if title.chars().count() > MAX_TITLE_CHARS {
+        title.chars().take(MAX_TITLE_CHARS - 1).collect::<String>() + "…"
+    } else {
+        title.to_string()
+    };
+    // Measure with a scratch canvas (same font).
+    let m = TextCanvas::new(1, 1);
+    let tracked = |s: &str, px: f32| {
+        let n = s.chars().count();
+        m.width_of(s, px) + TRACKING * u * n.saturating_sub(1) as f32
+    };
+    let cols: Vec<f32> = fields
+        .iter()
+        .map(|(c, v)| tracked(c, CAPTION_PX * u).max(m.width_of(v, VALUE_PX * u)))
+        .collect();
+    let cols_w = cols.iter().sum::<f32>() + COLUMN_GAP * u * cols.len().saturating_sub(1) as f32;
+    let title_w = m.width_of(&title, TITLE_PX * u);
+    let pad = 4.0 * u;
+    let w = cols_w.max(title_w);
+    let (iw, ih) = ((w + 2.0 * pad).ceil() as u32, (122.0 * u).ceil() as u32);
+    let right = iw as f32 - pad;
+
+    let mut t = TextCanvas::new(iw, ih);
+    let title_y = 18.0 * u;
+    let rule_y = (46.0 * u).round() + 0.5;
+    let caption_y = 72.0 * u;
+    let value_y = 104.0 * u;
+    t.draw(&title, right, title_y, TITLE_PX * u, Align::Right, 0);
+    let mut x = right - cols_w;
+    for ((caption, value), cw) in fields.iter().zip(&cols) {
+        let mut cx = x;
+        for ch in caption.chars() {
+            let s = ch.to_string();
+            t.draw(&s, cx, caption_y, CAPTION_PX * u, Align::Left, 1);
+            cx += t.width_of(&s, CAPTION_PX * u) + TRACKING * u;
+        }
+        t.draw(value, x, value_y, VALUE_PX * u, Align::Left, 0);
+        x += cw + COLUMN_GAP * u;
+    }
+    CardImage { image: t.image, rule: [right - w, rule_y, w] }
+}
+
+/// "44.1 kHz", "48 kHz".
+pub fn rate(sr: u32) -> String {
+    if sr.is_multiple_of(1000) { format!("{} kHz", sr / 1000) } else { format!("{:.1} kHz", sr as f64 / 1000.0) }
+}
+
+/// Elapsed / total, both in the total's format so digits don't shift:
+/// "3:07 / 6:42", "0:12:04 / 1:02:13".
+pub fn counter(pos_secs: f64, total_secs: f64) -> String {
+    let hours = total_secs >= 3600.0;
+    let f = |s: f64| {
+        let s = s.max(0.0) as u64;
+        if hours {
+            format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+        } else {
+            format!("{}:{:02}", s / 60, s % 60)
+        }
+    };
+    format!("{} / {}", f(pos_secs.min(total_secs)), f(total_secs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::FileInfo;
+
+    #[test]
+    fn formatting() {
+        assert_eq!(rate(44100), "44.1 kHz");
+        assert_eq!(rate(96000), "96 kHz");
+        assert_eq!(counter(187.9, 402.0), "3:07 / 6:42");
+        assert_eq!(counter(724.0, 3733.0), "0:12:04 / 1:02:13");
+        let wav = FileInfo { codec: "pcm_s24le".into(), bits: Some(24), ..Default::default() };
+        assert_eq!(wav.encoding(), "24-bit PCM");
+        let f32w = FileInfo { codec: "pcm_f32le".into(), bits: Some(32), ..Default::default() };
+        assert_eq!(f32w.encoding(), "32-bit float");
+        let mp3 = FileInfo { codec: "mp3".into(), kbps: Some((319.6, false)), ..Default::default() };
+        assert_eq!(mp3.encoding(), "320 kbps");
+        let vbr = FileInfo { codec: "mp3".into(), kbps: Some((245.2, true)), ..Default::default() };
+        assert_eq!(vbr.encoding(), "VBR 245 kbps");
+        let flac = FileInfo { codec: "flac".into(), bits: Some(16), kbps: Some((900.0, true)), ..Default::default() };
+        assert_eq!(flac.encoding(), "16-bit");
+    }
+}

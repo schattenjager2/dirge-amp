@@ -389,7 +389,7 @@ mod tests {
             let v = (amp * (2.0 * PI * freq * i as f64 / sr as f64).sin()) as f32;
             samples.extend_from_slice(&[v, if stereo { v } else { 0.0 }]);
         }
-        Track { name: "t".into(), sample_rate: sr, samples }
+        Track { name: "t".into(), sample_rate: sr, samples, info: Default::default() }
     }
 
     #[test]
@@ -437,7 +437,7 @@ mod tests {
             let v = ((2.0 * PI * 0.25 * i as f64 + PI / 4.0).sin() * g) as f32;
             samples.extend_from_slice(&[v, v]);
         }
-        let t = Track { name: "t".into(), sample_rate: sr, samples };
+        let t = Track { name: "t".into(), sample_rate: sr, samples, info: Default::default() };
         let f = FileLoudness::analyze(&t);
         println!("sample peak -3.01 dB, true peak {:.2} dBTP", f.true_peak_db);
         assert!(f.true_peak_db.abs() < 0.05, "true peak {}", f.true_peak_db);

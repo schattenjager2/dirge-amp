@@ -23,6 +23,58 @@ pub struct Track {
     pub name: String,
     pub sample_rate: u32,
     pub samples: Vec<f32>,
+    pub info: FileInfo,
+}
+
+/// What the file itself says about how it was stored, as read by the decoder.
+#[derive(Clone, Default, Debug)]
+pub struct FileInfo {
+    /// Container, from the file extension: "WAV", "MP3", "FLAC", ...
+    pub container: String,
+    /// Decoder's codec name, e.g. "pcm_s24le", "pcm_f32le", "mp3", "flac".
+    pub codec: String,
+    pub bits: Option<u32>,
+    /// Channels in the file (playback uses the first two; mono is doubled).
+    pub channels: usize,
+    /// Compressed formats: average bitrate over all audio packets (kbit/s),
+    /// and whether packet sizes vary (VBR) beyond CBR's padding byte.
+    pub kbps: Option<(f64, bool)>,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+}
+
+impl FileInfo {
+    /// e.g. "24-bit PCM", "32-bit float", "16-bit", "320 kbps", "VBR 245 kbps".
+    pub fn encoding(&self) -> String {
+        let pcm = self.codec.starts_with("pcm");
+        let float = self.codec.starts_with("pcm_f");
+        // Lossless formats state a bit depth; lossy ones only a bitrate.
+        match (self.bits, self.kbps) {
+            (Some(b), _) if float => format!("{b}-bit float"),
+            (Some(b), _) if pcm => format!("{b}-bit PCM"),
+            (Some(b), _) => format!("{b}-bit"),
+            (None, Some((k, vbr))) => format!("{}{:.0} kbps", if vbr { "VBR " } else { "" }, k),
+            _ => self.codec.to_uppercase(),
+        }
+    }
+
+    pub fn channel_name(&self) -> String {
+        match self.channels {
+            0 => "—".into(),
+            1 => "Mono".into(),
+            2 => "Stereo".into(),
+            n => format!("{n} ch"),
+        }
+    }
+
+    /// "Artist — Title" from tags when present, else `fallback`.
+    pub fn display_title(&self, fallback: &str) -> String {
+        match (&self.artist, &self.title) {
+            (Some(a), Some(t)) => format!("{a} \u{2014} {t}"),
+            (None, Some(t)) => t.clone(),
+            _ => fallback.to_string(),
+        }
+    }
 }
 
 impl Track {
@@ -55,7 +107,15 @@ pub fn decode(path: &Path) -> Result<Track, String> {
     let probed = symphonia::default::get_probe()
         .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
         .map_err(|e| format!("unsupported format: {e}"))?;
+    let mut probed = probed;
+    let mut tags: Vec<symphonia::core::meta::Tag> = Vec::new();
+    if let Some(rev) = probed.metadata.get().as_ref().and_then(|m| m.current().cloned()) {
+        tags.extend(rev.tags().iter().cloned());
+    }
     let mut format = probed.format;
+    if let Some(rev) = format.metadata().current() {
+        tags.extend(rev.tags().iter().cloned());
+    }
     let track = format
         .default_track()
         .ok_or("no audio track")?
@@ -64,6 +124,39 @@ pub fn decode(path: &Path) -> Result<Track, String> {
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("unsupported codec: {e}"))?;
     let sample_rate = track.codec_params.sample_rate.ok_or("unknown sample rate")?;
+
+    let params = &track.codec_params;
+    let codec = symphonia::default::get_codecs()
+        .get_codec(params.codec)
+        .map(|d| d.short_name.to_string())
+        .unwrap_or_default();
+    let mut info = FileInfo {
+        container: path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_uppercase())
+            .unwrap_or_default(),
+        bits: params.bits_per_sample,
+        channels: params.channels.map_or(0, |c| c.count()),
+        codec,
+        ..Default::default()
+    };
+    // Later tags (the container's own) win over earlier ones.
+    for t in &tags {
+        use symphonia::core::meta::StandardTagKey as K;
+        // RIFF INFO strings carry NUL terminators and padding.
+        let v: String = t.value.to_string().chars().filter(|c| !c.is_control()).collect();
+        let v = v.trim().to_string();
+        if v.is_empty() {
+            continue;
+        }
+        match t.std_key {
+            Some(K::TrackTitle) => info.title = Some(v),
+            Some(K::Artist) => info.artist = Some(v),
+            _ => {}
+        }
+    }
+    let mut packet_sizes: Vec<u32> = Vec::new();
 
     let mut out: Vec<f32> = Vec::new();
     if let Some(n) = track.codec_params.n_frames {
@@ -80,6 +173,7 @@ pub fn decode(path: &Path) -> Result<Track, String> {
         if packet.track_id() != track.id {
             continue;
         }
+        packet_sizes.push(packet.buf().len() as u32);
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
             Err(SymError::DecodeError(_)) => continue, // skip a corrupt frame
@@ -87,6 +181,9 @@ pub fn decode(path: &Path) -> Result<Track, String> {
         };
         let spec = *decoded.spec();
         let ch = spec.channels.count();
+        if info.channels == 0 {
+            info.channels = ch;
+        }
         let sb = buf.get_or_insert_with(|| SampleBuffer::new(decoded.capacity() as u64, spec));
         if sb.capacity() < decoded.capacity() * ch {
             *sb = SampleBuffer::new(decoded.capacity() as u64, spec);
@@ -103,7 +200,18 @@ pub fn decode(path: &Path) -> Result<Track, String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    Ok(Track { name, sample_rate, samples: out })
+    let secs = out.len() as f64 / 2.0 / sample_rate as f64;
+    if !info.codec.starts_with("pcm") && secs > 0.0 && !packet_sizes.is_empty() {
+        let total: u64 = packet_sizes.iter().map(|&n| n as u64).sum();
+        // CBR frames differ only by a padding byte; look past outliers
+        // (e.g. a short final frame) at the middle 90% of packet sizes.
+        let mut sorted = packet_sizes.clone();
+        sorted.sort_unstable();
+        let q = |f: f64| sorted[((sorted.len() - 1) as f64 * f) as usize];
+        let vbr = q(0.95) - q(0.05) > 2;
+        info.kbps = Some((total as f64 * 8.0 / secs / 1000.0, vbr));
+    }
+    Ok(Track { name, sample_rate, samples: out, info })
 }
 
 /// Snapshot published by the audio callback each time it runs.

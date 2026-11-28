@@ -1,0 +1,52 @@
+// File card in the bottom-right margin: pre-rasterized text (src/card.rs;
+// R = title and values, G = captions) and a hairline rule under the title.
+// (common.wgsl is prepended: Theme + stroke.)
+
+struct CardU {
+    rect: vec4<f32>, // image placement on the canvas (x, y, w, h)
+    rule: vec4<f32>, // x, y, width in canvas px; w: line width
+};
+@group(0) @binding(0) var<uniform> u: CardU;
+@group(0) @binding(1) var text: texture_2d<f32>;
+@group(0) @binding(2) var smp: sampler;
+
+@vertex
+fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((vi << 1u) & 2u);
+    let y = f32(vi & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = fp.xy;
+    let r = u.rect;
+    if (px.x < r.x || px.y < r.y || px.x >= r.x + r.z || px.y >= r.y + r.w) {
+        return vec4<f32>(0.0);
+    }
+    var col = theme.bg.rgb;
+    var drawn = false;
+
+    let rl = u.rule;
+    let in_x = clamp(px.x - rl.x + 0.5, 0.0, 1.0) * clamp(rl.x + rl.z - px.x + 0.5, 0.0, 1.0);
+    let rule = in_x * clamp(rl.w * 0.5 + 0.5 - abs(px.y - rl.y), 0.0, 1.0);
+    if (rule > 0.0) {
+        col = stroke(col, rule * 0.55, theme.grid.rgb);
+        drawn = true;
+    }
+
+    let size = vec2<i32>(textureDimensions(text));
+    let tp = vec2<i32>(floor(px - r.xy));
+    if (tp.x >= 0 && tp.y >= 0 && tp.x < size.x && tp.y < size.y) {
+        let t = textureLoad(text, tp, 0).rg;
+        if (t.x + t.y > 0.0) {
+            col = stroke(col, t.y, theme.grid.rgb * 0.9);
+            col = stroke(col, t.x * 0.85, theme.trace.rgb);
+            drawn = true;
+        }
+    }
+    if (!drawn) {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(col, 1.0);
+}

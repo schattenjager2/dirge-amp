@@ -398,7 +398,7 @@ mod tests {
             let v = amp * (2.0 * std::f32::consts::PI * freq * i as f32 / sr as f32).sin();
             samples.extend_from_slice(&[v, v]);
         }
-        Track { name: "test".into(), sample_rate: sr, samples }
+        Track { name: "test".into(), sample_rate: sr, samples, info: Default::default() }
     }
 
     /// Bands: right band gets the energy, -6 dB at a crossover, zero phase,

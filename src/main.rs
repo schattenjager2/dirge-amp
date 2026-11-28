@@ -1,4 +1,5 @@
 mod analysis;
+mod card;
 mod labels;
 mod meters;
 mod audio;
@@ -26,7 +27,7 @@ use analysis::Spectrum;
 use audio::{Player, Track};
 use analysis::Frames;
 use meters::{FileLoudness, Meters};
-use render::{MeterView, OverviewView, SpectrogramView};
+use render::{CardView, MeterView, OverviewView, SpectrogramView};
 use spectrogram::Spectrogram;
 use render::{FrameParams, LayoutMode, LeftPanel, Renderer, RightPanel, Segment};
 use scope::{Acquisition, Band, Lanes, Scope, ScopeParams};
@@ -49,6 +50,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   h            theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter
   v            meter strip on/off
   n / N        overview waveform on/off; N: span 30 s / 1 min / 2 min
+  j            file card on/off (format, rate, channels, time)
   up/down      beam brightness       z            zoom 1x / 2x / 4x (both scopes)
   p            persistence           t            spectrum tilt 0 / 3 / 4.5 dB/oct
   o            smoothing off / 1/24 / 1/12 / 1/6 octave
@@ -100,6 +102,8 @@ struct Knobs {
     meters: bool,
     overview: bool,
     overview_span: usize,
+    /// The file card in the bottom-right margin.
+    card: bool,
     sync_ms: f64,
     help: bool,
 }
@@ -149,6 +153,7 @@ impl Knobs {
             format!("meters {}", on(self.meters)),
             format!("overview {}", on(self.overview)),
             format!("overview_span_s {}", OVERVIEW_S[self.overview_span]),
+            format!("card {}", on(self.card)),
             format!("sync_ms {}", self.sync_ms),
         ]
         .join("\n")
@@ -210,6 +215,7 @@ impl Knobs {
             "grid" => self.grid = flag(v),
             "meters" => self.meters = flag(v),
             "overview" => self.overview = flag(v),
+            "card" => self.card = flag(v),
             "overview_span_s" => self.overview_span = index_of(&OVERVIEW_S, v).unwrap_or(self.overview_span),
             "sync_ms" => self.sync_ms = v.parse().unwrap_or(self.sync_ms),
             _ => {}
@@ -233,6 +239,9 @@ struct App {
     pending_keys: Vec<String>,
     readouts: Vec<(String, String)>,
     readouts_at: Instant,
+    /// File card: title and (caption, value) columns.
+    card_title: String,
+    card_fields: Vec<(String, String)>,
     pending_path: Option<PathBuf>,
     spectrum: Spectrum,
     spec_cols: Vec<[f32; 2]>,
@@ -275,6 +284,8 @@ impl App {
             pending_keys: Vec::new(),
             readouts: Vec::new(),
             readouts_at: Instant::now(),
+            card_title: String::new(),
+            card_fields: Vec::new(),
             pending_path: path,
             spectrum: Spectrum::new(8192, 4, render::SPEC_COLS),
             spec_cols: vec![[analysis::DB_BOTTOM; 2]; render::SPEC_COLS],
@@ -318,6 +329,7 @@ impl App {
                 meters: true,
                 overview: true,
                 overview_span: 1,
+                card: true,
                 sync_ms: 0.0,
                 help: false,
             },
@@ -485,6 +497,7 @@ impl App {
             "h" => self.k.theme = self.k.theme.next(),
             "v" => self.k.meters = !self.k.meters,
             "n" => self.k.overview = !self.k.overview,
+            "j" => self.k.card = !self.k.card,
             "N" => self.k.overview_span = (self.k.overview_span + 1) % OVERVIEW_S.len(),
             // Named-key tokens for DIRGE_KEYS (never produced by typing).
             "tab" => self.k.layout = self.k.layout.next(),
@@ -668,6 +681,19 @@ impl App {
             self.readouts_at = now;
             self.readouts = self.readout_rows();
         }
+        if let (true, Some(p)) = (self.k.card, &self.player) {
+            let t = &p.track;
+            let i = &t.info;
+            let stem = std::path::Path::new(&t.name).file_stem().map_or(t.name.clone(), |s| s.to_string_lossy().into_owned());
+            self.card_title = i.display_title(&stem);
+            let pos = (p.audible_pos() / t.sample_rate as f64).max(0.0);
+            self.card_fields = vec![
+                ("FORMAT".into(), format!("{} \u{00b7} {}", i.container, i.encoding())),
+                ("RATE".into(), card::rate(t.sample_rate)),
+                ("CHANNELS".into(), i.channel_name()),
+                ("TIME".into(), card::counter(pos, t.duration_secs())),
+            ];
+        }
         self.sync_help();
         let sig = (self.k.layout, self.k.lanes, self.k.band, self.k.zoom, self.k.timebase, self.k.phosphor);
         let clear_scope = self.scope_sig != Some(sig);
@@ -696,6 +722,8 @@ impl App {
             mid_side: self.k.lanes == Lanes::MidSide,
             theme: self.k.theme,
             overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, frac }),
+            card: (self.k.card && self.player.is_some())
+                .then(|| CardView { title: &self.card_title, fields: &self.card_fields }),
             spectrogram: sg_pos.map(|(pos, sr)| {
                 let (head, frac) = self.sg.head(pos);
                 SpectrogramView {
@@ -847,6 +875,7 @@ impl App {
             } else {
                 "off".to_string()
             })),
+            ("j", format!("file card     {}", on(k.card))),
             ("t", format!("tilt          {} dB/oct", TILT[k.tilt])),
             ("o", format!("smoothing     {}", SMOOTHING_NAME[k.smoothing])),
             ("g", format!("grid          {}", on(k.grid))),

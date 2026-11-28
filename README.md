@@ -38,6 +38,7 @@ is supersampled and the look doesn't change with window size.
 | h | theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter |
 | v | meter strip on/off |
 | n / N | overview waveform on/off; N cycles its span: 30 s / 1 min / 2 min |
+| j | file card on/off |
 | up / down | beam brightness |
 | z | zoom 1x / 2x / 4x (both scopes) |
 | p | persistence 15 / 35 / 100 / 300 ms |
@@ -94,6 +95,23 @@ as in DJ software. Computed from 10 ms blocks in the background analysis pass.
 Unlit dots stay faintly visible, like a real dot display; in Stereo Pair each
 column's hue shows its stereo balance.
 
+## File card
+
+A small spec block in the bottom-right margin, like the label on a tape: the
+title (from the file's artist/title tags when present, else the file name),
+a hairline rule, then FORMAT, RATE, CHANNELS and TIME. Everything on it is
+read from the file or the playback clock:
+
+- Lossless files show the bit depth the file declares (`24-bit PCM`,
+  `32-bit float`, `16-bit` for FLAC).
+- Lossy files show the average bitrate over all audio packets, measured while
+  decoding. `VBR` is shown when packet sizes vary by more than a CBR stream's
+  padding byte (middle 90% of packets).
+- CHANNELS is the file's own count; playback uses the first two, and mono is
+  played on both sides.
+
+It's hidden when the bottom margin is too small for it.
+
 ## Settings
 
 The last-used settings are saved to `~/.config/dirge-viz/settings.conf`
@@ -112,6 +130,7 @@ error is reported in the terminal and the last working version stays on screen.
 - `spectrogram.wgsl` — spectrogram panel (analysis in `src/spectrogram.rs`)
 - `overview.wgsl` — overview waveform
 - `meters.wgsl` — meter strip (layout in `src/strip.rs`)
+- `card.wgsl` — file card (layout in `src/card.rs`)
 - Axis labels (spectrum: Hz along the bottom, -30/-60 dB at left;
   spectrogram: Hz at left) are rasterized once per layout in `src/labels.rs`
   and drawn in the grid color with a faint halo in the panel's own color.

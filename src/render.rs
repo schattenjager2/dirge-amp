@@ -91,6 +91,13 @@ impl RightPanel {
 }
 
 /// Overview waveform columns for this frame (see meters::FileLoudness::envelope).
+/// The file card's content (see card.rs).
+pub struct CardView<'a> {
+    pub title: &'a str,
+    /// (caption, value) columns.
+    pub fields: &'a [(String, String)],
+}
+
 pub struct OverviewView<'a> {
     /// OVERVIEW_COLS + 3 columns starting at (current - OVERVIEW_COLS / 2 - 1).
     pub cols: &'a [[f32; 4]],
@@ -157,6 +164,7 @@ pub struct FrameParams<'a> {
     pub meters: Option<MeterView<'a>>,
     pub spectrogram: Option<SpectrogramView<'a>>,
     pub overview: Option<OverviewView<'a>>,
+    pub card: Option<CardView<'a>>,
 }
 
 /// Live meter values for the strip (dB / LUFS; -200 = no reading).
@@ -194,6 +202,7 @@ struct Pipelines {
     meters: Option<wgpu::RenderPipeline>,
     spectrogram: Option<wgpu::RenderPipeline>,
     overview: Option<wgpu::RenderPipeline>,
+    card: Option<wgpu::RenderPipeline>,
 }
 
 pub struct Renderer {
@@ -237,6 +246,11 @@ pub struct Renderer {
     /// Meter strip text layer: texture, bind group, and what it was drawn from.
     meter_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
     meter_text_key: String,
+    card_ubuf: wgpu::Buffer,
+    card_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    card_key: String,
+    /// Card image size and rule (x, y, width) in image px.
+    card_geom: ([f32; 2], [f32; 3]),
     /// Help overlay bind group and image size, when shown.
     overlay: Option<(wgpu::BindGroup, u32, u32)>,
     tex_bgl: wgpu::BindGroupLayout,
@@ -260,7 +274,7 @@ pub struct Renderer {
 
 /// Index of shaders/common.wgsl, and the shaders it is prepended to.
 const COMMON: usize = 6;
-const PANELS: [usize; 6] = [1, 2, 4, 7, 8, 9];
+const PANELS: [usize; 7] = [1, 2, 4, 7, 8, 9, 10];
 
 fn shader_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shaders")
@@ -371,6 +385,7 @@ impl Renderer {
         let meter_ubuf = buf("meter u", 160, uni);
         let sg_ubuf = buf("spectrogram u", 80, uni);
         let ov_ubuf = buf("overview u", 48, uni);
+        let card_ubuf = buf("card u", 32, uni);
         let ov_sbuf = buf("overview data", ((OVERVIEW_COLS + 3) * 16) as u64, wgpu::BufferUsages::STORAGE);
         // Spectrogram ring: x = frequency row, y = time column; (dB, pan).
         let sg_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -488,7 +503,7 @@ impl Renderer {
         let ov_layout = pl(&[&spec_bgl, &theme_bgl]);
         let present_layout = pl(&[&tex_bgl]);
 
-        let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common", "meters", "spectrogram", "overview"]
+        let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common", "meters", "spectrogram", "overview", "card"]
             .iter()
             .map(|n| Watched { path: shader_dir().join(format!("{n}.wgsl")), mtime: None })
             .collect();
@@ -532,6 +547,10 @@ impl Renderer {
             labels_key: String::new(),
             meter_text: None,
             meter_text_key: String::new(),
+            card_ubuf,
+            card_text: None,
+            card_key: String::new(),
+            card_geom: ([0.0; 2], [0.0; 3]),
             overlay: None,
             tex_bgl,
             sampler,
@@ -682,6 +701,7 @@ impl Renderer {
             7 => vec![mk(&self.gonio_layout, "vs_full", "fs", HDR, Some(over), &[])],
             8 => vec![mk(&self.sg_layout, "vs_full", "fs", HDR, Some(over), &[])],
             9 => vec![mk(&self.ov_layout, "vs_full", "fs", HDR, Some(over), &[])],
+            10 => vec![mk(&self.gonio_layout, "vs_full", "fs", HDR, Some(over), &[])],
             _ => vec![mk(
                 &self.present_layout,
                 "vs_full",
@@ -708,6 +728,7 @@ impl Renderer {
             7 => self.pipes.meters = it.next(),
             8 => self.pipes.spectrogram = it.next(),
             9 => self.pipes.overview = it.next(),
+            10 => self.pipes.card = it.next(),
             _ => self.pipes.overlay = it.next(),
         }
         true
@@ -841,11 +862,22 @@ impl Renderer {
         }
         self.meter_text_key = key;
         let img = strip::rasterize(geom, readouts);
-        let size = wgpu::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 };
-        let reuse = self.meter_text.as_ref().is_some_and(|(t, _)| t.size() == size);
-        if !reuse {
+        let old = self.meter_text.take();
+        self.meter_text = Some(self.upload_text(old, &img, &self.meter_ubuf));
+    }
+
+    /// Upload an RG8 text image, reusing `slot`'s texture when the size
+    /// matches. The bind group pairs it with `ubuf` (tex_bgl layout).
+    fn upload_text(
+        &self,
+        slot: Option<(wgpu::Texture, wgpu::BindGroup)>,
+        img: &crate::text::TextImage,
+        ubuf: &wgpu::Buffer,
+    ) -> (wgpu::Texture, wgpu::BindGroup) {
+        let size = wgpu::Extent3d { width: img.width.max(1), height: img.height.max(1), depth_or_array_layers: 1 };
+        let slot = slot.filter(|(t, _)| t.size() == size).unwrap_or_else(|| {
             let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("meter text"),
+                label: Some("text"),
                 size,
                 mip_level_count: 1,
                 sample_count: 1,
@@ -856,23 +888,39 @@ impl Renderer {
             });
             let view = tex.create_view(&Default::default());
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("meters"),
+                label: Some("text"),
                 layout: &self.tex_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.meter_ubuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             });
-            self.meter_text = Some((tex, bg));
+            (tex, bg)
+        });
+        if img.width > 0 && img.height > 0 {
+            self.queue.write_texture(
+                slot.0.as_image_copy(),
+                &img.pixels,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(img.width * 2), rows_per_image: None },
+                size,
+            );
         }
-        let (tex, _) = self.meter_text.as_ref().unwrap();
-        self.queue.write_texture(
-            tex.as_image_copy(),
-            &img.pixels,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(img.width * 2), rows_per_image: None },
-            size,
-        );
+        slot
+    }
+
+    /// Re-rasterize the file card when its content changes.
+    fn update_card(&mut self, c: &CardView) {
+        let key = format!("{}{:?}", c.title, c.fields);
+        if key == self.card_key && self.card_text.is_some() {
+            return;
+        }
+        self.card_key = key;
+        let unit = self.canvas_size.1 as f32 / 2160.0;
+        let card = crate::card::build(c.title, c.fields, unit);
+        self.card_geom = ([card.image.width as f32, card.image.height as f32], card.rule);
+        let old = self.card_text.take();
+        self.card_text = Some(self.upload_text(old, &card.image, &self.card_ubuf));
     }
 
     pub fn render(&mut self, p: &FrameParams) {
@@ -937,6 +985,29 @@ impl Renderer {
                     [OVERVIEW_COLS as f32, ov.frac, pitch, rows.max(1) as f32],
                     [line_px, p.grid as u32 as f32, 0.35, 0.0],
                 ]),
+            );
+            Some(rect)
+        });
+        // File card: centered in the bottom margin, flush with the right margin.
+        let card_rect = p.card.as_ref().and_then(|c| {
+            self.update_card(c);
+            let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
+            let unit = ch / 2160.0;
+            let bottom = [gonio_rect, Some(bar_rect), spec_rect, strip_rect]
+                .iter()
+                .flatten()
+                .map(|r| r[1] + r[3])
+                .fold(0.0, f32::max);
+            let ([w, h], rule) = self.card_geom;
+            if ch - bottom < h + 24.0 * unit {
+                return None;
+            }
+            let m = 0.06 * ch;
+            let rect = [(cw - m - w).round(), (bottom + (ch - bottom - h) / 2.0).round(), w, h];
+            self.queue.write_buffer(
+                &self.card_ubuf,
+                0,
+                bytes(&[rect, [rect[0] + rule[0], rect[1] + rule[1], rule[2], line_px]]),
             );
             Some(rect)
         });
@@ -1180,6 +1251,11 @@ impl Renderer {
             if let (Some(pipe), true) = (&self.pipes.overview, ov_rect.is_some()) {
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, &self.ov_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            if let (Some(pipe), Some((_, bg)), true) = (&self.pipes.card, &self.card_text, card_rect.is_some()) {
+                rp.set_pipeline(pipe);
+                rp.set_bind_group(0, bg, &[]);
                 rp.draw(0..3, 0..1);
             }
             if let (Some(pipe), Some((_, bg)), true) =
