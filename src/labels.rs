@@ -11,6 +11,8 @@ pub enum Axis {
     Spectrum,
     /// Frequency on the left (y).
     Spectrogram,
+    /// Band names under the columns, dB scale on the left.
+    Bars(crate::rta::Resolution),
 }
 
 const FREQS: [(f32, &str); 8] = [
@@ -42,6 +44,30 @@ pub fn build(axis: Axis, rect: [f32; 4], unit: f32, f_range: (f32, f32), db_rang
                 let y = (db_range.0 - db) / (db_range.0 - db_range.1) * rect[3];
                 let text = format!("{} dB", crate::strip::num(db as f64, 0));
                 t.draw(&text, pad, y - px * 0.75, px, Align::Left, 0);
+            }
+        }
+        Axis::Bars(res) => {
+            let f = crate::rta::field([0.0, 0.0, rect[2], rect[3]], unit);
+            let bands = crate::rta::bands(res);
+            let colw = f[2] / bands.len() as f32;
+            let y = f[1] + f[3] + 38.0 * unit;
+            let mut first = true;
+            for (i, (_, name, octave)) in bands.iter().enumerate() {
+                // Third octaves: name only the octave centers, as RTAs do.
+                if *octave {
+                    let text = if first { format!("{name} Hz") } else { name.to_string() };
+                    let x = f[0] + (i as f32 + 0.5) * colw;
+                    let x = if first { x - t.width_of(" Hz", px) * 0.5 } else { x };
+                    t.draw(&text, x, y, px, Align::Center, 0);
+                    first = false;
+                }
+            }
+            let (top, bot) = (crate::rta::DB_TOP, crate::rta::DB_BOTTOM);
+            for db in [0.0f32, -12.0, -24.0, -36.0, -48.0, -60.0] {
+                let y = f[1] + (top - db) / (top - bot) * f[3];
+                let text = crate::strip::num(db as f64, 0);
+                let text = if db == 0.0 { format!("{text} dB") } else { text };
+                t.draw(&text, f[0] - 22.0 * unit, y, px, Align::Right, 0);
             }
         }
         Axis::Spectrogram => {

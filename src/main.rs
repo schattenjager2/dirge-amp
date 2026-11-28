@@ -4,6 +4,7 @@ mod labels;
 mod meters;
 mod audio;
 mod render;
+mod rta;
 mod scope;
 mod settings;
 mod spectrogram;
@@ -27,7 +28,8 @@ use analysis::Spectrum;
 use audio::{Player, Track};
 use analysis::Frames;
 use meters::{FileLoudness, Meters};
-use render::{CardView, MeterView, OverviewView, SpectrogramView};
+use render::{BarsView, CardView, MeterView, OverviewView, SpectrogramView};
+use rta::{Resolution, Response, Rta};
 use spectrogram::Spectrogram;
 use render::{FrameParams, LayoutMode, LeftPanel, Renderer, RightPanel, Segment};
 use scope::{Acquisition, Band, Lanes, Scope, ScopeParams};
@@ -40,9 +42,10 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   home         back to start         tab          layout: both / left / right
   l            left panel: goniometer / polar / phase portrait
   d            phase portrait delay 0.5 / 1 / 2 / 5 / 10 ms
-  w            right panel: spectrum / waveform scope / spectrogram
+  w            right panel: spectrum / waveform scope / spectrogram / bars (RTA)
   b            scope timebase 5 / 10 / 20 / 50 / 100 ms; spectrogram span 5 / 10 / 20 / 60 s
   r            scope trigger: free-run / triggered
+               bars: b = ⅓ octave / octave bands, r = fast / slow response
   a / A        acquisition: sample / average / envelope; A: depth 4-256 sweeps
   m            scope lanes: L/R or mid/side
   e            scope band: full / low / mid / high / stack (crossover 246 / 2484 Hz)
@@ -104,6 +107,9 @@ struct Knobs {
     overview_span: usize,
     /// The file card in the bottom-right margin.
     card: bool,
+    /// Bars (RTA): band resolution and time weighting.
+    bars_res: Resolution,
+    bars_response: Response,
     sync_ms: f64,
     help: bool,
 }
@@ -154,6 +160,8 @@ impl Knobs {
             format!("overview {}", on(self.overview)),
             format!("overview_span_s {}", OVERVIEW_S[self.overview_span]),
             format!("card {}", on(self.card)),
+            format!("bars_bands {:?}", self.bars_res),
+            format!("bars_response {:?}", self.bars_response),
             format!("sync_ms {}", self.sync_ms),
         ]
         .join("\n")
@@ -216,6 +224,8 @@ impl Knobs {
             "meters" => self.meters = flag(v),
             "overview" => self.overview = flag(v),
             "card" => self.card = flag(v),
+            "bars_bands" => self.bars_res = pick(&Resolution::ALL, v).unwrap_or(self.bars_res),
+            "bars_response" => self.bars_response = pick(&Response::ALL, v).unwrap_or(self.bars_response),
             "overview_span_s" => self.overview_span = index_of(&OVERVIEW_S, v).unwrap_or(self.overview_span),
             "sync_ms" => self.sync_ms = v.parse().unwrap_or(self.sync_ms),
             _ => {}
@@ -234,6 +244,8 @@ struct App {
     loudness_rx: Option<Receiver<FileLoudness>>,
     meters: Meters,
     sg: Spectrogram,
+    rta: Rta,
+    rta_cols: Vec<[f32; 4]>,
     ov_cols: Vec<[f32; 4]>,
     /// DIRGE_KEYS waiting for the first track to load.
     pending_keys: Vec<String>,
@@ -280,6 +292,8 @@ impl App {
             loudness_rx: None,
             meters: Meters::new(),
             sg: Spectrogram::new(),
+            rta: Rta::new(),
+            rta_cols: Vec::new(),
             ov_cols: Vec::new(),
             pending_keys: Vec::new(),
             readouts: Vec::new(),
@@ -330,6 +344,8 @@ impl App {
                 overview: true,
                 overview_span: 1,
                 card: true,
+                bars_res: Resolution::Third,
+                bars_response: Response::Fast,
                 sync_ms: 0.0,
                 help: false,
             },
@@ -404,6 +420,7 @@ impl App {
                         self.scope_sig = None;
                         self.meters.reset();
                         self.sg.invalidate();
+                        self.rta.reset();
                         self.run_pending_keys();
                     }
                     Err(e) => eprintln!("audio output failed: {e}"),
@@ -475,13 +492,27 @@ impl App {
             }
             "w" => self.k.right = self.k.right.next(),
             "b" => {
-                if self.k.right == RightPanel::Spectrogram {
+                if self.k.right == RightPanel::Bars {
+                    self.k.bars_res = match self.k.bars_res {
+                        Resolution::Third => Resolution::Octave,
+                        Resolution::Octave => Resolution::Third,
+                    };
+                } else if self.k.right == RightPanel::Spectrogram {
                     self.k.span = (self.k.span + 1) % SPAN_S.len();
                 } else {
                     self.k.timebase = (self.k.timebase + 1) % TIMEBASE_MS.len();
                 }
             }
-            "r" => self.k.trigger = !self.k.trigger,
+            "r" => {
+                if self.k.right == RightPanel::Bars {
+                    self.k.bars_response = match self.k.bars_response {
+                        Response::Fast => Response::Slow,
+                        Response::Slow => Response::Fast,
+                    };
+                } else {
+                    self.k.trigger = !self.k.trigger;
+                }
+            }
             "a" => self.k.acquisition = self.k.acquisition.next(),
             "A" => self.k.depth = (self.k.depth + 1) % DEPTH.len(),
             "m" => {
@@ -600,6 +631,7 @@ impl App {
         let t_analysis = Instant::now();
         let mut sg_pos: Option<(f64, f64)> = None;
         let mut ov_frac: Option<f32> = None;
+        let mut bars_on = false;
         let mut corr = 0.0;
         let mut advanced = false;
         if let Some(player) = &self.player {
@@ -648,6 +680,14 @@ impl App {
             if self.k.right == RightPanel::Spectrogram && self.k.layout != LayoutMode::Gonio {
                 self.sg.update(&track, pos, SPAN_S[self.k.span], TILT[self.k.tilt]);
                 sg_pos = Some((pos, sr));
+            }
+            if self.k.right == RightPanel::Bars && self.k.layout != LayoutMode::Gonio {
+                self.rta.update(&track, pos, dt, self.k.bars_res, self.k.bars_response);
+                self.rta_cols.clear();
+                for i in 0..self.rta.level.len() {
+                    self.rta_cols.push([self.rta.level[i], self.rta.peak[i], self.rta.pan[i], 0.0]);
+                }
+                bars_on = true;
             }
             if self.k.right == RightPanel::Scope && self.k.layout != LayoutMode::Gonio {
                 let span = TIMEBASE_MS[self.k.timebase] / 1000.0 * sr;
@@ -722,6 +762,7 @@ impl App {
             mid_side: self.k.lanes == Lanes::MidSide,
             theme: self.k.theme,
             overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, frac }),
+            bars: bars_on.then(|| BarsView { res: self.k.bars_res, bands: &self.rta_cols }),
             card: (self.k.card && self.player.is_some())
                 .then(|| CardView { title: &self.card_title, fields: &self.card_fields }),
             spectrogram: sg_pos.map(|(pos, sr)| {
@@ -840,17 +881,30 @@ impl App {
                 RightPanel::Spectrum => "spectrum",
                 RightPanel::Scope => "waveform",
                 RightPanel::Spectrogram => "spectrogram",
+                RightPanel::Bars => "bars (RTA)",
             })),
             ("", "".into()),
             ("↑ ↓", format!("brightness    {:.1}", k.exposure)),
             ("p", format!("persistence   {:.0} ms", PERSISTENCE[k.persistence] * 1000.0)),
             ("z", format!("zoom          {}x", ZOOM[k.zoom])),
-            ("b", if k.right == RightPanel::Spectrogram {
+            ("b", if k.right == RightPanel::Bars {
+                format!("bands         {}", match k.bars_res {
+                    Resolution::Third => "⅓ octave",
+                    Resolution::Octave => "octave",
+                })
+            } else if k.right == RightPanel::Spectrogram {
                 format!("span          {} s", SPAN_S[k.span])
             } else {
                 format!("timebase      {} ms", TIMEBASE_MS[k.timebase])
             }),
-            ("r", format!("trigger       {}", if k.trigger { "on" } else { "free-run" })),
+            ("r", if k.right == RightPanel::Bars {
+                format!("response      {}", match k.bars_response {
+                    Response::Fast => "fast  125 ms",
+                    Response::Slow => "slow  1 s",
+                })
+            } else {
+                format!("trigger       {}", if k.trigger { "on" } else { "free-run" })
+            }),
             ("a A", format!("acquisition   {}", match k.acquisition {
                 Acquisition::Sample => "sample".to_string(),
                 Acquisition::Average => format!("average ×{}", DEPTH[k.depth]),
@@ -933,6 +987,17 @@ impl App {
                         "spectrogram {} s · tilt {} dB/oct",
                         SPAN_S[self.k.span],
                         TILT[self.k.tilt]
+                    ),
+                    RightPanel::Bars => format!(
+                        "bars {} · {}",
+                        match self.k.bars_res {
+                            Resolution::Third => "1/3 octave",
+                            Resolution::Octave => "octave",
+                        },
+                        match self.k.bars_response {
+                            Response::Fast => "fast",
+                            Response::Slow => "slow",
+                        }
                     ),
                 },
             )

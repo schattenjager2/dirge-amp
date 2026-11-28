@@ -27,9 +27,9 @@ is supersampled and the look doesn't change with window size.
 | tab | layout: both / left / right |
 | l | left panel: goniometer / polar / phase portrait |
 | d | phase portrait delay: 0.5 / 1 / 2 / 5 / 10 ms |
-| w | right panel: spectrum / waveform scope / spectrogram |
-| b | scope timebase 5 / 10 / 20 / 50 / 100 ms across the screen; spectrogram span 5 / 10 / 20 / 60 s |
-| r | scope trigger: free-run / triggered |
+| w | right panel: spectrum / waveform scope / spectrogram / bars (RTA) |
+| b | scope timebase 5 / 10 / 20 / 50 / 100 ms across the screen; spectrogram span 5 / 10 / 20 / 60 s; bars: ⅓ octave / octave |
+| r | scope trigger: free-run / triggered; bars: response fast (125 ms) / slow (1 s) |
 | a | acquisition: sample / average / envelope |
 | A | average / envelope depth: 4 / 16 / 64 / 256 sweeps |
 | m | scope lanes: L/R or mid/side |
@@ -131,6 +131,7 @@ error is reported in the terminal and the last working version stays on screen.
 - `overview.wgsl` — overview waveform
 - `meters.wgsl` — meter strip (layout in `src/strip.rs`)
 - `card.wgsl` — file card (layout in `src/card.rs`)
+- `bars.wgsl` — bars / RTA (analysis in `src/rta.rs`)
 - Axis labels (spectrum: Hz along the bottom, -30/-60 dB at left;
   spectrogram: Hz at left) are rasterized once per layout in `src/labels.rs`
   and drawn in the grid color with a faint halo in the panel's own color.
@@ -178,6 +179,20 @@ error is reported in the terminal and the last working version stays on screen.
   Pair shows as hue; P7 shows fresh signal blue-white settling to its
   afterglow; Plotter prints it like a sound spectrograph. Brightness is
   monotonic in level (gamma 2.2 from -90 to 0 dB; up/down adjusts).
+- Bars (real-time analyzer): IEC 61260 / ISO 266 bands (31 third octaves,
+  20 Hz to 20 kHz, or 10 octaves, 31.5 Hz to 16 kHz), each a 6th-order
+  Butterworth band-pass normalized to unity gain at midband; a band whose
+  upper edge is past Nyquist is a 6th-order high-pass at its lower edge, so it
+  measures all of the band the file can hold. Every sample is filtered (f64).
+  Band power is time-weighted per IEC 61672 (Fast τ = 125 ms, Slow τ = 1 s);
+  level is the mid signal, and a full-scale sine reads 0 dB in its band
+  (checked by `cargo test`, to within 0.05 dB from 31.5 Hz to 20 kHz). After
+  a seek, four time constants of audio before the new position are replayed
+  so the reading is right at once. The scale is 0 to -60 dB in 1.5 dB
+  segments; the top lit segment is lit in proportion to how far the level
+  reaches into it. Peak hold: 1.5 s, then falls at 20 dB/s. Constant-
+  percentage bands read pink noise flat (an FFT reads white noise flat), so
+  tilt doesn't apply. Stereo Pair colors each band by its R vs L power.
 - Playback runs at the file's native sample rate when the device allows it.
 
 ## Env vars

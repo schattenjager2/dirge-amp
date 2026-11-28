@@ -79,10 +79,13 @@ pub enum RightPanel {
     Spectrum,
     Scope,
     Spectrogram,
+    /// Fractional-octave band levels (real-time analyzer).
+    Bars,
 }
 
 impl RightPanel {
-    pub const ALL: [RightPanel; 3] = [RightPanel::Spectrum, RightPanel::Scope, RightPanel::Spectrogram];
+    pub const ALL: [RightPanel; 4] =
+        [RightPanel::Spectrum, RightPanel::Scope, RightPanel::Spectrogram, RightPanel::Bars];
 
     pub fn next(self) -> Self {
         let i = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
@@ -91,6 +94,13 @@ impl RightPanel {
 }
 
 /// Overview waveform columns for this frame (see meters::FileLoudness::envelope).
+/// Real-time analyzer bands for this frame (see rta.rs).
+pub struct BarsView<'a> {
+    pub res: crate::rta::Resolution,
+    /// Per band: (level dB, peak hold dB, stereo position, 0).
+    pub bands: &'a [[f32; 4]],
+}
+
 /// The file card's content (see card.rs).
 pub struct CardView<'a> {
     pub title: &'a str,
@@ -165,6 +175,7 @@ pub struct FrameParams<'a> {
     pub spectrogram: Option<SpectrogramView<'a>>,
     pub overview: Option<OverviewView<'a>>,
     pub card: Option<CardView<'a>>,
+    pub bars: Option<BarsView<'a>>,
 }
 
 /// Live meter values for the strip (dB / LUFS; -200 = no reading).
@@ -203,6 +214,7 @@ struct Pipelines {
     spectrogram: Option<wgpu::RenderPipeline>,
     overview: Option<wgpu::RenderPipeline>,
     card: Option<wgpu::RenderPipeline>,
+    bars: Option<wgpu::RenderPipeline>,
 }
 
 pub struct Renderer {
@@ -247,6 +259,9 @@ pub struct Renderer {
     meter_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
     meter_text_key: String,
     card_ubuf: wgpu::Buffer,
+    bars_ubuf: wgpu::Buffer,
+    bars_sbuf: wgpu::Buffer,
+    bars_bg: wgpu::BindGroup,
     card_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
     card_key: String,
     /// Card image size and rule (x, y, width) in image px.
@@ -274,7 +289,7 @@ pub struct Renderer {
 
 /// Index of shaders/common.wgsl, and the shaders it is prepended to.
 const COMMON: usize = 6;
-const PANELS: [usize; 7] = [1, 2, 4, 7, 8, 9, 10];
+const PANELS: [usize; 8] = [1, 2, 4, 7, 8, 9, 10, 11];
 
 fn shader_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shaders")
@@ -386,6 +401,8 @@ impl Renderer {
         let sg_ubuf = buf("spectrogram u", 80, uni);
         let ov_ubuf = buf("overview u", 48, uni);
         let card_ubuf = buf("card u", 32, uni);
+        let bars_ubuf = buf("bars u", 64, uni);
+        let bars_sbuf = buf("bars data", 64 * 16, wgpu::BufferUsages::STORAGE);
         let ov_sbuf = buf("overview data", ((OVERVIEW_COLS + 3) * 16) as u64, wgpu::BufferUsages::STORAGE);
         // Spectrogram ring: x = frequency row, y = time column; (dB, pan).
         let sg_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -485,6 +502,7 @@ impl Renderer {
         let theme_bg = bg(&theme_bgl, &[e_buf(0, &theme_ubuf)]);
         let sg_bg = bg(&sg_bgl, &[e_buf(0, &sg_ubuf), e_tex(1, &sg_view)]);
         let ov_bg = bg(&spec_bgl, &[e_buf(0, &ov_ubuf), e_buf(1, &ov_sbuf)]);
+        let bars_bg = bg(&spec_bgl, &[e_buf(0, &bars_ubuf), e_buf(1, &bars_sbuf)]);
         let present_bg = bg(&tex_bgl, &[e_buf(0, &present_ubuf), e_tex(1, &canvas_view), e_samp(2)]);
 
         let pl = |layouts: &[&wgpu::BindGroupLayout]| {
@@ -503,7 +521,7 @@ impl Renderer {
         let ov_layout = pl(&[&spec_bgl, &theme_bgl]);
         let present_layout = pl(&[&tex_bgl]);
 
-        let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common", "meters", "spectrogram", "overview", "card"]
+        let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common", "meters", "spectrogram", "overview", "card", "bars"]
             .iter()
             .map(|n| Watched { path: shader_dir().join(format!("{n}.wgsl")), mtime: None })
             .collect();
@@ -548,6 +566,9 @@ impl Renderer {
             meter_text: None,
             meter_text_key: String::new(),
             card_ubuf,
+            bars_ubuf,
+            bars_sbuf,
+            bars_bg,
             card_text: None,
             card_key: String::new(),
             card_geom: ([0.0; 2], [0.0; 3]),
@@ -702,6 +723,7 @@ impl Renderer {
             8 => vec![mk(&self.sg_layout, "vs_full", "fs", HDR, Some(over), &[])],
             9 => vec![mk(&self.ov_layout, "vs_full", "fs", HDR, Some(over), &[])],
             10 => vec![mk(&self.gonio_layout, "vs_full", "fs", HDR, Some(over), &[])],
+            11 => vec![mk(&self.spec_layout, "vs_full", "fs", HDR, Some(over), &[])],
             _ => vec![mk(
                 &self.present_layout,
                 "vs_full",
@@ -729,6 +751,7 @@ impl Renderer {
             8 => self.pipes.spectrogram = it.next(),
             9 => self.pipes.overview = it.next(),
             10 => self.pipes.card = it.next(),
+            11 => self.pipes.bars = it.next(),
             _ => self.pipes.overlay = it.next(),
         }
         true
@@ -1014,8 +1037,25 @@ impl Renderer {
         let axis = match p.right {
             RightPanel::Spectrum => Some(crate::labels::Axis::Spectrum),
             RightPanel::Spectrogram => Some(crate::labels::Axis::Spectrogram),
+            RightPanel::Bars => p.bars.as_ref().map(|b| crate::labels::Axis::Bars(b.res)),
             RightPanel::Scope => None,
         };
+        if let (Some(b), Some(rect)) = (&p.bars, spec_rect) {
+            use crate::rta::{DB_BOTTOM, DB_STEP, DB_TOP};
+            let unit = self.canvas_size.1 as f32 / 2160.0;
+            let n = b.bands.len().min(64);
+            self.queue.write_buffer(&self.bars_sbuf, 0, bytes(&b.bands[..n]));
+            self.queue.write_buffer(
+                &self.bars_ubuf,
+                0,
+                bytes(&[
+                    rect,
+                    crate::rta::field(rect, unit),
+                    [n as f32, DB_TOP, DB_BOTTOM, DB_STEP],
+                    [p.grid as u32 as f32, line_px, 0.0, 0.0],
+                ]),
+            );
+        }
         if let (Some(axis), Some(rect)) = (axis, spec_rect) {
             self.update_labels(axis, rect, p);
         }
@@ -1238,8 +1278,10 @@ impl Renderer {
                 RightPanel::Spectrum => (&self.pipes.spectrum, &self.spec_bg),
                 RightPanel::Scope => (&self.pipes.wave, &self.wave_bg),
                 RightPanel::Spectrogram => (&self.pipes.spectrogram, &self.sg_bg),
+                RightPanel::Bars => (&self.pipes.bars, &self.bars_bg),
             };
             let labels_ready = p.right == RightPanel::Scope || self.labels.is_some();
+            let labels_ready = labels_ready && (p.right != RightPanel::Bars || p.bars.is_some());
             if let (Some(pipe), true, true) = (right_pipe, spec_rect.is_some(), labels_ready) {
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, right_bg, &[]);
