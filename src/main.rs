@@ -21,7 +21,7 @@ use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
 use analysis::Spectrum;
 use audio::{Player, Track};
 use render::{FrameParams, LayoutMode, Renderer, RightPanel, Segment};
-use scope::{Acquisition, Lanes, Scope, ScopeParams};
+use scope::{Acquisition, Band, Lanes, Scope, ScopeParams};
 use theme::Theme;
 
 const HELP: &str = "\
@@ -34,6 +34,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   r            scope trigger: free-run / triggered
   a / A        acquisition: sample / average / envelope; A: depth 4-256 sweeps
   m            scope lanes: L/R or mid/side
+  e            scope band: full / low / mid / high / stack (crossover 246 / 2484 Hz)
   c            scope CRT phosphor (beam + persistence)
   h            theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter
   up/down      beam brightness       z            zoom 1x / 2x / 4x (both scopes)
@@ -67,6 +68,10 @@ struct Knobs {
     acquisition: Acquisition,
     depth: usize,
     lanes: Lanes,
+    band: Band,
+    /// Crossover frequencies for band focus (Mixxx's default EQ split).
+    band_low_hz: f32,
+    band_high_hz: f32,
     phosphor: bool,
     theme: Theme,
     sync_ms: f64,
@@ -91,6 +96,9 @@ impl Knobs {
             format!("layout {:?}", self.layout),
             format!("right {:?}", self.right),
             format!("lanes {:?}", self.lanes),
+            format!("band {:?}", self.band),
+            format!("band_low_hz {}", self.band_low_hz),
+            format!("band_high_hz {}", self.band_high_hz),
             format!("acquisition {:?}", self.acquisition),
             format!("depth {}", DEPTH[self.depth]),
             format!("timebase_ms {}", TIMEBASE_MS[self.timebase]),
@@ -120,6 +128,18 @@ impl Knobs {
                 self.right = pick(&[RightPanel::Spectrum, RightPanel::Scope], v).unwrap_or(self.right)
             }
             "lanes" => self.lanes = pick(&[Lanes::LeftRight, Lanes::MidSide], v).unwrap_or(self.lanes),
+            "band" => self.band = pick(&Band::ALL, v).unwrap_or(self.band),
+            "band_low_hz" | "band_high_hz" => {
+                if let Ok(x) = v.parse::<f32>() {
+                    if x.is_finite() && (20.0..=20000.0).contains(&x) {
+                        if key == "band_low_hz" {
+                            self.band_low_hz = x;
+                        } else {
+                            self.band_high_hz = x;
+                        }
+                    }
+                }
+            }
             "acquisition" => {
                 self.acquisition =
                     pick(&[Acquisition::Sample, Acquisition::Average, Acquisition::Envelope], v)
@@ -163,7 +183,7 @@ struct App {
     spec_cols: Vec<[f32; 2]>,
     scope: Scope,
     /// Settings the waveform phosphor image was drawn with; a change clears it.
-    scope_sig: Option<(LayoutMode, Lanes, usize, usize, bool)>,
+    scope_sig: Option<(LayoutMode, Lanes, Band, usize, usize, bool)>,
     segments: Vec<Segment>,
     last_pos: f64,
     last_pt: Option<[f32; 2]>,
@@ -221,6 +241,9 @@ impl App {
                 acquisition: Acquisition::Sample,
                 depth: 1,
                 lanes: Lanes::LeftRight,
+                band: Band::Full,
+                band_low_hz: 246.0,
+                band_high_hz: 2484.0,
                 phosphor: false,
                 theme: Theme::Ice,
                 sync_ms: 0.0,
@@ -346,6 +369,7 @@ impl App {
                 }
             }
             "c" => self.k.phosphor = !self.k.phosphor,
+            "e" => self.k.band = self.k.band.next(),
             "h" => self.k.theme = self.k.theme.next(),
             "o" => self.k.smoothing = (self.k.smoothing + 1) % SMOOTHING.len(),
             "[" => self.k.sync_ms -= 5.0,
@@ -429,6 +453,11 @@ impl App {
                     points: n,
                     trigger: self.k.trigger,
                     lanes: self.k.lanes,
+                    band: self.k.band,
+                    crossover: analysis::Crossover {
+                        low_hz: self.k.band_low_hz.min(self.k.band_high_hz),
+                        high_hz: self.k.band_high_hz.max(self.k.band_low_hz),
+                    },
                     acquisition: self.k.acquisition,
                     depth: DEPTH[self.k.depth],
                 };
@@ -442,7 +471,7 @@ impl App {
         }
 
         self.sync_help();
-        let sig = (self.k.layout, self.k.lanes, self.k.zoom, self.k.timebase, self.k.phosphor);
+        let sig = (self.k.layout, self.k.lanes, self.k.band, self.k.zoom, self.k.timebase, self.k.phosphor);
         let clear_scope = self.scope_sig != Some(sig);
         self.scope_sig = Some(sig);
         let params = FrameParams {
@@ -460,6 +489,7 @@ impl App {
             layout: self.k.layout,
             right: self.k.right,
             wave: &self.scope.out,
+            wave_lanes: self.scope.lanes(),
             wave_gain: ZOOM[self.k.zoom],
             envelope: self.k.acquisition == Acquisition::Envelope,
             phosphor: self.k.phosphor,
@@ -541,6 +571,13 @@ impl App {
             ("m", format!("lanes         {}", match k.lanes {
                 Lanes::LeftRight => "L / R",
                 Lanes::MidSide => "mid / side",
+            })),
+            ("e", format!("band          {}", match k.band {
+                Band::Full => "full range".to_string(),
+                Band::Low => format!("low  < {:.0} Hz", k.band_low_hz),
+                Band::Mid => format!("mid  {:.0}–{:.0} Hz", k.band_low_hz, k.band_high_hz),
+                Band::High => format!("high > {:.0} Hz", k.band_high_hz),
+                Band::Stack => "stack  hi / mid / low".to_string(),
             })),
             ("c", format!("phosphor      {}", on(k.phosphor))),
             ("h", format!("theme         {}", k.theme.name())),

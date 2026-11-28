@@ -1,7 +1,7 @@
 //! Waveform scope acquisition: turns successive sweeps into what the panel
 //! draws, the way a digital storage scope's acquisition modes do.
 
-use crate::analysis;
+use crate::analysis::{self, Crossover, Frames};
 use crate::audio::Track;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,27 +35,58 @@ pub enum Lanes {
     MidSide,
 }
 
+/// Which part of the spectrum the scope shows (see analysis::split_bands).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Band {
+    Full,
+    Low,
+    Mid,
+    High,
+    /// All three bands as mono lanes, high on top and low at the bottom like
+    /// a mixer's EQ column, triggered on the low band.
+    Stack,
+}
+
+impl Band {
+    pub const ALL: [Band; 5] = [Band::Full, Band::Low, Band::Mid, Band::High, Band::Stack];
+
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|b| *b == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    pub fn lanes(self) -> usize {
+        if self == Band::Stack { 3 } else { 2 }
+    }
+}
+
 pub struct ScopeParams {
     pub span: f64,
     pub points: usize,
     pub trigger: bool,
     pub lanes: Lanes,
+    pub band: Band,
+    pub crossover: Crossover,
     pub acquisition: Acquisition,
     /// Number of sweeps the average / envelope remembers.
     pub depth: u32,
 }
 
+type Key = (usize, Lanes, Band, u64, u32, u32);
+
 #[derive(Default)]
 pub struct Scope {
-    raw: Vec<[f32; 2]>,
-    avg: Vec<[f32; 2]>,
-    lo: Vec<[f32; 2]>,
-    hi: Vec<[f32; 2]>,
-    /// Per point and lane (index = point * 2 + lane): (trace, low, high, 0).
+    lanes: usize,
+    // Point-major: index = point * lanes + lane.
+    raw: Vec<f32>,
+    avg: Vec<f32>,
+    lo: Vec<f32>,
+    hi: Vec<f32>,
+    /// Per point and lane (index = point * lanes + lane): (trace, low, high, 0).
     pub out: Vec<[f32; 4]>,
     sweeps: u32,
     /// Settings the accumulated state belongs to; a change starts fresh.
-    key: Option<(usize, Lanes, u64)>,
+    key: Option<Key>,
     last_pos: f64,
 }
 
@@ -64,8 +95,19 @@ impl Scope {
         self.key = None;
     }
 
+    pub fn lanes(&self) -> usize {
+        self.lanes.max(1)
+    }
+
     pub fn update(&mut self, track: &Track, pos: f64, p: &ScopeParams) {
-        let key = (p.points, p.lanes, p.span.to_bits());
+        let key: Key = (
+            p.points,
+            p.lanes,
+            p.band,
+            p.span.to_bits(),
+            p.crossover.low_hz.to_bits(),
+            p.crossover.high_hz.to_bits(),
+        );
         let jumped = pos < self.last_pos || pos - self.last_pos > 0.25 * track.sample_rate as f64;
         let fresh = self.key != Some(key) || jumped;
         let advanced = pos != self.last_pos;
@@ -77,21 +119,51 @@ impl Scope {
         }
         self.out.clear();
         for i in 0..self.raw.len() {
-            for c in 0..2 {
-                let trace = match p.acquisition {
-                    Acquisition::Average => self.avg[i][c],
-                    _ => self.raw[i][c],
-                };
-                self.out.push([trace, self.lo[i][c], self.hi[i][c], 0.0]);
-            }
+            let trace = match p.acquisition {
+                Acquisition::Average => self.avg[i],
+                _ => self.raw[i],
+            };
+            self.out.push([trace, self.lo[i], self.hi[i], 0.0]);
         }
     }
 
-    fn acquire(&mut self, track: &Track, pos: f64, p: &ScopeParams, key: (usize, Lanes, u64), fresh: bool) {
-        analysis::scope(track, pos, p.span, p.points, p.trigger, &mut self.raw);
-        if p.lanes == Lanes::MidSide {
-            for v in &mut self.raw {
-                *v = [(v[0] + v[1]) * 0.5, (v[0] - v[1]) * 0.5];
+    fn acquire(&mut self, track: &Track, pos: f64, p: &ScopeParams, key: Key, fresh: bool) {
+        self.lanes = p.band.lanes();
+        self.raw.clear();
+        let sr = track.sample_rate;
+        let step = p.span / (p.points - 1) as f64;
+
+        if p.band == Band::Full {
+            let start = analysis::sweep_start(track, sr, pos, p.span, p.trigger);
+            self.sweep_stereo(track, start, step, p);
+        } else {
+            // Filter a padded excerpt covering the trigger search and sweep, so
+            // the crossover has settled before the visible part.
+            let search = analysis::trigger_search(sr, p.span);
+            let pad = (0.05 * sr as f64).max(6.0 * sr as f64 / p.crossover.low_hz as f64);
+            let from = (pos - p.span - search - pad).floor() as i64 - 4;
+            let to = (pos + pad).ceil() as i64 + 4;
+            let [low, mid, high] = analysis::split_bands(track, from, to, p.crossover);
+            match p.band {
+                Band::Stack => {
+                    let start = analysis::sweep_start(&low, sr, pos, p.span, p.trigger);
+                    for i in 0..p.points {
+                        let t = start + i as f64 * step;
+                        for band in [&high, &mid, &low] {
+                            let (l, r) = analysis::sample_at(band, t);
+                            self.raw.push((l + r) * 0.5);
+                        }
+                    }
+                }
+                _ => {
+                    let src = match p.band {
+                        Band::Low => &low,
+                        Band::Mid => &mid,
+                        _ => &high,
+                    };
+                    let start = analysis::sweep_start(src, sr, pos, p.span, p.trigger);
+                    self.sweep_stereo(src, start, step, p);
+                }
             }
         }
 
@@ -111,13 +183,21 @@ impl Scope {
         // current sweep over roughly `depth` sweeps.
         let rel = 1.0 / p.depth.max(1) as f32;
         for i in 0..self.raw.len() {
-            for c in 0..2 {
-                let x = self.raw[i][c];
-                self.avg[i][c] += (x - self.avg[i][c]) * a;
-                self.lo[i][c] = x.min(self.lo[i][c] + (x - self.lo[i][c]) * rel);
-                self.hi[i][c] = x.max(self.hi[i][c] + (x - self.hi[i][c]) * rel);
+            let x = self.raw[i];
+            self.avg[i] += (x - self.avg[i]) * a;
+            self.lo[i] = x.min(self.lo[i] + (x - self.lo[i]) * rel);
+            self.hi[i] = x.max(self.hi[i] + (x - self.hi[i]) * rel);
+        }
+    }
+
+    /// Two lanes from a stereo source: L/R or mid/side.
+    fn sweep_stereo<S: Frames>(&mut self, src: &S, start: f64, step: f64, p: &ScopeParams) {
+        for i in 0..p.points {
+            let (l, r) = analysis::sample_at(src, start + i as f64 * step);
+            match p.lanes {
+                Lanes::LeftRight => self.raw.extend_from_slice(&[l, r]),
+                Lanes::MidSide => self.raw.extend_from_slice(&[(l + r) * 0.5, (l - r) * 0.5]),
             }
         }
-
     }
 }

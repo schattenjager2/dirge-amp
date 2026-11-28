@@ -22,6 +22,7 @@ pub const GONIO_SCALE: f32 = 0.47;
 pub const MAX_SEGMENTS: usize = 1 << 16;
 pub const SPEC_COLS: usize = 1600;
 pub const WAVE_MAX_POINTS: usize = 8192;
+pub const MAX_WAVE_LANES: usize = 3;
 /// Waveform scope: full scale as a fraction of each lane's half-height.
 pub const WAVE_HEADROOM: f32 = 0.88;
 /// Waveform phosphor: beam energy per pixel of horizontal sweep.
@@ -81,9 +82,11 @@ pub struct FrameParams<'a> {
     pub grid: bool,
     pub layout: LayoutMode,
     pub right: RightPanel,
-    /// Waveform scope, per point and lane (index = point * 2 + lane):
+    /// Waveform scope, per point and lane (index = point * lanes + lane):
     /// (trace, envelope low, envelope high, 0).
     pub wave: &'a [[f32; 4]],
+    /// Number of scope lanes (2, or 3 for the band stack).
+    pub wave_lanes: usize,
     pub wave_gain: f32,
     pub envelope: bool,
     /// Draw the waveform trace with the physical beam + persistence.
@@ -255,7 +258,7 @@ impl Renderer {
         );
         let scope_instance_buf = buf(
             "scope segments",
-            (2 * WAVE_MAX_POINTS * std::mem::size_of::<Segment>()) as u64,
+            (MAX_WAVE_LANES * WAVE_MAX_POINTS * std::mem::size_of::<Segment>()) as u64,
             wgpu::BufferUsages::VERTEX,
         );
         let beam_ubuf = buf("beam u", 16, uni);
@@ -264,7 +267,8 @@ impl Renderer {
         let spec_ubuf = buf("spec u", 48, uni);
         let spec_sbuf = buf("spec data", (SPEC_COLS * 8) as u64, wgpu::BufferUsages::STORAGE);
         let wave_ubuf = buf("wave u", 64, uni);
-        let wave_sbuf = buf("wave data", (WAVE_MAX_POINTS * 2 * 16) as u64, wgpu::BufferUsages::STORAGE);
+        let wave_sbuf =
+            buf("wave data", (WAVE_MAX_POINTS * MAX_WAVE_LANES * 16) as u64, wgpu::BufferUsages::STORAGE);
         let present_ubuf = buf("present u", 32, uni);
         let overlay_ubuf = buf("overlay u", 32, uni);
         let theme_ubuf = buf("theme u", 192, uni);
@@ -364,7 +368,7 @@ impl Renderer {
             scope_view,
             instance_buf,
             scope_instance_buf,
-            scope_segments: Vec::with_capacity(2 * WAVE_MAX_POINTS),
+            scope_segments: Vec::with_capacity(MAX_WAVE_LANES * WAVE_MAX_POINTS),
             beam_ubuf,
             scope_beam_ubuf,
             gonio_ubuf,
@@ -663,7 +667,8 @@ impl Renderer {
         );
         let n = p.spectrum.len().min(SPEC_COLS);
         q.write_buffer(&self.spec_sbuf, 0, bytes(&p.spectrum[..n]));
-        let wn = (p.wave.len() / 2).min(WAVE_MAX_POINTS);
+        let lanes = p.wave_lanes.clamp(1, MAX_WAVE_LANES);
+        let wn = (p.wave.len() / lanes).min(WAVE_MAX_POINTS);
         let flag = |b: bool| b as u32 as f32;
         q.write_buffer(
             &self.wave_ubuf,
@@ -672,11 +677,11 @@ impl Renderer {
                 s,
                 [wn as f32, p.wave_gain, flag(p.grid), line_px],
                 [WAVE_HEADROOM, flag(p.envelope), flag(p.phosphor), p.exposure],
-                [flag(p.mid_side), 0.0, 0.0, 0.0],
+                [flag(p.mid_side), lanes as f32, 0.0, 0.0],
             ]),
         );
         if wn > 0 {
-            q.write_buffer(&self.wave_sbuf, 0, bytes(&p.wave[..wn * 2]));
+            q.write_buffer(&self.wave_sbuf, 0, bytes(&p.wave[..wn * lanes]));
         }
 
         // Waveform phosphor: the trace as beam segments in canvas pixels, each
@@ -686,13 +691,13 @@ impl Renderer {
         self.scope_segments.clear();
         if scope_beam {
             let dx = s[2] / (wn - 1) as f32;
-            let lane_h = s[3] * 0.5;
+            let lane_h = s[3] / lanes as f32;
             let amp = lane_h * 0.5 * WAVE_HEADROOM * p.wave_gain;
-            for lane in 0..2 {
+            for lane in 0..lanes {
                 let top = s[1] + lane as f32 * lane_h;
                 let yc = top + lane_h * 0.5;
                 let pt = |i: usize| {
-                    let v = p.wave[i * 2 + lane][0];
+                    let v = p.wave[i * lanes + lane][0];
                     [s[0] + i as f32 * dx, (yc - v * amp).clamp(top, top + lane_h)]
                 };
                 for i in 0..wn - 1 {

@@ -14,10 +14,39 @@ pub const F_MAX: f32 = 20_000.0;
 pub const DB_TOP: f32 = 0.0;
 pub const DB_BOTTOM: f32 = -90.0;
 
+/// Anything that can supply stereo frames by absolute track index: the
+/// decoded track itself, or a filtered excerpt of it.
+pub trait Frames {
+    fn frame(&self, i: i64) -> (f32, f32);
+}
+
+impl Frames for Track {
+    fn frame(&self, i: i64) -> (f32, f32) {
+        Track::frame(self, i)
+    }
+}
+
+/// A stretch of (possibly processed) audio, addressed by absolute track index.
+pub struct Excerpt {
+    pub start: i64,
+    pub data: Vec<[f32; 2]>,
+}
+
+impl Frames for Excerpt {
+    fn frame(&self, i: i64) -> (f32, f32) {
+        let j = i - self.start;
+        if j < 0 || j as usize >= self.data.len() {
+            return (0.0, 0.0);
+        }
+        let f = self.data[j as usize];
+        (f[0], f[1])
+    }
+}
+
 /// Band-limited (Lanczos-3) interpolation of the stereo signal at a fractional
 /// frame position. This reconstructs the waveform between samples the way a DAC
 /// would, so the scope beam traces a smooth analog-like path.
-pub fn sample_at(track: &Track, pos: f64) -> (f32, f32) {
+pub fn sample_at<S: Frames + ?Sized>(track: &S, pos: f64) -> (f32, f32) {
     let base = pos.floor();
     let frac = pos - base;
     let base = base as i64;
@@ -56,29 +85,28 @@ pub fn correlation(track: &Track, pos: f64, len: usize) -> f32 {
     if d < 1e-12 { 0.0 } else { (lr / d) as f32 }
 }
 
-/// Fill `out` with a dual-trace oscilloscope view: `n` evenly spaced (L, R)
-/// points spanning `span` frames and ending at or just before `pos`.
+/// Where a scope sweep of `span` frames ending at `pos` should start.
 ///
 /// Free-running, the window simply ends at `pos`, so the trace moves every
-/// frame. Triggered, the window start snaps to the steepest rising zero
-/// crossing of the low-passed mid signal in the preceding `search` frames,
-/// which holds periodic content still on screen.
-pub fn scope(track: &Track, pos: f64, span: f64, n: usize, trigger: bool, out: &mut Vec<[f32; 2]>) {
-    let mut start = pos - span;
+/// frame. Triggered, the start snaps to the steepest rising zero crossing of
+/// the low-passed mid signal of `src` in the preceding 30 ms, which holds
+/// periodic content still on screen.
+pub fn sweep_start<S: Frames + ?Sized>(src: &S, sample_rate: u32, pos: f64, span: f64, trigger: bool) -> f64 {
+    let start = pos - span;
     if trigger {
-        if let Some(t) = find_trigger(track, start, (track.sample_rate as f64 * 0.03).min(span * 2.0)) {
-            start = t;
+        if let Some(t) = find_trigger(src, start, trigger_search(sample_rate, span)) {
+            return t;
         }
     }
-    out.clear();
-    let step = span / (n - 1) as f64;
-    for i in 0..n {
-        let (l, r) = sample_at(track, start + i as f64 * step);
-        out.push([l, r]);
-    }
+    start
 }
 
-fn find_trigger(track: &Track, at: f64, search: f64) -> Option<f64> {
+/// How far back (frames) the trigger looks for a crossing.
+pub fn trigger_search(sample_rate: u32, span: f64) -> f64 {
+    (sample_rate as f64 * 0.03).min(span * 2.0)
+}
+
+fn find_trigger<S: Frames + ?Sized>(track: &S, at: f64, search: f64) -> Option<f64> {
     // Centered moving average (no delay) as a gentle low-pass, so hi-hats and
     // noise don't create spurious crossings.
     const HALF: i64 = 12;
@@ -106,6 +134,106 @@ fn find_trigger(track: &Track, at: f64, search: f64) -> Option<f64> {
         prev = sum;
     }
     best.map(|(_, t)| t)
+}
+
+/// Three-band crossover, like a DJ mixer's EQ split.
+#[derive(Clone, Copy, Debug)]
+pub struct Crossover {
+    pub low_hz: f32,
+    pub high_hz: f32,
+}
+
+/// Split `[from, to)` of the track into (low, mid, high) excerpts.
+///
+/// Low and high are 2nd-order Butterworth filters run forward then backward
+/// (zero phase: no time shift, so band waveforms line up exactly with the
+/// full signal; -6 dB at each crossover). Mid is the remainder, so the three
+/// bands always sum back to the original exactly. Callers pass a range padded
+/// beyond what they display so the filters have settled.
+pub fn split_bands(track: &Track, from: i64, to: i64, xo: Crossover) -> [Excerpt; 3] {
+    let n = (to - from).max(0) as usize;
+    let sr = track.sample_rate as f64;
+    let mut low = Excerpt { start: from, data: Vec::with_capacity(n) };
+    let mut mid = Excerpt { start: from, data: Vec::with_capacity(n) };
+    let mut high = Excerpt { start: from, data: Vec::with_capacity(n) };
+    let lp = Biquad::lowpass(xo.low_hz as f64, sr);
+    let hp = Biquad::highpass(xo.high_hz as f64, sr);
+    let mut x = vec![0.0f64; n];
+    let mut lo = vec![0.0f64; n];
+    let mut hi = vec![0.0f64; n];
+    for ch in 0..2 {
+        for (i, v) in x.iter_mut().enumerate() {
+            let (l, r) = track.frame(from + i as i64);
+            *v = if ch == 0 { l } else { r } as f64;
+        }
+        lp.filtfilt(&x, &mut lo);
+        hp.filtfilt(&x, &mut hi);
+        for i in 0..n {
+            let m = x[i] - lo[i] - hi[i];
+            if ch == 0 {
+                low.data.push([lo[i] as f32, 0.0]);
+                mid.data.push([m as f32, 0.0]);
+                high.data.push([hi[i] as f32, 0.0]);
+            } else {
+                low.data[i][1] = lo[i] as f32;
+                mid.data[i][1] = m as f32;
+                high.data[i][1] = hi[i] as f32;
+            }
+        }
+    }
+    [low, mid, high]
+}
+
+/// RBJ-cookbook biquad, Butterworth Q.
+struct Biquad {
+    b: [f64; 3],
+    a: [f64; 2],
+}
+
+impl Biquad {
+    fn lowpass(f: f64, sr: f64) -> Self {
+        let (c, alpha) = Self::prewarp(f, sr);
+        Self::norm([(1.0 - c) / 2.0, 1.0 - c, (1.0 - c) / 2.0], [1.0 + alpha, -2.0 * c, 1.0 - alpha])
+    }
+
+    fn highpass(f: f64, sr: f64) -> Self {
+        let (c, alpha) = Self::prewarp(f, sr);
+        Self::norm([(1.0 + c) / 2.0, -(1.0 + c), (1.0 + c) / 2.0], [1.0 + alpha, -2.0 * c, 1.0 - alpha])
+    }
+
+    fn prewarp(f: f64, sr: f64) -> (f64, f64) {
+        let w0 = 2.0 * PI * (f / sr).clamp(1e-6, 0.49);
+        (w0.cos(), w0.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2))
+    }
+
+    fn norm(b: [f64; 3], a: [f64; 3]) -> Self {
+        Self { b: [b[0] / a[0], b[1] / a[0], b[2] / a[0]], a: [a[1] / a[0], a[2] / a[0]] }
+    }
+
+    fn run(&self, x: impl Iterator<Item = f64>, mut out: impl FnMut(f64)) {
+        let (mut z1, mut z2) = (0.0, 0.0);
+        for v in x {
+            let y = self.b[0] * v + z1;
+            z1 = self.b[1] * v - self.a[0] * y + z2;
+            z2 = self.b[2] * v - self.a[1] * y;
+            out(y);
+        }
+    }
+
+    /// Forward then backward: squared magnitude, zero phase.
+    fn filtfilt(&self, x: &[f64], y: &mut [f64]) {
+        let mut i = 0;
+        self.run(x.iter().copied(), |v| {
+            y[i] = v;
+            i += 1;
+        });
+        let fwd = y.to_vec();
+        let mut i = y.len();
+        self.run(fwd.into_iter().rev(), |v| {
+            i -= 1;
+            y[i] = v;
+        });
+    }
 }
 
 /// FFT spectrum analyzer, log-frequency, dBFS-calibrated: a full-scale sine
@@ -271,6 +399,39 @@ mod tests {
             samples.extend_from_slice(&[v, v]);
         }
         Track { name: "test".into(), sample_rate: sr, samples }
+    }
+
+    /// Bands: right band gets the energy, -6 dB at a crossover, zero phase,
+    /// and the three bands sum back to the original.
+    #[test]
+    fn crossover_bands() {
+        let xo = Crossover { low_hz: 246.0, high_hz: 2484.0 };
+        let sr = 48000;
+        let rms = |e: &Excerpt, a: usize, b: usize| {
+            (e.data[a..b].iter().map(|f| (f[0] as f64).powi(2)).sum::<f64>() / (b - a) as f64).sqrt()
+        };
+        for (freq, want) in [(50.0, [1.0, 0.0, 0.0]), (1000.0, [0.0, 1.0, 0.0]), (10000.0, [0.0, 0.0, 1.0])] {
+            let t = sine(freq, 1.0, sr, 1.0);
+            let bands = split_bands(&t, 0, 48000, xo);
+            let full = std::f64::consts::FRAC_1_SQRT_2;
+            for (b, w) in bands.iter().zip(want) {
+                let got = rms(b, 12000, 36000) / full;
+                println!("{freq} Hz: band level {got:.3} (want ~{w})");
+                assert!((got - w).abs() < 0.12, "{freq} Hz: got {got}, want {w}");
+            }
+            for i in 0..48000 {
+                let s: f32 = bands.iter().map(|b| b.data[i][0]).sum();
+                assert!((s - t.samples[i * 2]).abs() < 1e-4);
+            }
+        }
+        // At the low crossover the low band is at -6 dB (half amplitude) and in phase.
+        let t = sine(246.0, 1.0, sr, 1.0);
+        let low = &split_bands(&t, 0, 48000, xo)[0];
+        let ratio = rms(low, 12000, 36000) / std::f64::consts::FRAC_1_SQRT_2;
+        println!("low band at 246 Hz: {:.3}", ratio);
+        assert!((ratio - 0.5).abs() < 0.03);
+        let lag = (20000..20200).map(|i| (low.data[i][0] as f64) * t.samples[i * 2] as f64).sum::<f64>();
+        assert!(lag > 0.0, "low band should be in phase with the input");
     }
 
     #[test]

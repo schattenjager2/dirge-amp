@@ -29,6 +29,7 @@ is supersampled and the look doesn't change with window size.
 | a | acquisition: sample / average / envelope |
 | A | average / envelope depth: 4 / 16 / 64 / 256 sweeps |
 | m | scope lanes: L/R or mid/side |
+| e | scope band: full / low / mid / high / stack |
 | c | scope CRT phosphor: physical beam with persistence (uses `p`) |
 | h | theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter |
 | up / down | beam brightness |
@@ -91,6 +92,13 @@ error is reported in the terminal and the last working version stays on screen.
   structure when sweeps are trigger-locked (in free-run it smears, as on real
   hardware). Envelope captures extremes instantly and relaxes over N sweeps.
 - Mid/side lanes: mid = (L+R)/2, side = (L-R)/2, same full-scale lines.
+- Band focus: a 3-band crossover at 246 / 2484 Hz (Mixxx's default EQ split;
+  change with `band_low_hz` / `band_high_hz` in the settings file). Low and
+  high are 2nd-order Butterworth filters run forward and backward (zero
+  phase, -6 dB at the crossover), mid is the remainder, so the bands line up
+  in time with the full signal and sum back to it exactly. Stack shows all
+  three (mono) like a mixer EQ column, triggered on the low band. Levels are
+  true, not normalized, so a quiet band reads small; use zoom.
 - Playback runs at the file's native sample rate when the device allows it.
 
 ## Env vars

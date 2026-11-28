@@ -1,4 +1,5 @@
-// Dual-trace oscilloscope: upper lane L (or mid), lower lane R (or side).
+// Multi-trace oscilloscope: upper lane L (or mid), lower lane R (or side);
+// or three lanes (high / mid / low) for the band stack.
 // Each lane's center line is zero; the outer lines are digital full scale.
 // (common.wgsl is prepended: Theme + stroke / wash / beam.)
 
@@ -6,10 +7,10 @@ struct WaveU {
     rect: vec4<f32>, // panel in canvas px
     p: vec4<f32>,    // x: point count, y: gain, z: grid on, w: line width (px)
     q: vec4<f32>,    // x: headroom, y: envelope on, z: phosphor on, w: exposure
-    m: vec4<f32>,    // x: mid/side lanes
+    m: vec4<f32>,    // x: mid/side lanes, y: lane count
 };
 @group(0) @binding(0) var<uniform> u: WaveU;
-// Per point and lane (index = point * 2 + lane): (trace, env low, env high, 0).
+// Per point and lane (index = point * lanes + lane): (trace, env low, env high, 0).
 @group(0) @binding(1) var<storage, read> pts: array<vec4<f32>>;
 // Phosphor accumulation, in canvas pixels.
 @group(0) @binding(2) var phosphor: texture_2d<f32>;
@@ -33,7 +34,8 @@ fn seg_dist(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
 
 fn data(i: i32, lane: i32) -> vec4<f32> {
     let n = i32(u.p.x);
-    return pts[clamp(i, 0, n - 1) * 2 + lane];
+    let lanes = i32(u.m.y);
+    return pts[clamp(i, 0, n - 1) * lanes + lane];
 }
 
 @fragment
@@ -44,8 +46,9 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     let lw = u.p.w;
-    let lane_h = r.w * 0.5;
-    let ch = select(1, 0, px.y < r.y + lane_h);
+    let lanes = max(i32(u.m.y), 1);
+    let lane_h = r.w / f32(lanes);
+    let ch = clamp(i32(floor((px.y - r.y) / lane_h)), 0, lanes - 1);
     let y0 = r.y + f32(ch) * lane_h;
     let yc = y0 + lane_h * 0.5;
     let fs_px = lane_h * 0.5 * u.q.x; // px from center to full scale
@@ -53,7 +56,7 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     // Lane color: channel-coded themes give L/R their colors; mid stays
     // neutral and side, carrying both channels' difference, sits between.
     var tint = theme.trace.rgb;
-    if (stereo_hue()) {
+    if (stereo_hue() && lanes == 2) {
         if (u.m.x > 0.5) {
             tint = select(mix(theme.left.rgb, theme.right.rgb, 0.5), theme.trace.rgb, ch == 0);
         } else {
