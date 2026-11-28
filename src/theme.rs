@@ -1,0 +1,238 @@
+//! Display themes. Each one models a real display technology: its colors
+//! (approximating the actual emission or ink) and how it responds to signal.
+//! Themes never change geometry, scales, or brightness ordering.
+//!
+//! All colors are linear RGB. For the emissive themes they are emitted light;
+//! for Plotter they are ink transmittance (the fraction of light an ink layer
+//! lets through), applied multiplicatively as in the Beer-Lambert law.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Theme {
+    /// Modern lab analyzer: cool, neutral; hot traces go white.
+    Ice,
+    /// Green phosphor of classic analog scopes (~530 nm). Stays green when hot.
+    P31,
+    /// Two-layer radar phosphor: fast blue-white flash, slow yellow-green
+    /// afterglow. Hue encodes the age of the signal.
+    P7,
+    /// Channel color coding, RCA convention: right red, left blue. The
+    /// goniometer beam's hue follows stereo position.
+    StereoPair,
+    /// Amber gas discharge: narrow-band, deepens rather than whitening.
+    Sodium,
+    /// Pen plotter on engineering paper: ink absorbs instead of emitting, so
+    /// overlapping strokes darken. Peak hold is drawn with a red pen.
+    Plotter,
+}
+
+pub const ALL: [Theme; 6] =
+    [Theme::Ice, Theme::P31, Theme::P7, Theme::StereoPair, Theme::Sodium, Theme::Plotter];
+
+struct Spec {
+    bg: [f32; 3],
+    panel: [f32; 3],
+    grid: [f32; 3],
+    trace: [f32; 3],
+    hot: [f32; 3],
+    /// Signal level (0-1, after tone mapping) where the hot color takes over.
+    hot_start: f32,
+    glow: [f32; 3],
+    glow_strength: f32,
+    /// Slow phosphor layer (P7): color, weight, and decay time multiplier.
+    after: [f32; 3],
+    after_weight: f32,
+    after_decay: f32,
+    left: [f32; 3],
+    right: [f32; 3],
+    peak: [f32; 3],
+    neg: [f32; 3],
+    ink: bool,
+    stereo_hue: bool,
+}
+
+impl Theme {
+    pub fn next(self) -> Self {
+        let i = ALL.iter().position(|t| *t == self).unwrap_or(0);
+        ALL[(i + 1) % ALL.len()]
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Theme::Ice => "Ice",
+            Theme::P31 => "P31",
+            Theme::P7 => "P7",
+            Theme::StereoPair => "Stereo Pair",
+            Theme::Sodium => "Sodium",
+            Theme::Plotter => "Plotter",
+        }
+    }
+
+    fn spec(self) -> Spec {
+        let none = [0.0; 3];
+        match self {
+            Theme::Ice => {
+                let trace = [0.55, 0.85, 1.0];
+                Spec {
+                    bg: [0.0035, 0.0042, 0.0055],
+                    panel: [0.006, 0.0075, 0.010],
+                    grid: [0.60, 0.67, 0.75],
+                    trace,
+                    hot: [1.0, 1.0, 1.0],
+                    hot_start: 0.55,
+                    glow: trace,
+                    glow_strength: 0.16,
+                    after: none,
+                    after_weight: 0.0,
+                    after_decay: 1.0,
+                    left: trace,
+                    right: trace,
+                    peak: [0.41, 0.43, 0.45],
+                    neg: [1.0, 0.45, 0.30],
+                    ink: false,
+                    stereo_hue: false,
+                }
+            }
+            Theme::P31 => {
+                let trace = [0.13, 1.0, 0.36];
+                Spec {
+                    bg: [0.0015, 0.0035, 0.0022],
+                    panel: [0.0028, 0.0065, 0.0040],
+                    grid: [0.36, 0.62, 0.46],
+                    trace,
+                    hot: [0.72, 1.0, 0.78],
+                    hot_start: 0.75,
+                    glow: trace,
+                    glow_strength: 0.20,
+                    after: none,
+                    after_weight: 0.0,
+                    after_decay: 1.0,
+                    left: trace,
+                    right: trace,
+                    peak: [0.20, 0.48, 0.30],
+                    neg: [0.95, 0.62, 0.18],
+                    ink: false,
+                    stereo_hue: false,
+                }
+            }
+            Theme::P7 => {
+                let trace = [0.50, 0.66, 1.0];
+                Spec {
+                    bg: [0.0028, 0.0032, 0.0030],
+                    panel: [0.0045, 0.0055, 0.0048],
+                    grid: [0.52, 0.60, 0.54],
+                    trace,
+                    hot: [0.92, 0.95, 1.0],
+                    hot_start: 0.6,
+                    glow: trace,
+                    glow_strength: 0.14,
+                    after: [0.62, 0.86, 0.10],
+                    after_weight: 0.18,
+                    after_decay: 4.0,
+                    left: trace,
+                    right: trace,
+                    peak: [0.45, 0.58, 0.20],
+                    neg: [1.0, 0.50, 0.30],
+                    ink: false,
+                    stereo_hue: false,
+                }
+            }
+            Theme::StereoPair => {
+                let trace = [0.86, 0.86, 0.89];
+                Spec {
+                    bg: [0.0038, 0.0038, 0.0042],
+                    panel: [0.0062, 0.0062, 0.0070],
+                    grid: [0.62, 0.62, 0.66],
+                    trace,
+                    hot: [1.0, 1.0, 1.0],
+                    hot_start: 0.65,
+                    glow: trace,
+                    glow_strength: 0.12,
+                    after: none,
+                    after_weight: 0.0,
+                    after_decay: 1.0,
+                    left: [0.40, 0.58, 1.0],
+                    right: [1.0, 0.38, 0.34],
+                    peak: [0.45, 0.45, 0.48],
+                    neg: [1.0, 0.72, 0.25],
+                    ink: false,
+                    stereo_hue: true,
+                }
+            }
+            Theme::Sodium => {
+                let trace = [1.0, 0.50, 0.07];
+                Spec {
+                    bg: [0.0040, 0.0024, 0.0010],
+                    panel: [0.0068, 0.0040, 0.0016],
+                    grid: [0.58, 0.38, 0.18],
+                    trace,
+                    hot: [1.0, 0.36, 0.03],
+                    hot_start: 0.6,
+                    glow: trace,
+                    glow_strength: 0.24,
+                    after: none,
+                    after_weight: 0.0,
+                    after_decay: 1.0,
+                    left: trace,
+                    right: trace,
+                    peak: [0.50, 0.28, 0.10],
+                    neg: [1.0, 0.18, 0.05],
+                    ink: false,
+                    stereo_hue: false,
+                }
+            }
+            Theme::Plotter => {
+                // Transmittances: blue-black drafting ink, pale green printed
+                // grid, red pen for peak hold and negative correlation.
+                let ink = [0.10, 0.13, 0.22];
+                Spec {
+                    bg: [0.70, 0.66, 0.58],
+                    panel: [0.88, 0.84, 0.75],
+                    grid: [0.22, 0.55, 0.52],
+                    trace: ink,
+                    hot: ink,
+                    hot_start: 1.0,
+                    glow: ink,
+                    glow_strength: 0.0,
+                    after: none,
+                    after_weight: 0.0,
+                    after_decay: 1.0,
+                    left: ink,
+                    right: ink,
+                    peak: [0.85, 0.22, 0.18],
+                    neg: [0.85, 0.22, 0.18],
+                    ink: true,
+                    stereo_hue: false,
+                }
+            }
+        }
+    }
+
+    /// Theme uniform for the shaders (matches `Theme` in shaders/common.wgsl).
+    pub fn uniform(self) -> [[f32; 4]; 12] {
+        let s = self.spec();
+        let v = |c: [f32; 3], w: f32| [c[0], c[1], c[2], w];
+        [
+            v(s.bg, 0.0),
+            v(s.panel, 0.0),
+            v(s.grid, 0.0),
+            v(s.trace, 0.0),
+            v(s.hot, s.hot_start),
+            v(s.glow, s.glow_strength),
+            v(s.after, s.after_weight),
+            v(s.left, 0.0),
+            v(s.right, 0.0),
+            v(s.peak, 0.0),
+            v(s.neg, 0.0),
+            [s.ink as u32 as f32, s.stereo_hue as u32 as f32, 0.0, 0.0],
+        ]
+    }
+
+    pub fn background(self) -> [f32; 3] {
+        self.spec().bg
+    }
+
+    /// Slow phosphor layer decay time, as a multiple of the persistence setting.
+    pub fn after_decay(self) -> f32 {
+        self.spec().after_decay
+    }
+}

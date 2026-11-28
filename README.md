@@ -30,6 +30,7 @@ is supersampled and the look doesn't change with window size.
 | A | average / envelope depth: 4 / 16 / 64 / 256 sweeps |
 | m | scope lanes: L/R or mid/side |
 | c | scope CRT phosphor: physical beam with persistence (uses `p`) |
+| h | theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter |
 | up / down | beam brightness |
 | z | zoom 1x / 2x / 4x (both scopes) |
 | p | persistence 15 / 35 / 100 / 300 ms |
@@ -41,6 +42,27 @@ is supersampled and the look doesn't change with window size.
 | i | show / hide on-screen help (with current settings) |
 | esc | quit |
 
+## Themes
+
+Each theme models a real display technology: its color and how it responds
+to signal. Themes never change geometry, scales, or brightness ordering, and
+there are deliberately no nostalgia effects (scanlines, curvature, vignette,
+noise, flicker, chromatic aberration).
+
+| theme | reference | behavior |
+| --- | --- | --- |
+| Ice | modern lab analyzer | cool, neutral; hot traces go white |
+| P31 | green phosphor of classic analog scopes | stays green when hot; green is where the eye resolves most detail in dim light |
+| P7 | two-layer radar phosphor | fast blue-white flash plus slow yellow-green afterglow (4x the persistence time): hue shows the signal's age |
+| Stereo Pair | channel color coding, RCA convention | right red, left blue; goniometer beam hue follows stereo position; mid/side lanes: mid neutral, side between |
+| Sodium | amber gas discharge | narrow-band amber that deepens rather than whitening |
+| Plotter | pen plotter on engineering paper | ink absorbs light (Beer-Lambert): slow pen movement pools darker, crossings darken; peak hold in red pen |
+
+## Settings
+
+The last-used settings are saved to `~/.config/dirge-viz/settings.conf`
+(a plain `key value` file, safe to hand-edit) and restored on launch.
+
 ## Hacking on the look
 
 Shaders in `shaders/` hot-reload on save while the app runs. A shader with an
@@ -51,6 +73,8 @@ error is reported in the terminal and the last working version stays on screen.
 - `spectrum.wgsl` — spectrum panel and grid
 - `wave.wgsl` — dual-trace waveform scope (L upper lane, R lower)
 - `present.wgsl` — downscale, sRGB encode, dither
+- `common.wgsl` — shared theme "material" (emitted light vs. absorbed ink),
+  prepended to the gonio, spectrum and wave shaders
 
 ## Accuracy notes
 
@@ -73,4 +97,6 @@ error is reported in the terminal and the last working version stays on screen.
 
 - `DIRGE_STATS=1` prints fps and analysis cost every 2 s
 - `DIRGE_KEYS="w r a"` presses those keys at startup (scripted testing)
+- `DIRGE_NO_SETTINGS=1` starts from defaults and never saves
+- `DIRGE_ON_TOP=1` keeps the window above others (screenshot tests)
 - `DIRGE_MUTE=1` plays silently (the clock still runs), useful for testing

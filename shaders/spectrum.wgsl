@@ -1,4 +1,5 @@
 // Log-frequency spectrum analyzer panel. Column data is (current dB, peak dB).
+// (common.wgsl is prepended: Theme + stroke / wash.)
 
 struct SpecU {
     rect: vec4<f32>, // panel in canvas px
@@ -7,11 +8,6 @@ struct SpecU {
 };
 @group(0) @binding(0) var<uniform> u: SpecU;
 @group(0) @binding(1) var<storage, read> spec: array<vec2<f32>>;
-
-const TINT = vec3<f32>(0.55, 0.85, 1.0);
-const PEAK = vec3<f32>(0.75, 0.78, 0.82);
-const GRID = vec3<f32>(0.60, 0.67, 0.75);
-const PANEL = vec3<f32>(0.006, 0.0075, 0.010);
 
 @vertex
 fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
@@ -57,7 +53,7 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     let lw = u.q.z;
-    var col = PANEL;
+    var col = theme.panel.rgb;
 
     if (u.p.w > 0.5) {
         var g = 0.0;
@@ -77,7 +73,7 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
         // Frame.
         g = max(g, 0.20 * (cov(px.x - r.x, lw * 0.5) + cov(px.x - r.x - r.z, lw * 0.5)
             + cov(px.y - r.y, lw * 0.5) + cov(px.y - r.y - r.w, lw * 0.5)));
-        col += GRID * g;
+        col = wash(col, g, theme.grid.rgb);
     }
 
     let colw = r.z / u.p.x;
@@ -88,7 +84,7 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     let yc = db_y(v.x);
     if (px.y > yc) {
         let t = clamp((px.y - yc) / max(r.y + r.w - yc, 1.0), 0.0, 1.0);
-        col += TINT * mix(0.16, 0.025, t);
+        col = wash(col, mix(0.16, 0.025, t), theme.trace.rgb);
     }
 
     // Exact distance to the polyline through nearby column centers, so narrow
@@ -105,8 +101,8 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
         dc = min(dc, seg_dist(px, vec2<f32>(xa, db_y(a.x)), vec2<f32>(xb, db_y(b.x))));
         dp = min(dp, seg_dist(px, vec2<f32>(xa, db_y(a.y)), vec2<f32>(xb, db_y(b.y))));
     }
-    col = mix(col, PEAK * 0.55, cov(dp, lw * 0.45));
-    col = mix(col, TINT, cov(dc, lw));
+    col = stroke(col, cov(dp, lw * 0.45), theme.peak.rgb);
+    col = stroke(col, cov(dc, lw), theme.trace.rgb);
 
     return vec4<f32>(col, 1.0);
 }

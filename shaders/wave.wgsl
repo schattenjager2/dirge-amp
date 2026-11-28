@@ -1,20 +1,18 @@
 // Dual-trace oscilloscope: upper lane L (or mid), lower lane R (or side).
 // Each lane's center line is zero; the outer lines are digital full scale.
+// (common.wgsl is prepended: Theme + stroke / wash / beam.)
 
 struct WaveU {
     rect: vec4<f32>, // panel in canvas px
     p: vec4<f32>,    // x: point count, y: gain, z: grid on, w: line width (px)
     q: vec4<f32>,    // x: headroom, y: envelope on, z: phosphor on, w: exposure
+    m: vec4<f32>,    // x: mid/side lanes
 };
 @group(0) @binding(0) var<uniform> u: WaveU;
 // Per point and lane (index = point * 2 + lane): (trace, env low, env high, 0).
 @group(0) @binding(1) var<storage, read> pts: array<vec4<f32>>;
 // Phosphor accumulation, in canvas pixels.
 @group(0) @binding(2) var phosphor: texture_2d<f32>;
-
-const TINT = vec3<f32>(0.55, 0.85, 1.0);
-const GRID = vec3<f32>(0.60, 0.67, 0.75);
-const PANEL = vec3<f32>(0.006, 0.0075, 0.010);
 
 @vertex
 fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
@@ -51,7 +49,17 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     let y0 = r.y + f32(ch) * lane_h;
     let yc = y0 + lane_h * 0.5;
     let fs_px = lane_h * 0.5 * u.q.x; // px from center to full scale
-    var col = PANEL;
+    var col = theme.panel.rgb;
+    // Lane color: channel-coded themes give L/R their colors; mid stays
+    // neutral and side, carrying both channels' difference, sits between.
+    var tint = theme.trace.rgb;
+    if (stereo_hue()) {
+        if (u.m.x > 0.5) {
+            tint = select(mix(theme.left.rgb, theme.right.rgb, 0.5), theme.trace.rgb, ch == 0);
+        } else {
+            tint = select(theme.right.rgb, theme.left.rgb, ch == 0);
+        }
+    }
 
     if (u.p.z > 0.5) {
         var g = 0.0;
@@ -72,7 +80,7 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
         g = max(g, 0.07 * cov(abs(px.y - yc) - fs_px * 0.5, lw * 0.5));
         // Side frame.
         g = max(g, 0.20 * (cov(px.x - r.x, lw * 0.5) + cov(px.x - r.x - r.z, lw * 0.5)));
-        col += GRID * g;
+        col = wash(col, g, theme.grid.rgb);
     }
 
     let n = u.p.x;
@@ -91,7 +99,7 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
             let y_hi = yc - e.z * amp;
             let y_lo = yc - e.y * amp;
             if (px.y >= y_hi && px.y <= y_lo) {
-                col += TINT * 0.13;
+                col = wash(col, 0.13, tint);
             }
         }
 
@@ -116,18 +124,17 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
             }
         }
         if (envelope) {
-            col = mix(col, TINT * 0.6, cov(de, lw * 0.4));
+            col = stroke(col, cov(de, lw * 0.4) * 0.6, tint);
         }
 
         if (beam) {
             // Physical beam: brightness follows dwell time, with persistence.
-            let e = textureLoad(phosphor, vec2<i32>(px), 0).r;
-            let v = 1.0 - exp(-max(e, 0.0) * u.q.w);
-            col += mix(TINT * v, vec3<f32>(v), smoothstep(0.55, 1.0, v));
+            let e = textureLoad(phosphor, vec2<i32>(px), 0);
+            col = beam(col, e.r, e.g, u.q.w, tint);
         } else {
             // Soft phosphor halo under a crisp core.
-            col += TINT * 0.16 * exp(-d / (lw * 3.0));
-            col = mix(col, TINT, cov(d, lw));
+            col = wash(col, theme.glow.w * exp(-d / (lw * 3.0)), tint);
+            col = stroke(col, cov(d, lw), tint);
         }
     }
     return vec4<f32>(col, 1.0);

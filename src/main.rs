@@ -2,7 +2,9 @@ mod analysis;
 mod audio;
 mod render;
 mod scope;
+mod settings;
 mod text;
+mod theme;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,12 +16,13 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
 
 use analysis::Spectrum;
 use audio::{Player, Track};
 use render::{FrameParams, LayoutMode, Renderer, RightPanel, Segment};
 use scope::{Acquisition, Lanes, Scope, ScopeParams};
+use theme::Theme;
 
 const HELP: &str = "\
 dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
@@ -32,6 +35,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   a / A        acquisition: sample / average / envelope; A: depth 4-256 sweeps
   m            scope lanes: L/R or mid/side
   c            scope CRT phosphor (beam + persistence)
+  h            theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter
   up/down      beam brightness       z            zoom 1x / 2x / 4x (both scopes)
   p            persistence           t            spectrum tilt 0 / 3 / 4.5 dB/oct
   o            smoothing off / 1/24 / 1/12 / 1/6 octave
@@ -64,8 +68,88 @@ struct Knobs {
     depth: usize,
     lanes: Lanes,
     phosphor: bool,
+    theme: Theme,
     sync_ms: f64,
     help: bool,
+}
+
+fn pick<T: Copy + std::fmt::Debug>(all: &[T], name: &str) -> Option<T> {
+    all.iter().copied().find(|v| format!("{v:?}").eq_ignore_ascii_case(name))
+}
+
+fn index_of<T: Copy + Into<f64>>(list: &[T], v: &str) -> Option<usize> {
+    let v: f64 = v.parse().ok()?;
+    list.iter().position(|x| ((*x).into() - v).abs() < 1e-6)
+}
+
+impl Knobs {
+    /// Settings file contents (see settings.rs). The help overlay isn't saved.
+    fn to_text(&self) -> String {
+        let on = |b: bool| if b { "on" } else { "off" };
+        [
+            format!("theme {:?}", self.theme),
+            format!("layout {:?}", self.layout),
+            format!("right {:?}", self.right),
+            format!("lanes {:?}", self.lanes),
+            format!("acquisition {:?}", self.acquisition),
+            format!("depth {}", DEPTH[self.depth]),
+            format!("timebase_ms {}", TIMEBASE_MS[self.timebase]),
+            format!("trigger {}", on(self.trigger)),
+            format!("phosphor {}", on(self.phosphor)),
+            format!("persistence_ms {}", (PERSISTENCE[self.persistence] * 1000.0).round()),
+            format!("zoom {}", ZOOM[self.zoom]),
+            format!("brightness {:.4}", self.exposure),
+            format!("tilt {}", TILT[self.tilt]),
+            format!("smoothing {}", SMOOTHING_NAME[self.smoothing]),
+            format!("grid {}", on(self.grid)),
+            format!("sync_ms {}", self.sync_ms),
+        ]
+        .join("\n")
+            + "\n"
+    }
+
+    fn apply(&mut self, key: &str, v: &str) {
+        let flag = |v: &str| v == "on";
+        match key {
+            "theme" => self.theme = pick(&theme::ALL, &v.replace(' ', "")).unwrap_or(self.theme),
+            "layout" => {
+                self.layout = pick(&[LayoutMode::Both, LayoutMode::Gonio, LayoutMode::Right], v)
+                    .unwrap_or(self.layout)
+            }
+            "right" => {
+                self.right = pick(&[RightPanel::Spectrum, RightPanel::Scope], v).unwrap_or(self.right)
+            }
+            "lanes" => self.lanes = pick(&[Lanes::LeftRight, Lanes::MidSide], v).unwrap_or(self.lanes),
+            "acquisition" => {
+                self.acquisition =
+                    pick(&[Acquisition::Sample, Acquisition::Average, Acquisition::Envelope], v)
+                        .unwrap_or(self.acquisition)
+            }
+            "depth" => self.depth = index_of(&DEPTH, v).unwrap_or(self.depth),
+            "timebase_ms" => self.timebase = index_of(&TIMEBASE_MS, v).unwrap_or(self.timebase),
+            "trigger" => self.trigger = flag(v),
+            "phosphor" => self.phosphor = flag(v),
+            "persistence_ms" => {
+                let ms: Vec<f32> = PERSISTENCE.iter().map(|p| (p * 1000.0).round()).collect();
+                self.persistence = index_of(&ms, v).unwrap_or(self.persistence)
+            }
+            "zoom" => self.zoom = index_of(&ZOOM, v).unwrap_or(self.zoom),
+            "brightness" => {
+                if let Ok(x) = v.parse::<f32>() {
+                    if x.is_finite() && x > 0.0 {
+                        self.exposure = x;
+                    }
+                }
+            }
+            "tilt" => self.tilt = index_of(&TILT, v).unwrap_or(self.tilt),
+            "smoothing" => {
+                self.smoothing = SMOOTHING_NAME.iter().position(|n| *n == v).unwrap_or(self.smoothing)
+            }
+            "grid" => self.grid = flag(v),
+            "sync_ms" => self.sync_ms = v.parse().unwrap_or(self.sync_ms),
+            _ => {}
+        }
+    }
 }
 
 struct App {
@@ -89,6 +173,9 @@ struct App {
     last_reload_check: Instant,
     mods: ModifiersState,
     k: Knobs,
+    /// Settings as last written to disk, and when they last changed.
+    saved_settings: String,
+    settings_changed: Option<Instant>,
     /// Rows currently rasterized into the help overlay (empty = hidden).
     help_shown: Vec<(String, String)>,
     /// DIRGE_STATS=1: print frame timing every 2 s.
@@ -117,6 +204,8 @@ impl App {
             last_reload_check: Instant::now(),
             mods: ModifiersState::empty(),
             help_shown: Vec::new(),
+            saved_settings: String::new(),
+            settings_changed: None,
             stats: std::env::var_os("DIRGE_STATS").map(|_| (Instant::now(), 0, 0.0, 0.0)),
             k: Knobs {
                 exposure: 10.0,
@@ -133,6 +222,7 @@ impl App {
                 depth: 1,
                 lanes: Lanes::LeftRight,
                 phosphor: false,
+                theme: Theme::Ice,
                 sync_ms: 0.0,
                 help: false,
             },
@@ -256,6 +346,7 @@ impl App {
                 }
             }
             "c" => self.k.phosphor = !self.k.phosphor,
+            "h" => self.k.theme = self.k.theme.next(),
             "o" => self.k.smoothing = (self.k.smoothing + 1) % SMOOTHING.len(),
             "[" => self.k.sync_ms -= 5.0,
             "]" => self.k.sync_ms += 5.0,
@@ -292,8 +383,11 @@ impl App {
         let k_end = (pos * UPSAMPLE).floor() as i64;
         let mut prev = self.last_pt.unwrap_or_else(|| map(analysis::sample_at(track, start)));
         while k <= k_end {
-            let p = map(analysis::sample_at(track, k as f64 / UPSAMPLE));
-            self.segments.push(Segment { a: prev, b: p, e });
+            let (l, r) = analysis::sample_at(track, k as f64 / UPSAMPLE);
+            let p = map((l, r));
+            // Stereo position: which channel is louder right now.
+            let pan = (r.abs() - l.abs()) / (l.abs() + r.abs()).max(1e-9);
+            self.segments.push(Segment { a: prev, b: p, e, pan });
             prev = p;
             k += 1;
         }
@@ -370,6 +464,8 @@ impl App {
             envelope: self.k.acquisition == Acquisition::Envelope,
             phosphor: self.k.phosphor,
             clear_scope,
+            mid_side: self.k.lanes == Lanes::MidSide,
+            theme: self.k.theme,
         };
         let analysis_ms = t_analysis.elapsed().as_secs_f32() * 1000.0;
         if let Some(r) = &mut self.renderer {
@@ -392,9 +488,26 @@ impl App {
             }
         }
 
+        self.autosave(now, false);
+
         if now.duration_since(self.last_title) > Duration::from_millis(250) {
             self.last_title = now;
             self.update_title();
+        }
+    }
+
+    /// Write settings once they've been stable for a second (or now, on exit).
+    fn autosave(&mut self, now: Instant, force: bool) {
+        let text = self.k.to_text();
+        if text == self.saved_settings {
+            self.settings_changed = None;
+            return;
+        }
+        let since = *self.settings_changed.get_or_insert(now);
+        if force || now.duration_since(since) > Duration::from_secs(1) {
+            settings::save(&text);
+            self.saved_settings = text;
+            self.settings_changed = None;
         }
     }
 
@@ -430,6 +543,7 @@ impl App {
                 Lanes::MidSide => "mid / side",
             })),
             ("c", format!("phosphor      {}", on(k.phosphor))),
+            ("h", format!("theme         {}", k.theme.name())),
             ("t", format!("tilt          {} dB/oct", TILT[k.tilt])),
             ("o", format!("smoothing     {}", SMOOTHING_NAME[k.smoothing])),
             ("g", format!("grid          {}", on(k.grid))),
@@ -499,7 +613,13 @@ impl ApplicationHandler for App {
         }
         let attrs = Window::default_attributes()
             .with_title("dirge-viz")
-            .with_inner_size(LogicalSize::new(1600.0, 900.0));
+            .with_inner_size(LogicalSize::new(1600.0, 900.0))
+            // DIRGE_ON_TOP=1: keep the window above others (screenshot tests).
+            .with_window_level(if std::env::var_os("DIRGE_ON_TOP").is_some() {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            });
         let window = Arc::new(el.create_window(attrs).expect("create window"));
         match Renderer::new(window.clone(), self.canvas) {
             Ok(r) => self.renderer = Some(r),
@@ -510,6 +630,10 @@ impl ApplicationHandler for App {
             }
         }
         self.window = Some(window);
+        for (k, v) in settings::load() {
+            self.k.apply(&k, &v);
+        }
+        self.saved_settings = self.k.to_text();
         if let Ok(keys) = std::env::var("DIRGE_KEYS") {
             keys.split_whitespace().for_each(|k| self.command(k));
         }
@@ -535,6 +659,10 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => self.frame(),
             _ => {}
         }
+    }
+
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        self.autosave(Instant::now(), true);
     }
 
     fn about_to_wait(&mut self, _el: &ActiveEventLoop) {

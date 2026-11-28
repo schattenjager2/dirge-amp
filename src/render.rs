@@ -14,6 +14,8 @@ use std::time::SystemTime;
 
 use winit::window::Window;
 
+use crate::theme::Theme;
+
 pub const GONIO_SIZE: u32 = 2048;
 /// Fraction of the goniometer texture from center to the full-scale diamond tip.
 pub const GONIO_SCALE: f32 = 0.47;
@@ -26,7 +28,6 @@ pub const WAVE_HEADROOM: f32 = 0.88;
 const WAVE_BEAM_ENERGY: f32 = 0.6;
 
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const BG: wgpu::Color = wgpu::Color { r: 0.0035, g: 0.0042, b: 0.0055, a: 1.0 };
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -34,6 +35,8 @@ pub struct Segment {
     pub a: [f32; 2],
     pub b: [f32; 2],
     pub e: f32,
+    /// Stereo position, -1 (left) to +1 (right), for themes whose hue follows pan.
+    pub pan: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -86,6 +89,8 @@ pub struct FrameParams<'a> {
     /// Draw the waveform trace with the physical beam + persistence.
     pub phosphor: bool,
     pub clear_scope: bool,
+    pub mid_side: bool,
+    pub theme: Theme,
 }
 
 fn bytes<T: Copy>(v: &[T]) -> &[u8] {
@@ -131,6 +136,8 @@ pub struct Renderer {
     wave_sbuf: wgpu::Buffer,
     present_ubuf: wgpu::Buffer,
     overlay_ubuf: wgpu::Buffer,
+    theme_ubuf: wgpu::Buffer,
+    theme_bg: wgpu::BindGroup,
     /// Help overlay bind group and image size, when shown.
     overlay: Option<(wgpu::BindGroup, u32, u32)>,
     tex_bgl: wgpu::BindGroupLayout,
@@ -148,9 +155,13 @@ pub struct Renderer {
     wave_layout: wgpu::PipelineLayout,
     present_layout: wgpu::PipelineLayout,
     pipes: Pipelines,
-    shaders: Vec<Watched>, // beam, gonio, spectrum, present, wave, overlay
+    shaders: Vec<Watched>, // beam, gonio, spectrum, present, wave, overlay, common
     frame_no: u32,
 }
+
+/// Index of shaders/common.wgsl, and the shaders it is prepended to.
+const COMMON: usize = 6;
+const PANELS: [usize; 3] = [1, 2, 4];
 
 fn shader_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shaders")
@@ -252,10 +263,11 @@ impl Renderer {
         let gonio_ubuf = buf("gonio u", 64, uni);
         let spec_ubuf = buf("spec u", 48, uni);
         let spec_sbuf = buf("spec data", (SPEC_COLS * 8) as u64, wgpu::BufferUsages::STORAGE);
-        let wave_ubuf = buf("wave u", 48, uni);
+        let wave_ubuf = buf("wave u", 64, uni);
         let wave_sbuf = buf("wave data", (WAVE_MAX_POINTS * 2 * 16) as u64, wgpu::BufferUsages::STORAGE);
         let present_ubuf = buf("present u", 32, uni);
         let overlay_ubuf = buf("overlay u", 32, uni);
+        let theme_ubuf = buf("theme u", 192, uni);
 
         use wgpu::ShaderStages as S;
         let uniform_entry = |binding, vis| wgpu::BindGroupLayoutEntry {
@@ -301,6 +313,7 @@ impl Renderer {
         };
         let spec_bgl = bgl("spectrum", &[uniform_entry(0, S::FRAGMENT), storage_entry(1)]);
         let wave_bgl = bgl("wave", &[uniform_entry(0, S::FRAGMENT), storage_entry(1), tex_entry(2)]);
+        let theme_bgl = bgl("theme", &[uniform_entry(0, S::FRAGMENT)]);
 
         let bg = |layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry]| {
             device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries })
@@ -317,6 +330,7 @@ impl Renderer {
         let gonio_bg = bg(&tex_bgl, &[e_buf(0, &gonio_ubuf), e_tex(1, &gonio_view), e_samp(2)]);
         let spec_bg = bg(&spec_bgl, &[e_buf(0, &spec_ubuf), e_buf(1, &spec_sbuf)]);
         let wave_bg = bg(&wave_bgl, &[e_buf(0, &wave_ubuf), e_buf(1, &wave_sbuf), e_tex(2, &scope_view)]);
+        let theme_bg = bg(&theme_bgl, &[e_buf(0, &theme_ubuf)]);
         let present_bg = bg(&tex_bgl, &[e_buf(0, &present_ubuf), e_tex(1, &canvas_view), e_samp(2)]);
 
         let pl = |layouts: &[&wgpu::BindGroupLayout]| {
@@ -328,12 +342,12 @@ impl Renderer {
         };
         let beam_layout = pl(&[&beam_bgl]);
         let empty_layout = pl(&[]);
-        let gonio_layout = pl(&[&tex_bgl]);
-        let spec_layout = pl(&[&spec_bgl]);
-        let wave_layout = pl(&[&wave_bgl]);
+        let gonio_layout = pl(&[&tex_bgl, &theme_bgl]);
+        let spec_layout = pl(&[&spec_bgl, &theme_bgl]);
+        let wave_layout = pl(&[&wave_bgl, &theme_bgl]);
         let present_layout = pl(&[&tex_bgl]);
 
-        let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay"]
+        let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common"]
             .iter()
             .map(|n| Watched { path: shader_dir().join(format!("{n}.wgsl")), mtime: None })
             .collect();
@@ -360,6 +374,8 @@ impl Renderer {
             wave_sbuf,
             present_ubuf,
             overlay_ubuf,
+            theme_ubuf,
+            theme_bg,
             overlay: None,
             tex_bgl,
             sampler,
@@ -399,7 +415,15 @@ impl Renderer {
             if m.is_some() && m != self.shaders[i].mtime {
                 let first = self.shaders[i].mtime.is_none();
                 self.shaders[i].mtime = m;
-                if self.build(i) && !first {
+                if i == COMMON {
+                    // Shared material code: rebuild every panel that includes it.
+                    if !first {
+                        let ok = PANELS.iter().all(|&j| self.build(j));
+                        if ok {
+                            eprintln!("reloaded {} (all panels)", self.shaders[i].path.display());
+                        }
+                    }
+                } else if self.build(i) && !first {
                     eprintln!("reloaded {}", self.shaders[i].path.display());
                 }
             }
@@ -408,13 +432,22 @@ impl Renderer {
 
     fn build(&mut self, which: usize) -> bool {
         let path = &self.shaders[which].path;
-        let src = match std::fs::read_to_string(path) {
+        let mut src = match std::fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("{}: {e}", path.display());
                 return false;
             }
         };
+        if PANELS.contains(&which) {
+            match std::fs::read_to_string(&self.shaders[COMMON].path) {
+                Ok(common) => src = common + &src,
+                Err(e) => {
+                    eprintln!("{}: {e}", self.shaders[COMMON].path.display());
+                    return false;
+                }
+            }
+        }
         let d = &self.device;
         d.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -436,7 +469,7 @@ impl Renderer {
         };
         let decay = wgpu::BlendState { color: scale, alpha: scale };
         let over = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
-        let seg_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32];
+        let seg_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32, 3 => Float32];
         let seg_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Segment>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
@@ -477,6 +510,10 @@ impl Renderer {
         };
 
         let surface_fmt = self.config.format;
+        if which == COMMON {
+            pollster::block_on(d.pop_error_scope());
+            return true;
+        }
         let built: Vec<wgpu::RenderPipeline> = match which {
             0 => vec![
                 mk(&self.beam_layout, "vs_beam", "fs_beam", HDR, Some(additive), &[seg_layout]),
@@ -635,6 +672,7 @@ impl Renderer {
                 s,
                 [wn as f32, p.wave_gain, flag(p.grid), line_px],
                 [WAVE_HEADROOM, flag(p.envelope), flag(p.phosphor), p.exposure],
+                [flag(p.mid_side), 0.0, 0.0, 0.0],
             ]),
         );
         if wn > 0 {
@@ -658,7 +696,12 @@ impl Renderer {
                     [s[0] + i as f32 * dx, (yc - v * amp).clamp(top, top + lane_h)]
                 };
                 for i in 0..wn - 1 {
-                    self.scope_segments.push(Segment { a: pt(i), b: pt(i + 1), e: dx * WAVE_BEAM_ENERGY });
+                    self.scope_segments.push(Segment {
+                        a: pt(i),
+                        b: pt(i + 1),
+                        e: dx * WAVE_BEAM_ENERGY,
+                        pan: 0.0,
+                    });
                 }
             }
             q.write_buffer(&self.scope_instance_buf, 0, bytes(&self.scope_segments));
@@ -693,6 +736,15 @@ impl Renderer {
             );
         }
 
+        q.write_buffer(&self.theme_ubuf, 0, bytes(&p.theme.uniform()));
+        let bg = p.theme.background();
+        let clear_bg = wgpu::Color { r: bg[0] as f64, g: bg[1] as f64, b: bg[2] as f64, a: 1.0 };
+        // Per-channel persistence: r fast, g slow (afterglow layer), b pan-weighted fast.
+        let decay_color = |k: f32| {
+            let slow = k.powf(1.0 / p.theme.after_decay());
+            wgpu::Color { r: k as f64, g: slow as f64, b: k as f64, a: k as f64 }
+        };
+
         let segs = &p.segments[p.segments.len().saturating_sub(MAX_SEGMENTS)..];
         if !segs.is_empty() {
             q.write_buffer(&self.instance_buf, 0, bytes(segs));
@@ -723,7 +775,7 @@ impl Renderer {
             let mut rp = pass(&mut enc, &self.gonio_view, clear);
             if let (Some(k), Some(decay)) = (p.decay, &self.pipes.decay) {
                 rp.set_pipeline(decay);
-                rp.set_blend_constant(wgpu::Color { r: k as f64, g: k as f64, b: k as f64, a: k as f64 });
+                rp.set_blend_constant(decay_color(k));
                 rp.draw(0..3, 0..1);
             }
             if let (Some(beam), false) = (&self.pipes.beam, segs.is_empty()) {
@@ -739,7 +791,7 @@ impl Renderer {
             let mut rp = pass(&mut enc, &self.scope_view, clear);
             if let (true, Some(k), Some(decay)) = (scope_beam, p.decay, &self.pipes.decay) {
                 rp.set_pipeline(decay);
-                rp.set_blend_constant(wgpu::Color { r: k as f64, g: k as f64, b: k as f64, a: k as f64 });
+                rp.set_blend_constant(decay_color(k));
                 rp.draw(0..3, 0..1);
             }
             if let (Some(beam), false) = (&self.pipes.beam, self.scope_segments.is_empty()) {
@@ -752,7 +804,8 @@ impl Renderer {
 
         // 2. Canvas.
         {
-            let mut rp = pass(&mut enc, &self.canvas_view, Some(BG));
+            let mut rp = pass(&mut enc, &self.canvas_view, Some(clear_bg));
+            rp.set_bind_group(1, &self.theme_bg, &[]);
             if let (Some(pipe), true) = (&self.pipes.gonio, gonio_rect.is_some()) {
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, &self.gonio_bg, &[]);

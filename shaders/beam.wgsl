@@ -3,6 +3,11 @@
 // Gaussian spot moving at constant speed along that segment, so brightness is
 // proportional to how long the beam dwells at each point (like a real CRT), and
 // consecutive segments join seamlessly with no bright dots at the joints.
+//
+// Output channels (all additive, each with its own persistence decay):
+//   r: fast layer energy
+//   g: slow layer energy (a long-afterglow phosphor's second layer)
+//   b: energy weighted by stereo position, so hue can follow pan
 
 struct BeamU {
     params: vec4<f32>, // x: target width (px), y: spot sigma (px), z: gain, w: target height (px)
@@ -15,6 +20,7 @@ struct VOut {
     @location(1) @interpolate(flat) a: vec2<f32>,
     @location(2) @interpolate(flat) b: vec2<f32>,
     @location(3) @interpolate(flat) e: f32,
+    @location(4) @interpolate(flat) pan: f32,
 };
 
 @vertex
@@ -23,6 +29,7 @@ fn vs_beam(
     @location(0) a: vec2<f32>,
     @location(1) b: vec2<f32>,
     @location(2) e: f32,
+    @location(3) pan: f32,
 ) -> VOut {
     let r = 4.0 * u.params.y + 1.0;
     let d = b - a;
@@ -44,6 +51,7 @@ fn vs_beam(
     o.a = a;
     o.b = b;
     o.e = e;
+    o.pan = pan;
     return o;
 }
 
@@ -75,7 +83,7 @@ fn fs_beam(i: VOut) -> @location(0) vec4<f32> {
             * sigma * 1.2533141 * (erf(along * k) - erf((along - len) * k)) / len;
     }
     let x = v * i.e * u.params.z;
-    return vec4<f32>(x, x, x, 1.0);
+    return vec4<f32>(x, x, x * i.pan, 1.0);
 }
 
 // Persistence: a fullscreen pass whose blend state multiplies the existing
