@@ -11,6 +11,7 @@ RMS, and EBU R128 loudness. Built for watching, OBS capture, and live use.
 ```
 cargo run --release -- path/to/set.wav      # or drop a file on the window
 cargo run --release -- --canvas 1920x1080 file.wav
+cargo run --release -- --tempo a.mp3 b.wav  # print tempo analysis and exit
 ```
 
 Accepts WAV, FLAC, MP3. Rendering happens on a fixed-size canvas
@@ -100,8 +101,9 @@ column's hue shows its stereo balance.
 
 A small spec block in the bottom-right margin, like the label on a tape: the
 title (from the file's artist/title tags when present, else the file name),
-a hairline rule, then FORMAT, RATE, CHANNELS and TIME. Everything on it is
-read from the file or the playback clock:
+a hairline rule, then FORMAT, RATE, CHANNELS, OUTPUT, TEMPO and TIME.
+Everything except TEMPO is read from the file, the hardware or the playback
+clock:
 
 - Lossless files show the bit depth the file declares (`24-bit PCM`,
   `32-bit float`, `16-bit` for FLAC).
@@ -112,6 +114,39 @@ read from the file or the playback clock:
   played on both sides.
 
 It's hidden when the bottom margin is too small for it.
+
+## Tempo
+
+TEMPO is measured from the whole file in the background after loading (about
+a second; `···` until then). It's the one inferred figure on the card, so it
+says when it doesn't know:
+
+| Reading | Meaning |
+|---|---|
+| `126.00 BPM` | One steady pulse. Decimals show the measured precision: two places when sections of the file agree to ±0.005 BPM, fewer when they don't. Never rounded to a "nice" value. |
+| `139.99 / 93.33 BPM` | A competing beat grid at 3:2 (triplet or dotted feel) holds across the file nearly as strongly. Both are shown rather than one picked. |
+| `≈ 130 BPM · varies` | A pulse whose tempo moves (played live, drifting): local tempos spread more than 0.5%. |
+| `—` | A pulse through less than half the file (ambient, beatless, rubato). No guess. |
+
+How it's measured (`src/tempo.rs`):
+
+1. **Onsets**: log-spectral rises every ~5 ms, in four bands (kick, body, mids,
+   hats), each normalized so a broken pattern in one can't bury a steady
+   pulse in another.
+2. **Pulse**: the frequency whose first four harmonics are strongest in the
+   average of 10 s window spectra (phase-blind, so edits and drift don't
+   hide it). Each 10 s window is then scanned and refined: the local map of
+   where there's a pulse and how fast.
+3. **Refinement**: one beat grid fitted across the whole file with up to
+   eight harmonics, trusted only when it agrees with separately refined
+   sections and with the local median; otherwise the local median is used.
+   The sections' spread is the precision.
+4. **Convention**: the pulse is moved by octaves into 89-178 BPM, so dub reads
+   140, DnB 172, house 124. Hip-hop at 85-88 reads double; a deliberate trade
+   for club music.
+
+`dirge-viz --tempo FILE...` prints the measurements behind the reading for
+each file and exits (pulse, precision, coverage, local spread, 3:2 score).
 
 ## Playback path
 

@@ -10,6 +10,7 @@ mod scope;
 mod settings;
 mod spectrogram;
 mod strip;
+mod tempo;
 mod text;
 mod theme;
 
@@ -279,6 +280,9 @@ struct App {
     /// Whole-file loudness analysis, computed in the background after loading.
     loudness: Option<Arc<FileLoudness>>,
     loudness_rx: Option<Receiver<FileLoudness>>,
+    /// Whole-file tempo reading, computed in the background after loading.
+    tempo: Option<tempo::Reading>,
+    tempo_rx: Option<Receiver<tempo::Reading>>,
     meters: Meters,
     sg: Spectrogram,
     rta: Rta,
@@ -334,6 +338,8 @@ impl App {
             loading: None,
             loudness: None,
             loudness_rx: None,
+            tempo: None,
+            tempo_rx: None,
             meters: Meters::new(),
             sg: Spectrogram::new(),
             rta: Rta::new(),
@@ -409,10 +415,19 @@ impl App {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         eprintln!("loading {}", path.display());
         let (ltx, lrx) = channel();
+        let (ttx, trx) = channel();
         std::thread::spawn(move || match audio::decode(&path) {
             Ok(track) => {
                 let track = Arc::new(track);
                 let _ = tx.send(Ok(track.clone()));
+                // Tempo in its own thread, alongside the loudness pass.
+                let tt = track.clone();
+                std::thread::spawn(move || {
+                    let t = Instant::now();
+                    let r = tempo::analyze(&tempo::onsets(&tt)).map_or(tempo::Reading::None, |a| tempo::reading(&a));
+                    eprintln!("tempo analysis: {:.1} s, {}", t.elapsed().as_secs_f32(), r.text());
+                    let _ = ttx.send(r);
+                });
                 // Then the whole-file loudness pass; playback has already started.
                 let t = Instant::now();
                 let mut loud = FileLoudness::analyze(&track);
@@ -430,6 +445,8 @@ impl App {
         self.loading = Some((name, rx));
         self.loudness = None;
         self.loudness_rx = Some(lrx);
+        self.tempo = None;
+        self.tempo_rx = Some(trx);
     }
 
     fn poll_loading(&mut self) {
@@ -441,6 +458,12 @@ impl App {
                 if let Ok(l) = rx.try_recv() {
                     self.loudness = Some(Arc::new(l));
                     self.loudness_rx = None;
+                }
+            }
+            if let Some(rx) = &self.tempo_rx {
+                if let Ok(r) = rx.try_recv() {
+                    self.tempo = Some(r);
+                    self.tempo_rx = None;
                 }
             }
         }
@@ -876,6 +899,7 @@ impl App {
                 ("RATE".into(), card::rate(t.sample_rate)),
                 ("CHANNELS".into(), i.channel_name()),
                 ("OUTPUT".into(), card::output(&self.hw, t.sample_rate, p.resampled)),
+                ("TEMPO".into(), self.tempo.as_ref().map_or("\u{00b7}\u{00b7}\u{00b7}".into(), |r| r.text())),
                 ("TIME".into(), card::counter(pos, t.duration_secs())),
             ];
         }
@@ -1239,6 +1263,37 @@ impl ApplicationHandler for App {
     }
 }
 
+/// One line per file: pulse, precision, clarity, strong metrical levels and
+/// local-map summary (for `--tempo`).
+fn tempo_report(path: &std::path::Path) {
+    let t = Instant::now();
+    let track = match audio::decode(path) {
+        Ok(t) => t,
+        Err(e) => return eprintln!("{}: {e}", path.display()),
+    };
+    let o = tempo::onsets(&track);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let Some(a) = tempo::analyze(&o) else { return println!("{name}\ttoo short") };
+    println!(
+        "{name:.28}\t{:>16}\t{:.3} ±{:.3} {}\tcov {:.0}% iqr {:.2}% clar {:.1}\talt {}\t{:.1}s",
+        tempo::reading(&a).text(),
+        a.bpm,
+        a.se,
+        if a.coherent { "grid" } else { "local" },
+        a.coverage * 100.0,
+        a.spread / a.bpm * 100.0,
+        a.clarity,
+        a.alt.map(|(b, s)| format!("{:.2}@{s:.2}", tempo::fold(b))).unwrap_or_default(),
+        t.elapsed().as_secs_f32()
+    );
+    if std::env::var_os("TEMPO_LOCAL").is_some() {
+        for l in &a.local {
+            println!("  {:6.1}s {:7.2} {:5.1} {}", l.t, l.bpm, l.clarity, "#".repeat((l.clarity * 4.0) as usize));
+        }
+        println!("  sections {:?}", a.sections.iter().map(|b| format!("{b:.3}")).collect::<Vec<_>>());
+    }
+}
+
 fn main() {
     let mut canvas = (3840, 2160);
     let mut path = None;
@@ -1255,6 +1310,13 @@ fn main() {
                         std::process::exit(2);
                     }
                 }
+            }
+            "--tempo" => {
+                // Dev tool: print the tempo analysis of each file, then exit.
+                for f in args.by_ref() {
+                    tempo_report(std::path::Path::new(&f));
+                }
+                return;
             }
             "-h" | "--help" => {
                 print!("{HELP}\nusage: dirge-viz [--canvas WxH] [FILE]\n");
