@@ -129,6 +129,10 @@ pub struct FileLoudness {
     pub lra: Option<f64>,
     /// Max true peak of the file (dBTP).
     pub true_peak_db: f64,
+    /// Raw (unweighted) amplitude envelope per 10 ms block, for the overview
+    /// waveform: sample peak over both channels, and mean square per channel.
+    env_peak: Vec<f32>,
+    env_ms: Vec<[f32; 2]>,
 }
 
 impl FileLoudness {
@@ -142,23 +146,29 @@ impl FileLoudness {
         let mut acc = 0.0f64;
         let mut n = 0usize;
         let mut sample_peak = 0.0f64;
+        let mut env_peak = Vec::with_capacity(energy.capacity());
+        let mut env_ms = Vec::with_capacity(energy.capacity());
+        let (mut bpk, mut bms) = (0.0f64, [0.0f64; 2]);
         for i in 0..frames {
             let (l, r) = track.frame(i as i64);
             for (c, x) in [l as f64, r as f64].into_iter().enumerate() {
                 sample_peak = sample_peak.max(x.abs());
+                bpk = bpk.max(x.abs());
+                bms[c] += x * x;
                 let s = st[c][0].run(&shelf, x);
                 let y = st[c][1].run(&hp, s);
                 acc += y * y;
             }
             n += 1;
-            if n == block_len {
+            if n == block_len || i + 1 == frames {
                 energy.push((acc / n as f64) as f32);
+                env_peak.push(bpk as f32);
+                env_ms.push([(bms[0] / n as f64) as f32, (bms[1] / n as f64) as f32]);
                 acc = 0.0;
                 n = 0;
+                bpk = 0.0;
+                bms = [0.0; 2];
             }
-        }
-        if n > 0 {
-            energy.push((acc / n as f64) as f32);
         }
 
         // True peak: intersample peaks only occur near loud samples, so
@@ -178,7 +188,32 @@ impl FileLoudness {
         let blocks_per = |secs: f64| ((secs / BLOCK_SECS).round() as usize).max(1);
         let integrated = gated_mean(&window_energies(&energy, blocks_per(0.4), blocks_per(0.1)), -10.0);
         let lra = loudness_range(&window_energies(&energy, blocks_per(3.0), blocks_per(0.1)));
-        Self { block_len, energy, integrated, lra, true_peak_db: db(true_peak) }
+        Self { block_len, energy, integrated, lra, true_peak_db: db(true_peak), env_peak, env_ms }
+    }
+
+    /// Overview columns: `n` columns of `dt` seconds starting at `t0` seconds.
+    /// Each is (RMS, peak, stereo position, has audio): RMS from mean power
+    /// over both channels, peak as the max, position as (R - L) / (R + L)
+    /// power. Columns outside the file are empty.
+    pub fn envelope(&self, sample_rate: u32, t0: f64, dt: f64, n: usize, out: &mut Vec<[f32; 4]>) {
+        out.clear();
+        let per = self.block_len as f64 / sample_rate as f64; // seconds per block
+        for c in 0..n {
+            let a = ((t0 + c as f64 * dt) / per).floor() as i64;
+            let b = (((t0 + (c + 1) as f64 * dt) / per).floor() as i64).max(a + 1);
+            let (a, b) = (a.max(0), b.min(self.env_peak.len() as i64));
+            if b <= a {
+                out.push([0.0; 4]);
+                continue;
+            }
+            let (a, b) = (a as usize, b as usize);
+            let pk = self.env_peak[a..b].iter().copied().fold(0.0f32, f32::max);
+            let (ml, mr) = self.env_ms[a..b].iter().fold((0.0f64, 0.0f64), |(l, r), m| (l + m[0] as f64, r + m[1] as f64));
+            let k = (b - a) as f64;
+            let rms = ((ml + mr) / (2.0 * k)).sqrt() as f32;
+            let pan = if ml + mr > 1e-20 { ((mr - ml) / (mr + ml)) as f32 } else { 0.0 };
+            out.push([rms, pk, pan, 1.0]);
+        }
     }
 
     /// Mean K-weighted energy over the `secs` ending at frame `pos`. Time

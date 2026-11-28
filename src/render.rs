@@ -27,6 +27,8 @@ pub const MAX_SEGMENTS: usize = 1 << 16;
 pub const SPEC_COLS: usize = 1600;
 pub const WAVE_MAX_POINTS: usize = 8192;
 pub const MAX_WAVE_LANES: usize = 3;
+/// Overview waveform: dot columns across the panel width.
+pub const OVERVIEW_COLS: usize = 256;
 /// Waveform scope: full scale as a fraction of each lane's half-height.
 pub const WAVE_HEADROOM: f32 = 0.88;
 /// Waveform phosphor: beam energy per pixel of horizontal sweep.
@@ -88,6 +90,14 @@ impl RightPanel {
     }
 }
 
+/// Overview waveform columns for this frame (see meters::FileLoudness::envelope).
+pub struct OverviewView<'a> {
+    /// OVERVIEW_COLS + 3 columns starting at (current - OVERVIEW_COLS / 2 - 1).
+    pub cols: &'a [[f32; 4]],
+    /// How far "now" is into the current column (0-1).
+    pub frac: f32,
+}
+
 /// Spectrogram state for this frame (see spectrogram.rs).
 pub struct SpectrogramView<'a> {
     /// Columns to write: (ring slot, rows of (dB, pan)).
@@ -146,6 +156,7 @@ pub struct FrameParams<'a> {
     /// The meter strip, when shown.
     pub meters: Option<MeterView<'a>>,
     pub spectrogram: Option<SpectrogramView<'a>>,
+    pub overview: Option<OverviewView<'a>>,
 }
 
 /// Live meter values for the strip (dB / LUFS; -200 = no reading).
@@ -182,6 +193,7 @@ struct Pipelines {
     overlay: Option<wgpu::RenderPipeline>,
     meters: Option<wgpu::RenderPipeline>,
     spectrogram: Option<wgpu::RenderPipeline>,
+    overview: Option<wgpu::RenderPipeline>,
 }
 
 pub struct Renderer {
@@ -215,6 +227,10 @@ pub struct Renderer {
     sg_layout: wgpu::PipelineLayout,
     sg_blank: Vec<[f32; 2]>,
     label_bgl: wgpu::BindGroupLayout,
+    ov_ubuf: wgpu::Buffer,
+    ov_sbuf: wgpu::Buffer,
+    ov_bg: wgpu::BindGroup,
+    ov_layout: wgpu::PipelineLayout,
     /// Right-panel axis labels: texture, bind group, and what they were drawn for.
     labels: Option<(wgpu::Texture, wgpu::BindGroup)>,
     labels_key: String,
@@ -238,13 +254,13 @@ pub struct Renderer {
     wave_layout: wgpu::PipelineLayout,
     present_layout: wgpu::PipelineLayout,
     pipes: Pipelines,
-    shaders: Vec<Watched>, // beam, gonio, spectrum, present, wave, overlay, common, meters, spectrogram
+    shaders: Vec<Watched>, // beam, gonio, spectrum, present, wave, overlay, common, meters, spectrogram, overview
     frame_no: u32,
 }
 
 /// Index of shaders/common.wgsl, and the shaders it is prepended to.
 const COMMON: usize = 6;
-const PANELS: [usize; 5] = [1, 2, 4, 7, 8];
+const PANELS: [usize; 6] = [1, 2, 4, 7, 8, 9];
 
 fn shader_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shaders")
@@ -354,6 +370,8 @@ impl Renderer {
         let theme_ubuf = buf("theme u", 192, uni);
         let meter_ubuf = buf("meter u", 160, uni);
         let sg_ubuf = buf("spectrogram u", 80, uni);
+        let ov_ubuf = buf("overview u", 48, uni);
+        let ov_sbuf = buf("overview data", ((OVERVIEW_COLS + 3) * 16) as u64, wgpu::BufferUsages::STORAGE);
         // Spectrogram ring: x = frequency row, y = time column; (dB, pan).
         let sg_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("spectrogram"),
@@ -451,6 +469,7 @@ impl Renderer {
         let wave_bg = bg(&wave_bgl, &[e_buf(0, &wave_ubuf), e_buf(1, &wave_sbuf), e_tex(2, &scope_view)]);
         let theme_bg = bg(&theme_bgl, &[e_buf(0, &theme_ubuf)]);
         let sg_bg = bg(&sg_bgl, &[e_buf(0, &sg_ubuf), e_tex(1, &sg_view)]);
+        let ov_bg = bg(&spec_bgl, &[e_buf(0, &ov_ubuf), e_buf(1, &ov_sbuf)]);
         let present_bg = bg(&tex_bgl, &[e_buf(0, &present_ubuf), e_tex(1, &canvas_view), e_samp(2)]);
 
         let pl = |layouts: &[&wgpu::BindGroupLayout]| {
@@ -466,9 +485,10 @@ impl Renderer {
         let spec_layout = pl(&[&spec_bgl, &theme_bgl, &label_bgl]);
         let wave_layout = pl(&[&wave_bgl, &theme_bgl]);
         let sg_layout = pl(&[&sg_bgl, &theme_bgl, &label_bgl]);
+        let ov_layout = pl(&[&spec_bgl, &theme_bgl]);
         let present_layout = pl(&[&tex_bgl]);
 
-        let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common", "meters", "spectrogram"]
+        let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common", "meters", "spectrogram", "overview"]
             .iter()
             .map(|n| Watched { path: shader_dir().join(format!("{n}.wgsl")), mtime: None })
             .collect();
@@ -504,6 +524,10 @@ impl Renderer {
             sg_layout,
             sg_blank: Vec::new(),
             label_bgl,
+            ov_ubuf,
+            ov_sbuf,
+            ov_bg,
+            ov_layout,
             labels: None,
             labels_key: String::new(),
             meter_text: None,
@@ -657,6 +681,7 @@ impl Renderer {
             4 => vec![mk(&self.wave_layout, "vs_full", "fs", HDR, Some(over), &[])],
             7 => vec![mk(&self.gonio_layout, "vs_full", "fs", HDR, Some(over), &[])],
             8 => vec![mk(&self.sg_layout, "vs_full", "fs", HDR, Some(over), &[])],
+            9 => vec![mk(&self.ov_layout, "vs_full", "fs", HDR, Some(over), &[])],
             _ => vec![mk(
                 &self.present_layout,
                 "vs_full",
@@ -682,6 +707,7 @@ impl Renderer {
             4 => self.pipes.wave = it.next(),
             7 => self.pipes.meters = it.next(),
             8 => self.pipes.spectrogram = it.next(),
+            9 => self.pipes.overview = it.next(),
             _ => self.pipes.overlay = it.next(),
         }
         true
@@ -732,6 +758,7 @@ impl Renderer {
         &self,
         mode: LayoutMode,
         meters: bool,
+        overview: bool,
     ) -> (Option<[f32; 4]>, [f32; 4], Option<[f32; 4]>, Option<[f32; 4]>) {
         let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
         let m = 0.06 * ch;
@@ -755,7 +782,8 @@ impl Renderer {
                 )
             }
             LayoutMode::Gonio => {
-                let s = 0.78 * ch;
+                // Leave the overview waveform room in the top margin.
+                let s = if overview { 0.72 } else { 0.78 } * ch;
                 let total = s + gap + bar_h;
                 let (x, y) = ((m + right_edge) / 2.0 - s / 2.0, (ch - total) / 2.0);
                 (Some([x, y, s, s]), [x, y + s + gap, s, bar_h], None, strip(y, total))
@@ -860,7 +888,7 @@ impl Renderer {
             }
         };
         let target = frame.texture.create_view(&Default::default());
-        let (gonio_rect, bar_rect, spec_rect, strip_rect) = self.layout(p.layout, p.meters.is_some());
+        let (gonio_rect, bar_rect, spec_rect, strip_rect) = self.layout(p.layout, p.meters.is_some(), p.overview.is_some());
         let line_px = self.canvas_size.1 as f32 / 1080.0;
         if let (Some(mv), Some(rect)) = (&p.meters, strip_rect) {
             let geom = strip::geometry(rect, self.canvas_size.1 as f32);
@@ -883,6 +911,35 @@ impl Renderer {
                 ]),
             );
         }
+        // Overview: centered in the top margin, across the full panel width.
+        let ov_rect = p.overview.as_ref().and_then(|ov| {
+            let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
+            let unit = ch / 2160.0;
+            let top = [gonio_rect, spec_rect, strip_rect].iter().flatten().map(|r| r[1]).fold(ch, f32::min);
+            let h = 150.0 * unit;
+            if top < h + 32.0 * unit {
+                return None;
+            }
+            let m = 0.06 * ch;
+            let rect = [m, ((top - h) / 2.0).round(), cw - 2.0 * m, h];
+            let pitch = rect[2] / OVERVIEW_COLS as f32;
+            let mut rows = (h / pitch).floor() as i32;
+            if rows % 2 == 0 {
+                rows -= 1;
+            }
+            let n = ov.cols.len().min(OVERVIEW_COLS + 3);
+            self.queue.write_buffer(&self.ov_sbuf, 0, bytes(&ov.cols[..n]));
+            self.queue.write_buffer(
+                &self.ov_ubuf,
+                0,
+                bytes(&[
+                    rect,
+                    [OVERVIEW_COLS as f32, ov.frac, pitch, rows.max(1) as f32],
+                    [line_px, p.grid as u32 as f32, 0.35, 0.0],
+                ]),
+            );
+            Some(rect)
+        });
         let axis = match p.right {
             RightPanel::Spectrum => Some(crate::labels::Axis::Spectrum),
             RightPanel::Spectrogram => Some(crate::labels::Axis::Spectrogram),
@@ -1118,6 +1175,11 @@ impl Renderer {
                 if let (true, Some((_, lbg))) = (p.right != RightPanel::Scope, &self.labels) {
                     rp.set_bind_group(2, lbg, &[]);
                 }
+                rp.draw(0..3, 0..1);
+            }
+            if let (Some(pipe), true) = (&self.pipes.overview, ov_rect.is_some()) {
+                rp.set_pipeline(pipe);
+                rp.set_bind_group(0, &self.ov_bg, &[]);
                 rp.draw(0..3, 0..1);
             }
             if let (Some(pipe), Some((_, bg)), true) =

@@ -37,6 +37,7 @@ is supersampled and the look doesn't change with window size.
 | c | scope CRT phosphor: physical beam with persistence (uses `p`) |
 | h | theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter |
 | v | meter strip on/off |
+| n / N | overview waveform on/off; N cycles its span: 30 s / 1 min / 2 min |
 | up / down | beam brightness |
 | z | zoom 1x / 2x / 4x (both scopes) |
 | p | persistence 15 / 35 / 100 / 300 ms |
@@ -81,6 +82,18 @@ noise, flicker, chromatic aberration).
   EBU Tech 3341 -23 LUFS reference tone (44.1 and 48 kHz), and true-peak
   detection of a peak that falls between samples.
 
+## Overview waveform
+
+A dot-matrix amplitude envelope across the top margin, scrolling past a fixed
+center playhead like a DJ deck's waveform: played audio to the left at full
+brightness, upcoming audio to the right, dimmer. Each column covers a fixed
+slice of track time; dots grow from the center line, dim out to the slice's
+peak and bright out to its RMS (the same language as the meter strip), with
+the outermost dots partially lit so levels aren't rounded. Linear amplitude,
+as in DJ software. Computed from 10 ms blocks in the background analysis pass.
+Unlit dots stay faintly visible, like a real dot display; in Stereo Pair each
+column's hue shows its stereo balance.
+
 ## Settings
 
 The last-used settings are saved to `~/.config/dirge-viz/settings.conf`
@@ -97,6 +110,7 @@ error is reported in the terminal and the last working version stays on screen.
 - `wave.wgsl` — dual-trace waveform scope (L upper lane, R lower)
 - `present.wgsl` — downscale, sRGB encode, dither
 - `spectrogram.wgsl` — spectrogram panel (analysis in `src/spectrogram.rs`)
+- `overview.wgsl` — overview waveform
 - `meters.wgsl` — meter strip (layout in `src/strip.rs`)
 - Axis labels (spectrum: Hz along the bottom, -30/-60 dB at left;
   spectrogram: Hz at left) are rasterized once per layout in `src/labels.rs`
@@ -150,7 +164,8 @@ error is reported in the terminal and the last working version stays on screen.
 ## Env vars
 
 - `DIRGE_STATS=1` prints fps and analysis cost every 2 s
-- `DIRGE_KEYS="w r a"` presses those keys at startup (scripted testing)
+- `DIRGE_KEYS="w r a"` presses those keys once the file has loaded (scripted
+  testing); also accepts `tab` and `fwd` (seek +30 s)
 - `DIRGE_NO_SETTINGS=1` starts from defaults and never saves
 - `DIRGE_ON_TOP=1` keeps the window above others (screenshot tests)
 - `DIRGE_MUTE=1` plays silently (the clock still runs), useful for testing

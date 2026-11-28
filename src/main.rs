@@ -26,7 +26,7 @@ use analysis::Spectrum;
 use audio::{Player, Track};
 use analysis::Frames;
 use meters::{FileLoudness, Meters};
-use render::{MeterView, SpectrogramView};
+use render::{MeterView, OverviewView, SpectrogramView};
 use spectrogram::Spectrogram;
 use render::{FrameParams, LayoutMode, LeftPanel, Renderer, RightPanel, Segment};
 use scope::{Acquisition, Band, Lanes, Scope, ScopeParams};
@@ -48,6 +48,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   c            scope CRT phosphor (beam + persistence)
   h            theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter
   v            meter strip on/off
+  n / N        overview waveform on/off; N: span 30 s / 1 min / 2 min
   up/down      beam brightness       z            zoom 1x / 2x / 4x (both scopes)
   p            persistence           t            spectrum tilt 0 / 3 / 4.5 dB/oct
   o            smoothing off / 1/24 / 1/12 / 1/6 octave
@@ -62,6 +63,7 @@ const ZOOM: [f32; 3] = [1.0, 2.0, 4.0];
 const TIMEBASE_MS: [f64; 5] = [5.0, 10.0, 20.0, 50.0, 100.0];
 const DEPTH: [u32; 4] = [4, 16, 64, 256];
 const SPAN_S: [f64; 4] = [5.0, 10.0, 20.0, 60.0];
+const OVERVIEW_S: [f64; 3] = [30.0, 60.0, 120.0];
 /// Spectrogram time grid step for each span.
 const SPAN_GRID_S: [f64; 4] = [0.5, 1.0, 2.0, 5.0];
 const DELAY_MS: [f64; 5] = [0.5, 1.0, 2.0, 5.0, 10.0];
@@ -96,6 +98,8 @@ struct Knobs {
     phosphor: bool,
     theme: Theme,
     meters: bool,
+    overview: bool,
+    overview_span: usize,
     sync_ms: f64,
     help: bool,
 }
@@ -143,6 +147,8 @@ impl Knobs {
             format!("smoothing {}", SMOOTHING_NAME[self.smoothing]),
             format!("grid {}", on(self.grid)),
             format!("meters {}", on(self.meters)),
+            format!("overview {}", on(self.overview)),
+            format!("overview_span_s {}", OVERVIEW_S[self.overview_span]),
             format!("sync_ms {}", self.sync_ms),
         ]
         .join("\n")
@@ -203,6 +209,8 @@ impl Knobs {
             }
             "grid" => self.grid = flag(v),
             "meters" => self.meters = flag(v),
+            "overview" => self.overview = flag(v),
+            "overview_span_s" => self.overview_span = index_of(&OVERVIEW_S, v).unwrap_or(self.overview_span),
             "sync_ms" => self.sync_ms = v.parse().unwrap_or(self.sync_ms),
             _ => {}
         }
@@ -220,6 +228,9 @@ struct App {
     loudness_rx: Option<Receiver<FileLoudness>>,
     meters: Meters,
     sg: Spectrogram,
+    ov_cols: Vec<[f32; 4]>,
+    /// DIRGE_KEYS waiting for the first track to load.
+    pending_keys: Vec<String>,
     readouts: Vec<(String, String)>,
     readouts_at: Instant,
     pending_path: Option<PathBuf>,
@@ -260,6 +271,8 @@ impl App {
             loudness_rx: None,
             meters: Meters::new(),
             sg: Spectrogram::new(),
+            ov_cols: Vec::new(),
+            pending_keys: Vec::new(),
             readouts: Vec::new(),
             readouts_at: Instant::now(),
             pending_path: path,
@@ -303,6 +316,8 @@ impl App {
                 phosphor: false,
                 theme: Theme::Ice,
                 meters: true,
+                overview: true,
+                overview_span: 1,
                 sync_ms: 0.0,
                 help: false,
             },
@@ -347,6 +362,12 @@ impl App {
         }
     }
 
+    fn run_pending_keys(&mut self) {
+        for k in std::mem::take(&mut self.pending_keys) {
+            self.command(&k);
+        }
+    }
+
     fn poll_track(&mut self) {
         let Some((_, rx)) = &self.loading else { return };
         let Ok(result) = rx.try_recv() else { return };
@@ -371,6 +392,7 @@ impl App {
                         self.scope_sig = None;
                         self.meters.reset();
                         self.sg.invalidate();
+                        self.run_pending_keys();
                     }
                     Err(e) => eprintln!("audio output failed: {e}"),
                 }
@@ -462,8 +484,15 @@ impl App {
             "d" => self.k.delay = (self.k.delay + 1) % DELAY_MS.len(),
             "h" => self.k.theme = self.k.theme.next(),
             "v" => self.k.meters = !self.k.meters,
+            "n" => self.k.overview = !self.k.overview,
+            "N" => self.k.overview_span = (self.k.overview_span + 1) % OVERVIEW_S.len(),
             // Named-key tokens for DIRGE_KEYS (never produced by typing).
             "tab" => self.k.layout = self.k.layout.next(),
+            "fwd" => {
+                if let Some(p) = &self.player {
+                    p.seek_to(p.audible_pos() + 30.0 * p.track.sample_rate as f64);
+                }
+            }
             "o" => self.k.smoothing = (self.k.smoothing + 1) % SMOOTHING.len(),
             "[" => self.k.sync_ms -= 5.0,
             "]" => self.k.sync_ms += 5.0,
@@ -557,6 +586,7 @@ impl App {
 
         let t_analysis = Instant::now();
         let mut sg_pos: Option<(f64, f64)> = None;
+        let mut ov_frac: Option<f32> = None;
         let mut corr = 0.0;
         let mut advanced = false;
         if let Some(player) = &self.player {
@@ -592,6 +622,16 @@ impl App {
             self.spectrum.update(&track, pos, dt);
             corr = analysis::correlation(src, pos, corr_len);
             self.meters.update(&track, self.loudness.as_deref(), pos, dt);
+            if let (true, Some(file)) = (self.k.overview, self.loudness.as_deref()) {
+                // Columns anchored to track time; "now" sits mid-panel.
+                let n = render::OVERVIEW_COLS;
+                let dt = OVERVIEW_S[self.k.overview_span] / n as f64;
+                let t = pos / sr;
+                let k_now = (t / dt).floor();
+                let first = k_now - (n / 2) as f64 - 1.0;
+                file.envelope(track.sample_rate, first * dt, dt, n + 3, &mut self.ov_cols);
+                ov_frac = Some((t / dt - k_now) as f32);
+            }
             if self.k.right == RightPanel::Spectrogram && self.k.layout != LayoutMode::Gonio {
                 self.sg.update(&track, pos, SPAN_S[self.k.span], TILT[self.k.tilt]);
                 sg_pos = Some((pos, sr));
@@ -655,6 +695,7 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes == Lanes::MidSide,
             theme: self.k.theme,
+            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, frac }),
             spectrogram: sg_pos.map(|(pos, sr)| {
                 let (head, frac) = self.sg.head(pos);
                 SpectrogramView {
@@ -801,6 +842,11 @@ impl App {
             ("c", format!("phosphor      {}", on(k.phosphor))),
             ("h", format!("theme         {}", k.theme.name())),
             ("v", format!("meters        {}", on(k.meters))),
+            ("n N", format!("overview      {}", if k.overview {
+                format!("{} s", OVERVIEW_S[k.overview_span])
+            } else {
+                "off".to_string()
+            })),
             ("t", format!("tilt          {} dB/oct", TILT[k.tilt])),
             ("o", format!("smoothing     {}", SMOOTHING_NAME[k.smoothing])),
             ("g", format!("grid          {}", on(k.grid))),
@@ -896,8 +942,13 @@ impl ApplicationHandler for App {
             self.k.apply(&k, &v);
         }
         self.saved_settings = self.k.to_text();
+        // DIRGE_KEYS runs once the file has loaded (so seeks work), or now if
+        // there's no file.
         if let Ok(keys) = std::env::var("DIRGE_KEYS") {
-            keys.split_whitespace().for_each(|k| self.command(k));
+            self.pending_keys = keys.split_whitespace().map(String::from).collect();
+            if self.pending_path.is_none() {
+                self.run_pending_keys();
+            }
         }
         if let Some(p) = self.pending_path.take() {
             self.load(p);
