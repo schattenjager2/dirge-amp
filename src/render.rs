@@ -62,10 +62,13 @@ pub enum LeftPanel {
     Polar,
     /// Delay embedding: the signal against itself a moment earlier.
     Phase,
+    /// Sample histogram: how often each sample value occurs.
+    Histogram,
 }
 
 impl LeftPanel {
-    pub const ALL: [LeftPanel; 3] = [LeftPanel::Goniometer, LeftPanel::Polar, LeftPanel::Phase];
+    pub const ALL: [LeftPanel; 4] =
+        [LeftPanel::Goniometer, LeftPanel::Polar, LeftPanel::Phase, LeftPanel::Histogram];
 
     pub fn next(self) -> Self {
         let i = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
@@ -94,6 +97,15 @@ impl RightPanel {
 }
 
 /// Overview waveform columns for this frame (see meters::FileLoudness::envelope).
+/// Sample histogram for this frame (see hist.rs).
+pub struct HistView<'a> {
+    pub scale: crate::hist::Scale,
+    /// Per row: (L, R) fraction of samples.
+    pub rows: &'a [[f32; 2]],
+    /// What the histogram covers, e.g. "last 2 s" or "whole file".
+    pub caption: &'a str,
+}
+
 /// Real-time analyzer bands for this frame (see rta.rs).
 pub struct BarsView<'a> {
     pub res: crate::rta::Resolution,
@@ -176,6 +188,7 @@ pub struct FrameParams<'a> {
     pub overview: Option<OverviewView<'a>>,
     pub card: Option<CardView<'a>>,
     pub bars: Option<BarsView<'a>>,
+    pub hist: Option<HistView<'a>>,
 }
 
 /// Live meter values for the strip (dB / LUFS; -200 = no reading).
@@ -215,6 +228,7 @@ struct Pipelines {
     overview: Option<wgpu::RenderPipeline>,
     card: Option<wgpu::RenderPipeline>,
     bars: Option<wgpu::RenderPipeline>,
+    hist: Option<wgpu::RenderPipeline>,
 }
 
 pub struct Renderer {
@@ -246,6 +260,8 @@ pub struct Renderer {
     sg_tex: wgpu::Texture,
     sg_bg: wgpu::BindGroup,
     sg_layout: wgpu::PipelineLayout,
+    bars_layout: wgpu::PipelineLayout,
+    hist_layout: wgpu::PipelineLayout,
     sg_blank: Vec<[f32; 2]>,
     label_bgl: wgpu::BindGroupLayout,
     ov_ubuf: wgpu::Buffer,
@@ -262,6 +278,11 @@ pub struct Renderer {
     bars_ubuf: wgpu::Buffer,
     bars_sbuf: wgpu::Buffer,
     bars_bg: wgpu::BindGroup,
+    hist_ubuf: wgpu::Buffer,
+    hist_sbuf: wgpu::Buffer,
+    hist_bg: wgpu::BindGroup,
+    hist_labels: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    hist_labels_key: String,
     card_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
     card_key: String,
     /// Card image size and rule (x, y, width) in image px.
@@ -289,7 +310,7 @@ pub struct Renderer {
 
 /// Index of shaders/common.wgsl, and the shaders it is prepended to.
 const COMMON: usize = 6;
-const PANELS: [usize; 8] = [1, 2, 4, 7, 8, 9, 10, 11];
+const PANELS: [usize; 9] = [1, 2, 4, 7, 8, 9, 10, 11, 12];
 
 fn shader_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shaders")
@@ -403,6 +424,8 @@ impl Renderer {
         let card_ubuf = buf("card u", 32, uni);
         let bars_ubuf = buf("bars u", 64, uni);
         let bars_sbuf = buf("bars data", 64 * 16, wgpu::BufferUsages::STORAGE);
+        let hist_ubuf = buf("hist u", 64, uni);
+        let hist_sbuf = buf("hist data", (crate::hist::ROWS * 8) as u64, wgpu::BufferUsages::STORAGE);
         let ov_sbuf = buf("overview data", ((OVERVIEW_COLS + 3) * 16) as u64, wgpu::BufferUsages::STORAGE);
         // Spectrogram ring: x = frequency row, y = time column; (dB, pan).
         let sg_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -503,6 +526,7 @@ impl Renderer {
         let sg_bg = bg(&sg_bgl, &[e_buf(0, &sg_ubuf), e_tex(1, &sg_view)]);
         let ov_bg = bg(&spec_bgl, &[e_buf(0, &ov_ubuf), e_buf(1, &ov_sbuf)]);
         let bars_bg = bg(&spec_bgl, &[e_buf(0, &bars_ubuf), e_buf(1, &bars_sbuf)]);
+        let hist_bg = bg(&spec_bgl, &[e_buf(0, &hist_ubuf), e_buf(1, &hist_sbuf)]);
         let present_bg = bg(&tex_bgl, &[e_buf(0, &present_ubuf), e_tex(1, &canvas_view), e_samp(2)]);
 
         let pl = |layouts: &[&wgpu::BindGroupLayout]| {
@@ -519,9 +543,14 @@ impl Renderer {
         let wave_layout = pl(&[&wave_bgl, &theme_bgl]);
         let sg_layout = pl(&[&sg_bgl, &theme_bgl, &label_bgl]);
         let ov_layout = pl(&[&spec_bgl, &theme_bgl]);
+        // Separate layout objects even where identical to spec_layout: wgpu
+        // keeps a pipeline's expected uniform sizes across pipelines that
+        // share a layout object, and these uniforms differ in size.
+        let bars_layout = pl(&[&spec_bgl, &theme_bgl, &label_bgl]);
+        let hist_layout = pl(&[&spec_bgl, &theme_bgl, &label_bgl]);
         let present_layout = pl(&[&tex_bgl]);
 
-        let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common", "meters", "spectrogram", "overview", "card", "bars"]
+        let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common", "meters", "spectrogram", "overview", "card", "bars", "hist"]
             .iter()
             .map(|n| Watched { path: shader_dir().join(format!("{n}.wgsl")), mtime: None })
             .collect();
@@ -555,6 +584,8 @@ impl Renderer {
             sg_tex,
             sg_bg,
             sg_layout,
+            bars_layout,
+            hist_layout,
             sg_blank: Vec::new(),
             label_bgl,
             ov_ubuf,
@@ -569,6 +600,11 @@ impl Renderer {
             bars_ubuf,
             bars_sbuf,
             bars_bg,
+            hist_ubuf,
+            hist_sbuf,
+            hist_bg,
+            hist_labels: None,
+            hist_labels_key: String::new(),
             card_text: None,
             card_key: String::new(),
             card_geom: ([0.0; 2], [0.0; 3]),
@@ -723,7 +759,8 @@ impl Renderer {
             8 => vec![mk(&self.sg_layout, "vs_full", "fs", HDR, Some(over), &[])],
             9 => vec![mk(&self.ov_layout, "vs_full", "fs", HDR, Some(over), &[])],
             10 => vec![mk(&self.gonio_layout, "vs_full", "fs", HDR, Some(over), &[])],
-            11 => vec![mk(&self.spec_layout, "vs_full", "fs", HDR, Some(over), &[])],
+            11 => vec![mk(&self.bars_layout, "vs_full", "fs", HDR, Some(over), &[])],
+            12 => vec![mk(&self.hist_layout, "vs_full", "fs", HDR, Some(over), &[])],
             _ => vec![mk(
                 &self.present_layout,
                 "vs_full",
@@ -752,6 +789,7 @@ impl Renderer {
             9 => self.pipes.overview = it.next(),
             10 => self.pipes.card = it.next(),
             11 => self.pipes.bars = it.next(),
+            12 => self.pipes.hist = it.next(),
             _ => self.pipes.overlay = it.next(),
         }
         true
@@ -848,8 +886,31 @@ impl Renderer {
         self.labels_key = key;
         let unit = self.canvas_size.1 as f32 / 2160.0;
         let img = crate::labels::build(axis, rect, unit, p.f_range, p.db_range);
-        let size = wgpu::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 };
-        if !self.labels.as_ref().is_some_and(|(t, _)| t.size() == size) {
+        let old = self.labels.take();
+        self.labels = Some(self.label_texture(old, &img));
+    }
+
+    /// Re-rasterize the histogram's labels when its scale, caption or panel changes.
+    fn update_hist_labels(&mut self, h: &HistView, rect: [f32; 4]) {
+        let key = format!("{:?}{}{rect:?}", h.scale, h.caption);
+        if key == self.hist_labels_key && self.hist_labels.is_some() {
+            return;
+        }
+        self.hist_labels_key = key;
+        let unit = self.canvas_size.1 as f32 / 2160.0;
+        let img = crate::labels::build_hist(h.scale, h.caption, rect, unit);
+        let old = self.hist_labels.take();
+        self.hist_labels = Some(self.label_texture(old, &img));
+    }
+
+    /// Upload a label image (label_bgl layout), reusing `slot` when the size matches.
+    fn label_texture(
+        &self,
+        slot: Option<(wgpu::Texture, wgpu::BindGroup)>,
+        img: &crate::text::TextImage,
+    ) -> (wgpu::Texture, wgpu::BindGroup) {
+        let size = wgpu::Extent3d { width: img.width.max(1), height: img.height.max(1), depth_or_array_layers: 1 };
+        let slot = slot.filter(|(t, _)| t.size() == size).unwrap_or_else(|| {
             let tex = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("labels"),
                 size,
@@ -866,15 +927,17 @@ impl Renderer {
                 layout: &self.label_bgl,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
             });
-            self.labels = Some((tex, bg));
+            (tex, bg)
+        });
+        if img.width > 0 && img.height > 0 {
+            self.queue.write_texture(
+                slot.0.as_image_copy(),
+                &img.pixels,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(img.width * 2), rows_per_image: None },
+                size,
+            );
         }
-        let (tex, _) = self.labels.as_ref().unwrap();
-        self.queue.write_texture(
-            tex.as_image_copy(),
-            &img.pixels,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(img.width * 2), rows_per_image: None },
-            size,
-        );
+        slot
     }
 
     /// Re-rasterize the strip's text layer when its content or size changes.
@@ -1040,6 +1103,22 @@ impl Renderer {
             RightPanel::Bars => p.bars.as_ref().map(|b| crate::labels::Axis::Bars(b.res)),
             RightPanel::Scope => None,
         };
+        if let (Some(h), Some(rect)) = (&p.hist, gonio_rect) {
+            self.update_hist_labels(h, rect);
+            let unit = self.canvas_size.1 as f32 / 2160.0;
+            let n = h.rows.len().min(crate::hist::ROWS);
+            self.queue.write_buffer(&self.hist_sbuf, 0, bytes(&h.rows[..n]));
+            self.queue.write_buffer(
+                &self.hist_ubuf,
+                0,
+                bytes(&[
+                    rect,
+                    crate::hist::field(rect, unit),
+                    [n as f32, crate::hist::DECADE_LO, crate::hist::DECADE_HI, p.grid as u32 as f32],
+                    [line_px, (h.scale == crate::hist::Scale::Log) as u32 as f32, 0.0, 0.0],
+                ]),
+            );
+        }
         if let (Some(b), Some(rect)) = (&p.bars, spec_rect) {
             use crate::rta::{DB_BOTTOM, DB_STEP, DB_TOP};
             let unit = self.canvas_size.1 as f32 / 2160.0;
@@ -1272,6 +1351,14 @@ impl Renderer {
             if let (Some(pipe), true) = (&self.pipes.gonio, gonio_rect.is_some()) {
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, &self.gonio_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            if let (Some(pipe), Some((_, lbg)), true) =
+                (&self.pipes.hist, &self.hist_labels, p.hist.is_some() && gonio_rect.is_some())
+            {
+                rp.set_pipeline(pipe);
+                rp.set_bind_group(0, &self.hist_bg, &[]);
+                rp.set_bind_group(2, lbg, &[]);
                 rp.draw(0..3, 0..1);
             }
             let (right_pipe, right_bg) = match p.right {

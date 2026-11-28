@@ -1,4 +1,5 @@
 mod analysis;
+mod hist;
 mod card;
 mod labels;
 mod meters;
@@ -40,8 +41,9 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
 
   space        play / pause          left/right   seek 5 s (shift: 30 s)
   home         back to start         tab          layout: both / left / right
-  l            left panel: goniometer / polar / phase portrait
-  d            phase portrait delay 0.5 / 1 / 2 / 5 / 10 ms
+  l            left panel: goniometer / polar / phase portrait / sample histogram
+  d            phase portrait delay 0.5 / 1 / 2 / 5 / 10 ms; histogram window 0.5 / 2 / 10 s / whole file
+  s            histogram scale: linear / log (dBFS)
   w            right panel: spectrum / waveform scope / spectrogram / bars (RTA)
   b            scope timebase 5 / 10 / 20 / 50 / 100 ms; spectrogram span 5 / 10 / 20 / 60 s
   r            scope trigger: free-run / triggered
@@ -72,6 +74,8 @@ const OVERVIEW_S: [f64; 3] = [30.0, 60.0, 120.0];
 /// Spectrogram time grid step for each span.
 const SPAN_GRID_S: [f64; 4] = [0.5, 1.0, 2.0, 5.0];
 const DELAY_MS: [f64; 5] = [0.5, 1.0, 2.0, 5.0, 10.0];
+/// Histogram windows (s); one more step past the end = the whole file.
+const HIST_WINDOW_S: [f64; 3] = [0.5, 2.0, 10.0];
 /// Polar mode draws dots rather than a connected path; this brings their
 /// brightness in line with the line-drawn modes.
 const POLAR_DOT_ENERGY: f32 = 5.0;
@@ -110,6 +114,9 @@ struct Knobs {
     /// Bars (RTA): band resolution and time weighting.
     bars_res: Resolution,
     bars_response: Response,
+    /// Histogram: window index (HIST_WINDOW_S.len() = whole file) and scale.
+    hist_window: usize,
+    hist_scale: hist::Scale,
     sync_ms: f64,
     help: bool,
 }
@@ -162,6 +169,11 @@ impl Knobs {
             format!("card {}", on(self.card)),
             format!("bars_bands {:?}", self.bars_res),
             format!("bars_response {:?}", self.bars_response),
+            format!(
+                "hist_window {}",
+                HIST_WINDOW_S.get(self.hist_window).map_or("file".to_string(), |w| w.to_string())
+            ),
+            format!("hist_scale {:?}", self.hist_scale),
             format!("sync_ms {}", self.sync_ms),
         ]
         .join("\n")
@@ -224,6 +236,14 @@ impl Knobs {
             "meters" => self.meters = flag(v),
             "overview" => self.overview = flag(v),
             "card" => self.card = flag(v),
+            "hist_window" => {
+                self.hist_window = if v == "file" {
+                    HIST_WINDOW_S.len()
+                } else {
+                    index_of(&HIST_WINDOW_S, v).unwrap_or(self.hist_window)
+                }
+            }
+            "hist_scale" => self.hist_scale = pick(&hist::Scale::ALL, v).unwrap_or(self.hist_scale),
             "bars_bands" => self.bars_res = pick(&Resolution::ALL, v).unwrap_or(self.bars_res),
             "bars_response" => self.bars_response = pick(&Response::ALL, v).unwrap_or(self.bars_response),
             "overview_span_s" => self.overview_span = index_of(&OVERVIEW_S, v).unwrap_or(self.overview_span),
@@ -245,6 +265,9 @@ struct App {
     meters: Meters,
     sg: Spectrogram,
     rta: Rta,
+    hist_roll: hist::Rolling,
+    hist_rows: Vec<[f32; 2]>,
+    hist_caption: String,
     rta_cols: Vec<[f32; 4]>,
     ov_cols: Vec<[f32; 4]>,
     /// DIRGE_KEYS waiting for the first track to load.
@@ -293,6 +316,9 @@ impl App {
             meters: Meters::new(),
             sg: Spectrogram::new(),
             rta: Rta::new(),
+            hist_roll: hist::Rolling::new(),
+            hist_rows: Vec::new(),
+            hist_caption: String::new(),
             rta_cols: Vec::new(),
             ov_cols: Vec::new(),
             pending_keys: Vec::new(),
@@ -346,6 +372,8 @@ impl App {
                 card: true,
                 bars_res: Resolution::Third,
                 bars_response: Response::Fast,
+                hist_window: 1,
+                hist_scale: hist::Scale::Linear,
                 sync_ms: 0.0,
                 help: false,
             },
@@ -363,7 +391,11 @@ impl App {
                 let _ = tx.send(Ok(track.clone()));
                 // Then the whole-file loudness pass; playback has already started.
                 let t = Instant::now();
-                let loud = FileLoudness::analyze(&track);
+                let mut loud = FileLoudness::analyze(&track);
+                loud.hist = Some([
+                    hist::Histogram::of_track(&track, hist::Scale::Linear),
+                    hist::Histogram::of_track(&track, hist::Scale::Log),
+                ]);
                 eprintln!("loudness analysis: {:.1} s", t.elapsed().as_secs_f32());
                 let _ = ltx.send(loud);
             }
@@ -421,6 +453,7 @@ impl App {
                         self.meters.reset();
                         self.sg.invalidate();
                         self.rta.reset();
+                        self.hist_roll.reset();
                         self.run_pending_keys();
                     }
                     Err(e) => eprintln!("audio output failed: {e}"),
@@ -524,7 +557,19 @@ impl App {
             "c" => self.k.phosphor = !self.k.phosphor,
             "e" => self.k.band = self.k.band.next(),
             "l" => self.k.left = self.k.left.next(),
-            "d" => self.k.delay = (self.k.delay + 1) % DELAY_MS.len(),
+            "d" => {
+                if self.k.left == LeftPanel::Histogram {
+                    self.k.hist_window = (self.k.hist_window + 1) % (HIST_WINDOW_S.len() + 1);
+                } else {
+                    self.k.delay = (self.k.delay + 1) % DELAY_MS.len();
+                }
+            }
+            "s" => {
+                self.k.hist_scale = match self.k.hist_scale {
+                    hist::Scale::Linear => hist::Scale::Log,
+                    hist::Scale::Log => hist::Scale::Linear,
+                }
+            }
             "h" => self.k.theme = self.k.theme.next(),
             "v" => self.k.meters = !self.k.meters,
             "n" => self.k.overview = !self.k.overview,
@@ -569,7 +614,8 @@ impl App {
             // Stereo position: which channel is louder right now.
             let pan = (r.abs() - l.abs()) / (l.abs() + r.abs()).max(1e-9);
             let p = match mode {
-                LeftPanel::Goniometer => {
+                // (The histogram doesn't show the beam image.)
+                LeftPanel::Goniometer | LeftPanel::Histogram => {
                     let (x, y) = ((r - l) * 0.5, (l + r) * 0.5);
                     [g * 0.5 + x * unit, g * 0.5 - y * unit]
                 }
@@ -632,6 +678,7 @@ impl App {
         let mut sg_pos: Option<(f64, f64)> = None;
         let mut ov_frac: Option<f32> = None;
         let mut bars_on = false;
+        let mut hist_on = false;
         let mut corr = 0.0;
         let mut advanced = false;
         if let Some(player) = &self.player {
@@ -680,6 +727,19 @@ impl App {
             if self.k.right == RightPanel::Spectrogram && self.k.layout != LayoutMode::Gonio {
                 self.sg.update(&track, pos, SPAN_S[self.k.span], TILT[self.k.tilt]);
                 sg_pos = Some((pos, sr));
+            }
+            if self.k.left == LeftPanel::Histogram && self.k.layout != LayoutMode::Right {
+                let scale = self.k.hist_scale;
+                if let Some(w) = HIST_WINDOW_S.get(self.k.hist_window) {
+                    self.hist_roll.update(&track, pos, *w, scale);
+                    self.hist_roll.hist.densities(&mut self.hist_rows);
+                    self.hist_caption = format!("last {w} s");
+                    hist_on = true;
+                } else if let Some(h) = self.loudness.as_deref().and_then(|f| f.hist.as_ref()) {
+                    h[(scale == hist::Scale::Log) as usize].densities(&mut self.hist_rows);
+                    self.hist_caption = "whole file".into();
+                    hist_on = true;
+                }
             }
             if self.k.right == RightPanel::Bars && self.k.layout != LayoutMode::Gonio {
                 self.rta.update(&track, pos, dt, self.k.bars_res, self.k.bars_response);
@@ -762,6 +822,11 @@ impl App {
             mid_side: self.k.lanes == Lanes::MidSide,
             theme: self.k.theme,
             overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, frac }),
+            hist: hist_on.then(|| render::HistView {
+                scale: self.k.hist_scale,
+                rows: &self.hist_rows,
+                caption: &self.hist_caption,
+            }),
             bars: bars_on.then(|| BarsView { res: self.k.bars_res, bands: &self.rta_cols }),
             card: (self.k.card && self.player.is_some())
                 .then(|| CardView { title: &self.card_title, fields: &self.card_fields }),
@@ -875,8 +940,17 @@ impl App {
                 LeftPanel::Goniometer => "goniometer",
                 LeftPanel::Polar => "polar",
                 LeftPanel::Phase => "phase portrait",
+                LeftPanel::Histogram => "sample histogram",
             })),
-            ("d", format!("delay         {} ms", DELAY_MS[k.delay])),
+            ("d", if k.left == LeftPanel::Histogram {
+                format!("window        {}", HIST_WINDOW_S.get(k.hist_window).map_or("whole file".to_string(), |w| format!("{w} s")))
+            } else {
+                format!("delay         {} ms", DELAY_MS[k.delay])
+            }),
+            ("s", format!("hist scale    {}", match k.hist_scale {
+                hist::Scale::Linear => "linear",
+                hist::Scale::Log => "log (dBFS)",
+            })),
             ("w", format!("right panel   {}", match k.right {
                 RightPanel::Spectrum => "spectrum",
                 RightPanel::Scope => "waveform",

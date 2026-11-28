@@ -101,3 +101,53 @@ fn halo(img: &mut TextImage, r: usize) {
         }
     }
 }
+
+/// Labels for the sample histogram in the left panel `rect`: sample value
+/// (or dBFS) at left, density decades below, channel names and the window
+/// caption above.
+pub fn build_hist(scale: crate::hist::Scale, caption: &str, rect: [f32; 4], unit: f32) -> TextImage {
+    use crate::hist::{self, Scale, DECADE_HI, DECADE_LO, ROWS};
+    let (w, h) = (rect[2].ceil().max(1.0) as u32, rect[3].ceil().max(1.0) as u32);
+    let mut t = TextCanvas::new(w, h);
+    let px = 22.0 * unit;
+    let f = hist::field([0.0, 0.0, rect[2], rect[3]], unit);
+    let y_of = |row: f32| f[1] + row / ROWS as f32 * f[3];
+    let x_val = f[0] - 20.0 * unit;
+    let num = |x: f64, d: usize| crate::strip::num(x, d);
+    match scale {
+        Scale::Linear => {
+            for v in [1.0f32, 0.5, 0.0, -0.5, -1.0] {
+                let s = if v > 0.0 { format!("+{}", num(v as f64, 1)) } else { num(v as f64, 1) };
+                let s = if v == 0.0 { "0".to_string() } else { s };
+                t.draw(&s, x_val, y_of(hist::label_row_linear(v)), px, Align::Right, 0);
+            }
+        }
+        Scale::Log => {
+            for db in [0.0f64, -24.0, -48.0, -72.0, -96.0] {
+                let s = if db == 0.0 { "0 dB".to_string() } else { num(db, 0) };
+                t.draw(&s, x_val, y_of(hist::label_row_db(db, true)), px, Align::Right, 0);
+                t.draw(&s, x_val, y_of(hist::label_row_db(db, false)), px, Align::Right, 0);
+            }
+            t.draw("\u{2212}\u{221e}", x_val, y_of(ROWS as f32 * 0.5), px, Align::Right, 0);
+        }
+    }
+    // Density decades on the right half (the left half mirrors it).
+    let cx = f[0] + f[2] * 0.5;
+    let half = f[2] * 0.5;
+    let y = f[1] + f[3] + 38.0 * unit;
+    let sup = |n: i32| -> String {
+        let digits = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+        format!("10\u{207b}{}", digits[n.unsigned_abs() as usize])
+    };
+    let mut d = DECADE_LO + 1.0;
+    while d <= DECADE_HI + 0.01 {
+        let x = cx + (d - DECADE_LO) / (DECADE_HI - DECADE_LO) * half;
+        t.draw(&sup(d as i32), x, y, px * 0.9, Align::Center, 0);
+        d += 2.0;
+    }
+    let ty = f[1] - 30.0 * unit;
+    t.draw("L", f[0] + 4.0 * unit, ty, px, Align::Left, 0);
+    t.draw("R", f[0] + f[2] - 4.0 * unit, ty, px, Align::Right, 0);
+    t.draw(caption, cx, ty, px * 0.9, Align::Center, 0);
+    t.image
+}

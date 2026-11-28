@@ -133,6 +133,8 @@ pub struct FileLoudness {
     /// waveform: sample peak over both channels, and mean square per channel.
     env_peak: Vec<f32>,
     env_ms: Vec<[f32; 2]>,
+    /// Whole-file sample histograms (linear, log); filled in by the loader.
+    pub hist: Option<[crate::hist::Histogram; 2]>,
 }
 
 impl FileLoudness {
@@ -188,7 +190,7 @@ impl FileLoudness {
         let blocks_per = |secs: f64| ((secs / BLOCK_SECS).round() as usize).max(1);
         let integrated = gated_mean(&window_energies(&energy, blocks_per(0.4), blocks_per(0.1)), -10.0);
         let lra = loudness_range(&window_energies(&energy, blocks_per(3.0), blocks_per(0.1)));
-        Self { block_len, energy, integrated, lra, true_peak_db: db(true_peak), env_peak, env_ms }
+        Self { block_len, energy, integrated, lra, true_peak_db: db(true_peak), env_peak, env_ms, hist: None }
     }
 
     /// Overview columns: `n` columns of `dt` seconds starting at `t0` seconds.

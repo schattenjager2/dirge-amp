@@ -25,8 +25,9 @@ is supersampled and the look doesn't change with window size.
 | left / right | seek 5 s (shift: 30 s) |
 | home | back to start |
 | tab | layout: both / left / right |
-| l | left panel: goniometer / polar / phase portrait |
-| d | phase portrait delay: 0.5 / 1 / 2 / 5 / 10 ms |
+| l | left panel: goniometer / polar / phase portrait / sample histogram |
+| d | phase portrait delay: 0.5 / 1 / 2 / 5 / 10 ms; histogram window: 0.5 / 2 / 10 s / whole file |
+| s | histogram scale: linear / log (dBFS) |
 | w | right panel: spectrum / waveform scope / spectrogram / bars (RTA) |
 | b | scope timebase 5 / 10 / 20 / 50 / 100 ms across the screen; spectrogram span 5 / 10 / 20 / 60 s; bars: ⅓ octave / octave |
 | r | scope trigger: free-run / triggered; bars: response fast (125 ms) / slow (1 s) |
@@ -132,6 +133,7 @@ error is reported in the terminal and the last working version stays on screen.
 - `meters.wgsl` — meter strip (layout in `src/strip.rs`)
 - `card.wgsl` — file card (layout in `src/card.rs`)
 - `bars.wgsl` — bars / RTA (analysis in `src/rta.rs`)
+- `hist.wgsl` — sample histogram (counting in `src/hist.rs`)
 - Axis labels (spectrum: Hz along the bottom, -30/-60 dB at left;
   spectrogram: Hz at left) are rasterized once per layout in `src/labels.rs`
   and drawn in the grid color with a faint halo in the panel's own color.
@@ -179,6 +181,16 @@ error is reported in the terminal and the last working version stays on screen.
   Pair shows as hue; P7 shows fresh signal blue-white settling to its
   afterglow; Plotter prints it like a sound spectrograph. Brightness is
   monotonic in level (gamma 2.2 from -90 to 0 dB; up/down adjusts).
+- Sample histogram: how often each sample value occurs, L growing left from
+  the center line and R right, on a log density axis (fraction of samples per
+  row, 10⁻⁷ to 10⁻¹; 1025 rows from +1 to -1). Linear scale shows limiter
+  ceilings (a shelf), clipping (spikes at full scale), asymmetry and DC
+  offset. Log scale spaces rows evenly in dBFS (0 to -120 dB) on each side of
+  a center row of exact zeros (digital silence), so at low levels the file's
+  individual quantization steps separate into distinct lines. The live
+  window is kept exact by adding samples as they enter and removing them as
+  they leave; "whole file" is counted in the background pass. Values beyond
+  full scale (float files) count in the outermost row.
 - Bars (real-time analyzer): IEC 61260 / ISO 266 bands (31 third octaves,
   20 Hz to 20 kHz, or 10 octaves, 31.5 Hz to 16 kHz), each a 6th-order
   Butterworth band-pass normalized to unity gain at midband; a band whose
