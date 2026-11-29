@@ -57,7 +57,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   c            scope CRT phosphor (beam + persistence)
   h            theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter
   v            meter strip on/off
-  n / N        overview waveform on/off; N: span 30 s / 1 min / 2 min
+  n / N        overview: dot matrix / frequency bands / off; N: span 30 s / 1 min / 2 min
   j            file card on/off (format, rate, channels, output, tempo, time)
   k            keep: add / remove the track on today's shortlist (~/Music/Shortlists/DATE.m3u8)
   up/down      beam brightness       z            zoom 1x / 2x / 4x (both scopes)
@@ -75,6 +75,42 @@ const TIMEBASE_MS: [f64; 5] = [5.0, 10.0, 20.0, 50.0, 100.0];
 const DEPTH: [u32; 4] = [4, 16, 64, 256];
 const SPAN_S: [f64; 4] = [5.0, 10.0, 20.0, 60.0];
 const OVERVIEW_S: [f64; 3] = [30.0, 60.0, 120.0];
+
+/// Top-margin overview: the dot-matrix level display, the analytical
+/// three-band lanes, or nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OverviewMode {
+    Dots,
+    Bands,
+    Off,
+}
+
+impl OverviewMode {
+    fn next(self) -> Self {
+        match self {
+            OverviewMode::Dots => OverviewMode::Bands,
+            OverviewMode::Bands => OverviewMode::Off,
+            OverviewMode::Off => OverviewMode::Dots,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            OverviewMode::Dots => "dots",
+            OverviewMode::Bands => "bands",
+            OverviewMode::Off => "off",
+        }
+    }
+
+    /// Settings value; "on" is the old on/off form.
+    fn parse(v: &str) -> Self {
+        match v {
+            "bands" => OverviewMode::Bands,
+            "off" => OverviewMode::Off,
+            _ => OverviewMode::Dots,
+        }
+    }
+}
 /// Spectrogram time grid step for each span.
 const SPAN_GRID_S: [f64; 4] = [0.5, 1.0, 2.0, 5.0];
 const DELAY_MS: [f64; 5] = [0.5, 1.0, 2.0, 5.0, 10.0];
@@ -128,7 +164,7 @@ struct Knobs {
     phosphor: bool,
     theme: Theme,
     meters: bool,
-    overview: bool,
+    overview: OverviewMode,
     overview_span: usize,
     /// The file card in the bottom-right margin.
     card: bool,
@@ -185,7 +221,7 @@ impl Knobs {
             format!("smoothing {}", SMOOTHING_NAME[self.smoothing]),
             format!("grid {}", on(self.grid)),
             format!("meters {}", on(self.meters)),
-            format!("overview {}", on(self.overview)),
+            format!("overview {}", self.overview.key()),
             format!("overview_span_s {}", OVERVIEW_S[self.overview_span]),
             format!("card {}", on(self.card)),
             format!("bars_bands {:?}", self.bars_res),
@@ -255,7 +291,7 @@ impl Knobs {
             }
             "grid" => self.grid = flag(v),
             "meters" => self.meters = flag(v),
-            "overview" => self.overview = flag(v),
+            "overview" => self.overview = OverviewMode::parse(v),
             "card" => self.card = flag(v),
             "hist_window" => {
                 self.hist_window = if v == "file" {
@@ -292,7 +328,7 @@ struct Prep {
 }
 
 impl Prep {
-    fn spawn(index: usize, path: &std::path::Path) -> Self {
+    fn spawn(index: usize, path: &std::path::Path, xo: analysis::Crossover) -> Self {
         let path = path.to_path_buf();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let (tx, track_rx) = channel();
@@ -316,6 +352,7 @@ impl Prep {
                     hist::Histogram::of_track(&track, hist::Scale::Linear),
                     hist::Histogram::of_track(&track, hist::Scale::Log),
                 ]);
+                loud.compute_bands(&track, xo);
                 eprintln!("loudness analysis: {:.1} s", t.elapsed().as_secs_f32());
                 let _ = ltx.send(loud);
             }
@@ -509,7 +546,7 @@ impl App {
                 phosphor: false,
                 theme: Theme::Ice,
                 meters: true,
-                overview: true,
+                overview: OverviewMode::Dots,
                 overview_span: 1,
                 card: true,
                 bars_res: Resolution::Third,
@@ -530,7 +567,7 @@ impl App {
             self.loading = Some(n);
         } else if let Some(e) = self.tape.get(index) {
             eprintln!("loading {}", e.path.display());
-            self.loading = Some(Prep::spawn(index, &e.path));
+            self.loading = Some(Prep::spawn(index, &e.path, self.k.crossover()));
         }
     }
 
@@ -587,7 +624,7 @@ impl App {
         // Decode the next track once the current one's analysis is done.
         let want = self.tape_pos + 1;
         if want < self.tape.len() && self.next.is_none() && self.loudness.is_some() {
-            self.next = Some(Prep::spawn(want, &self.tape[want].path));
+            self.next = Some(Prep::spawn(want, &self.tape[want].path, self.k.crossover()));
         }
         if let (Some(n), Some(p)) = (&mut self.next, &self.player) {
             n.poll();
@@ -865,7 +902,7 @@ impl App {
             }
             "h" => self.k.theme = self.k.theme.next(),
             "v" => self.k.meters = !self.k.meters,
-            "n" => self.k.overview = !self.k.overview,
+            "n" => self.k.overview = self.k.overview.next(),
             "j" => self.k.card = !self.k.card,
             "k" => self.keep(),
             "N" => self.k.overview_span = (self.k.overview_span + 1) % OVERVIEW_S.len(),
@@ -1032,6 +1069,7 @@ impl App {
         let t_analysis = Instant::now();
         let mut sg_pos: Option<(f64, f64)> = None;
         let mut ov_frac: Option<f32> = None;
+        let mut ov_bands = false;
         let mut bars_on = false;
         let mut hist_on = false;
         let mut corr = 0.0;
@@ -1069,15 +1107,21 @@ impl App {
             self.spectrum.update(&track, pos, dt);
             corr = analysis::correlation(src, pos, corr_len);
             self.meters.update(&track, self.loudness.as_deref(), pos, dt);
-            if let (true, Some(file)) = (self.k.overview, self.loudness.as_deref()) {
+            if let (true, Some(file)) = (self.k.overview != OverviewMode::Off, self.loudness.as_deref()) {
                 // Columns anchored to track time; "now" sits mid-panel.
-                let n = render::OVERVIEW_COLS;
+                let bands = self.k.overview == OverviewMode::Bands && file.has_bands();
+                let n = if bands { render::BAND_COLS } else { render::OVERVIEW_COLS };
                 let dt = OVERVIEW_S[self.k.overview_span] / n as f64;
                 let t = pos / sr;
                 let k_now = (t / dt).floor();
                 let first = k_now - (n / 2) as f64 - 1.0;
-                file.envelope(track.sample_rate, first * dt, dt, n + 3, &mut self.ov_cols);
+                if bands {
+                    file.band_envelope(track.sample_rate, first * dt, dt, n + 3, &mut self.ov_cols);
+                } else {
+                    file.envelope(track.sample_rate, first * dt, dt, n + 3, &mut self.ov_cols);
+                }
                 ov_frac = Some((t / dt - k_now) as f32);
+                ov_bands = bands;
             }
             if self.k.right == RightPanel::Spectrogram && self.k.layout != LayoutMode::Gonio {
                 self.sg.update(&track, pos, SPAN_S[self.k.span], TILT[self.k.tilt]);
@@ -1183,7 +1227,7 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes == Lanes::MidSide,
             theme: self.k.theme,
-            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, frac }),
+            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, frac, bands: ov_bands }),
             hist: hist_on.then(|| render::HistView {
                 scale: self.k.hist_scale,
                 rows: &self.hist_rows,
@@ -1361,10 +1405,9 @@ impl App {
             ("c", format!("phosphor      {}", on(k.phosphor))),
             ("h", format!("theme         {}", k.theme.name())),
             ("v", format!("meters        {}", on(k.meters))),
-            ("n N", format!("overview      {}", if k.overview {
-                format!("{} s", OVERVIEW_S[k.overview_span])
-            } else {
-                "off".to_string()
+            ("n N", format!("overview      {}", match k.overview {
+                OverviewMode::Off => "off".to_string(),
+                m => format!("{} \u{00b7} {} s", m.key(), OVERVIEW_S[k.overview_span]),
             })),
             ("j", format!("file card     {}", on(k.card))),
             ("k", format!("keep          {}", self.shortlist.file().file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()))),

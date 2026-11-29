@@ -39,7 +39,7 @@ is supersampled and the look doesn't change with window size.
 | c | scope CRT phosphor: physical beam with persistence (uses `p`) |
 | h | theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter |
 | v | meter strip on/off |
-| n / N | overview waveform on/off; N cycles its span: 30 s / 1 min / 2 min |
+| n / N | overview: dot matrix / frequency bands / off; N cycles its span: 30 s / 1 min / 2 min |
 | j | file card on/off |
 | k | keep: add / remove the track on today's shortlist (M3U8) |
 | up / down | beam brightness |
@@ -97,6 +97,26 @@ the outermost dots partially lit so levels aren't rounded. Linear amplitude,
 as in DJ software. Computed from 10 ms blocks in the background analysis pass.
 Unlit dots stay faintly visible, like a real dot display; in Stereo Pair each
 column's hue shows its stereo balance.
+
+### Frequency bands
+
+The second overview mode (`n`) is the analytical one: three lanes, HIGH / MID
+/ LOW top to bottom, like a multi-channel chart recorder, so the kind of track
+reads at a glance. A four-on-the-floor kick is an even fence in LOW, hats a
+fine texture in HIGH, breakbeats irregular spikes, ambient a smooth swell with
+the upper lanes nearly empty.
+
+- Bands are the same zero-phase crossover as the scope's band focus (246 Hz
+  and 2.5 kHz), computed for the whole file in the background pass.
+- Each column is the loudest 10 ms RMS of that band within its slice of
+  track time, so transients stay sharp at the 2-minute span.
+- Fixed scale, -36 to 0 dBFS RMS, with no per-track gain: quiet music looks
+  quiet. With the grid on, each lane shows its baseline and the -18 dB line.
+- Lanes are told apart by position, so every theme reads; color is a second
+  cue. Single-color phosphors (Ice, P31, Sodium) separate the bands by
+  brightness, P7 puts its slow yellow-green layer on the lows, Stereo Pair
+  uses its red and blue (warm lows, cool highs, as in DJ software), and
+  Plotter draws with red, black and blue pens.
 
 ## File card
 

@@ -1,4 +1,12 @@
-// Overview waveform in the top margin: a dot-matrix amplitude envelope that
+// Overview in the top margin, two modes.
+//
+// Bands (q.w = 1): three lanes, HIGH / MID / LOW top to bottom, like a
+// multi-channel chart recorder. Each column is the loudest 10 ms RMS of
+// that crossover band within its slice of track time, on a fixed dBFS
+// scale (no per-track gain), drawn as a filled envelope rising from the
+// lane's baseline with a crisp top edge.
+//
+// Dots: a dot-matrix amplitude envelope that
 // scrolls past a fixed center playhead, like a DJ deck's waveform. Each
 // column covers a fixed slice of track time; dots grow outward from the
 // center line: dim out to the slice's peak level, bright out to its RMS level
@@ -10,7 +18,7 @@
 struct OvU {
     rect: vec4<f32>,
     p: vec4<f32>, // x: visible columns, y: fraction past the current column, z: dot pitch, w: rows (odd)
-    q: vec4<f32>, // x: line width, y: grid on, z: upcoming intensity
+    q: vec4<f32>, // x: line width, y: grid on, z: upcoming intensity, w: bands mode
 };
 @group(0) @binding(0) var<uniform> u: OvU;
 // Columns from (current - visible/2 - 1): (RMS, peak, stereo position, has audio).
@@ -27,12 +35,87 @@ fn cov(d: f32, hw: f32) -> f32 {
     return clamp(hw + 0.5 - abs(d), 0.0, 1.0);
 }
 
+fn band_color(b: i32) -> vec3<f32> {
+    if (b == 0) {
+        return theme.band_lo.rgb;
+    }
+    if (b == 1) {
+        return theme.band_mid.rgb;
+    }
+    return theme.band_hi.rgb;
+}
+
+// Band b's level at column `rel` (relative to the current column).
+fn band_at(rel: i32, b: i32) -> f32 {
+    let n = i32(u.p.x);
+    let i = rel + n / 2 + 1;
+    if (i < 0 || i >= n + 3) {
+        return 0.0;
+    }
+    let v = cols[i];
+    if (v.w < 0.5) {
+        return 0.0;
+    }
+    return v[b];
+}
+
+fn band_lanes(px: vec2<f32>) -> vec4<f32> {
+    let r = u.rect;
+    let pitch = u.p.z;
+    let gap = u.p.w;
+    let lw = u.q.x;
+    let xc = r.x + r.z * 0.5;
+    let lane = (r.w - 2.0 * gap) / 3.0;
+    let ly = px.y - r.y;
+    let k = i32(floor(ly / (lane + gap)));
+    let within = ly - f32(k) * (lane + gap);
+
+    var col = theme.bg.rgb;
+    var drawn = false;
+    if (k >= 0 && k <= 2 && within <= lane) {
+        let b = 2 - k; // lanes top to bottom: high, mid, low
+        let tint = band_color(b);
+        let base = r.y + f32(k) * (lane + gap) + lane;
+        if (u.q.y > 0.5) {
+            // Baseline and the half-scale (-18 dB) line.
+            col = stroke(col, cov(px.y - base + lw * 0.5, lw * 0.5) * 0.18, theme.grid.rgb);
+            col = stroke(col, cov(px.y - (base - lane * 0.5), lw * 0.35) * 0.07, theme.grid.rgb);
+            drawn = true;
+        }
+        // Level between column centers, linearly interpolated.
+        let x = (px.x - xc) / pitch + u.p.y - 0.5;
+        let i0 = floor(x);
+        let v = mix(band_at(i32(i0), b), band_at(i32(i0) + 1, b), x - i0);
+        if (v > 0.0) {
+            let top = base - v * lane;
+            let inten = select(u.q.z, 1.0, px.x < xc);
+            let fill = clamp(px.y - top + 0.5, 0.0, 1.0);
+            col = wash(col, fill * 0.30 * inten, tint);
+            col = stroke(col, cov(px.y - top, lw * 0.5) * inten, tint);
+            drawn = true;
+        }
+    }
+    // Playhead.
+    let ph = cov(px.x - xc, lw * 0.5) * 0.45;
+    if (ph > 0.0) {
+        col = stroke(col, ph, theme.grid.rgb);
+        drawn = true;
+    }
+    if (!drawn) {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(col, 1.0);
+}
+
 @fragment
 fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     let px = fp.xy;
     let r = u.rect;
     if (px.x < r.x || px.y < r.y || px.x >= r.x + r.z || px.y >= r.y + r.w) {
         return vec4<f32>(0.0);
+    }
+    if (u.q.w > 0.5) {
+        return band_lanes(px);
     }
     let pitch = u.p.z;
     let n = i32(u.p.x);

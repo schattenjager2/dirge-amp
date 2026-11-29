@@ -46,6 +46,12 @@ struct Spec {
     neg: [f32; 3],
     ink: bool,
     stereo_hue: bool,
+    /// Band overview lanes (low, mid, high). Single-color phosphors separate
+    /// them by brightness; themes with more than one emitter or ink use
+    /// their own colors (P7's two phosphor layers, Stereo Pair's red and
+    /// blue, Plotter's red, black and blue pens as on a multi-pen chart
+    /// recorder).
+    bands: [[f32; 3]; 3],
 }
 
 impl Theme {
@@ -86,6 +92,7 @@ impl Theme {
                     neg: [1.0, 0.45, 0.30],
                     ink: false,
                     stereo_hue: false,
+                    bands: [[0.20, 0.42, 1.0], trace, [1.0, 1.0, 1.0]],
                 }
             }
             Theme::P31 => {
@@ -106,6 +113,7 @@ impl Theme {
                     neg: [0.95, 0.62, 0.18],
                     ink: false,
                     stereo_hue: false,
+                    bands: [[0.06, 0.62, 0.22], trace, [0.72, 1.0, 0.78]],
                 }
             }
             Theme::P7 => {
@@ -126,6 +134,7 @@ impl Theme {
                     neg: [1.0, 0.50, 0.30],
                     ink: false,
                     stereo_hue: false,
+                    bands: [[0.62, 0.86, 0.10], trace, [0.92, 0.95, 1.0]],
                 }
             }
             Theme::StereoPair => {
@@ -146,6 +155,7 @@ impl Theme {
                     neg: [1.0, 0.72, 0.25],
                     ink: false,
                     stereo_hue: true,
+                    bands: [[1.0, 0.38, 0.34], trace, [0.40, 0.58, 1.0]],
                 }
             }
             Theme::Sodium => {
@@ -166,6 +176,7 @@ impl Theme {
                     neg: [1.0, 0.18, 0.05],
                     ink: false,
                     stereo_hue: false,
+                    bands: [[1.0, 0.36, 0.03], trace, [1.0, 0.80, 0.45]],
                 }
             }
             Theme::Plotter => {
@@ -188,13 +199,14 @@ impl Theme {
                     neg: [0.85, 0.22, 0.18],
                     ink: true,
                     stereo_hue: false,
+                    bands: [[0.85, 0.22, 0.18], ink, [0.16, 0.34, 0.85]],
                 }
             }
         }
     }
 
     /// Theme uniform for the shaders (matches `Theme` in shaders/common.wgsl).
-    pub fn uniform(self) -> [[f32; 4]; 11] {
+    pub fn uniform(self) -> [[f32; 4]; 14] {
         let s = self.spec();
         let v = |c: [f32; 3], w: f32| [c[0], c[1], c[2], w];
         [
@@ -209,6 +221,9 @@ impl Theme {
             v(s.peak, 0.0),
             v(s.neg, 0.0),
             [s.ink as u32 as f32, s.stereo_hue as u32 as f32, 0.0, 0.0],
+            v(s.bands[0], 0.0),
+            v(s.bands[1], 0.0),
+            v(s.bands[2], 0.0),
         ]
     }
 

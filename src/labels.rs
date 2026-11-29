@@ -172,3 +172,16 @@ pub fn build_return_map(rect: [f32; 4], unit: f32) -> TextImage {
     t.draw("\u{2191} next cycle", fw * RMAP_LO + 14.0 * unit, fh * (1.0 - RMAP_HI) + 24.0 * unit, px * 0.9, Align::Left, 1);
     t.image
 }
+
+/// Band overview lane captions, right-aligned in the left margin `rect`
+/// (lanes top to bottom: HIGH, MID, LOW; `gap` px between lanes).
+pub fn build_band_lanes(rect: [f32; 4], gap: f32, unit: f32) -> TextImage {
+    let (w, h) = (rect[2].ceil().max(1.0) as u32, rect[3].ceil().max(1.0) as u32);
+    let mut t = TextCanvas::new(w, h);
+    let lane = (rect[3] - 2.0 * gap) / 3.0;
+    for (k, name) in ["HIGH", "MID", "LOW"].into_iter().enumerate() {
+        let y = k as f32 * (lane + gap) + lane * 0.5;
+        t.draw(name, rect[2] - 18.0 * unit, y, 17.0 * unit, Align::Right, 1);
+    }
+    t.image
+}

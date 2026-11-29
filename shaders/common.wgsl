@@ -14,6 +14,9 @@ struct Theme {
     peak: vec4<f32>,
     neg: vec4<f32>,
     mode: vec4<f32>,  // x: ink (1) or emissive (0); y: stereo hue
+    band_lo: vec4<f32>, // band overview lane colors
+    band_mid: vec4<f32>,
+    band_hi: vec4<f32>,
 };
 @group(1) @binding(0) var<uniform> theme: Theme;
 

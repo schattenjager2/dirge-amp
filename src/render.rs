@@ -34,6 +34,8 @@ pub const WAVE_MAX_POINTS: usize = 8192;
 pub const MAX_WAVE_LANES: usize = 3;
 /// Overview waveform: dot columns across the panel width.
 pub const OVERVIEW_COLS: usize = 256;
+/// Band overview: columns across the panel width.
+pub const BAND_COLS: usize = 1024;
 /// Waveform scope: full scale as a fraction of each lane's half-height.
 pub const WAVE_HEADROOM: f32 = 0.88;
 /// Waveform phosphor: beam energy per pixel of horizontal sweep.
@@ -128,10 +130,13 @@ pub struct CardView<'a> {
 }
 
 pub struct OverviewView<'a> {
-    /// OVERVIEW_COLS + 3 columns starting at (current - OVERVIEW_COLS / 2 - 1).
+    /// N + 3 columns starting at (current - N / 2 - 1), where N is
+    /// OVERVIEW_COLS (dots) or BAND_COLS (bands).
     pub cols: &'a [[f32; 4]],
     /// How far "now" is into the current column (0-1).
     pub frac: f32,
+    /// Three-band lanes (cols: low, mid, high, has audio) instead of dots.
+    pub bands: bool,
 }
 
 /// Spectrogram state for this frame (see spectrogram.rs).
@@ -295,6 +300,10 @@ pub struct Renderer {
     rmap_ubuf: wgpu::Buffer,
     rmap_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
     rmap_text_key: String,
+    /// Band overview lane captions.
+    ov_text_ubuf: wgpu::Buffer,
+    ov_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    ov_text_key: String,
     card_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
     card_key: String,
     /// Card image size and rule (x, y, width) in image px.
@@ -429,17 +438,18 @@ impl Renderer {
             buf("wave data", (WAVE_MAX_POINTS * MAX_WAVE_LANES * 16) as u64, wgpu::BufferUsages::STORAGE);
         let present_ubuf = buf("present u", 32, uni);
         let overlay_ubuf = buf("overlay u", 32, uni);
-        let theme_ubuf = buf("theme u", 176, uni);
+        let theme_ubuf = buf("theme u", 224, uni);
         let meter_ubuf = buf("meter u", 160, uni);
         let sg_ubuf = buf("spectrogram u", 80, uni);
         let ov_ubuf = buf("overview u", 48, uni);
         let card_ubuf = buf("card u", 32, uni);
         let rmap_ubuf = buf("return map labels u", 32, uni);
+        let ov_text_ubuf = buf("band lane labels u", 32, uni);
         let bars_ubuf = buf("bars u", 64, uni);
         let bars_sbuf = buf("bars data", 64 * 16, wgpu::BufferUsages::STORAGE);
         let hist_ubuf = buf("hist u", 64, uni);
         let hist_sbuf = buf("hist data", (crate::hist::ROWS * 8) as u64, wgpu::BufferUsages::STORAGE);
-        let ov_sbuf = buf("overview data", ((OVERVIEW_COLS + 3) * 16) as u64, wgpu::BufferUsages::STORAGE);
+        let ov_sbuf = buf("overview data", ((OVERVIEW_COLS.max(BAND_COLS) + 3) * 16) as u64, wgpu::BufferUsages::STORAGE);
         // Spectrogram ring: x = frequency row, y = time column; (dB, pan).
         let sg_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("spectrogram"),
@@ -626,6 +636,9 @@ impl Renderer {
             rmap_ubuf,
             rmap_text: None,
             rmap_text_key: String::new(),
+            ov_text_ubuf,
+            ov_text: None,
+            ov_text_key: String::new(),
             card_text: None,
             card_key: String::new(),
             card_geom: ([0.0; 2], [0.0; 3]),
@@ -1071,28 +1084,44 @@ impl Renderer {
             let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
             let unit = ch / 2160.0;
             let top = [gonio_rect, spec_rect, strip_rect].iter().flatten().map(|r| r[1]).fold(ch, f32::min);
-            let h = 150.0 * unit;
+            // Band lanes get more height than the dot matrix.
+            let h = if ov.bands { 228.0 } else { 150.0 } * unit;
             if top < h + 32.0 * unit {
                 return None;
             }
             let m = 0.06 * ch;
             let rect = [m, ((top - h) / 2.0).round(), cw - 2.0 * m, h];
-            let pitch = rect[2] / OVERVIEW_COLS as f32;
+            let cols = if ov.bands { BAND_COLS } else { OVERVIEW_COLS };
+            let pitch = rect[2] / cols as f32;
             let mut rows = (h / pitch).floor() as i32;
             if rows % 2 == 0 {
                 rows -= 1;
             }
-            let n = ov.cols.len().min(OVERVIEW_COLS + 3);
+            let n = ov.cols.len().min(cols + 3);
             self.queue.write_buffer(&self.ov_sbuf, 0, bytes(&ov.cols[..n]));
+            // Bands: p.w is the gap between lanes instead of the dot rows.
+            let gap = 10.0 * unit;
             self.queue.write_buffer(
                 &self.ov_ubuf,
                 0,
                 bytes(&[
                     rect,
-                    [OVERVIEW_COLS as f32, ov.frac, pitch, rows.max(1) as f32],
-                    [line_px, p.grid as u32 as f32, 0.35, 0.0],
+                    [cols as f32, ov.frac, pitch, if ov.bands { gap } else { rows.max(1) as f32 }],
+                    [line_px, p.grid as u32 as f32, 0.35, ov.bands as u32 as f32],
                 ]),
             );
+            if ov.bands {
+                // Lane captions in the left margin (card shader text layer).
+                let lrect = [0.0, rect[1], rect[0], rect[3]];
+                let key = format!("{lrect:?}");
+                if key != self.ov_text_key || self.ov_text.is_none() {
+                    self.ov_text_key = key;
+                    let img = crate::labels::build_band_lanes(lrect, gap, unit);
+                    let old = self.ov_text.take();
+                    self.ov_text = Some(self.upload_text(old, &img, &self.ov_text_ubuf));
+                }
+                self.queue.write_buffer(&self.ov_text_ubuf, 0, bytes(&[lrect, [0.0; 4]]));
+            }
             Some(rect)
         });
         // File card: centered in the bottom margin, flush with the right margin.
@@ -1422,6 +1451,12 @@ impl Renderer {
             if let (Some(pipe), true) = (&self.pipes.overview, ov_rect.is_some()) {
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, &self.ov_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            let band_labels = ov_rect.is_some() && p.overview.as_ref().is_some_and(|o| o.bands);
+            if let (Some(pipe), Some((_, bg)), true) = (&self.pipes.card, &self.ov_text, band_labels) {
+                rp.set_pipeline(pipe);
+                rp.set_bind_group(0, bg, &[]);
                 rp.draw(0..3, 0..1);
             }
             if let (Some(pipe), Some((_, bg)), true) = (&self.pipes.card, &self.card_text, card_rect.is_some()) {

@@ -135,7 +135,13 @@ pub struct FileLoudness {
     env_ms: Vec<[f32; 2]>,
     /// Whole-file sample histograms (linear, log); filled in by the loader.
     pub hist: Option<[crate::hist::Histogram; 2]>,
+    /// Per 10 ms block: mean square of the low, mid and high bands (both
+    /// channels averaged), for the band overview; filled in by the loader.
+    bands: Vec<[f32; 3]>,
 }
+
+/// Band overview scale: levels from BAND_FLOOR_DB to 0 dBFS RMS.
+pub const BAND_FLOOR_DB: f32 = -36.0;
 
 impl FileLoudness {
     pub fn analyze(track: &Track) -> Self {
@@ -190,7 +196,7 @@ impl FileLoudness {
         let blocks_per = |secs: f64| ((secs / BLOCK_SECS).round() as usize).max(1);
         let integrated = gated_mean(&window_energies(&energy, blocks_per(0.4), blocks_per(0.1)), -10.0);
         let lra = loudness_range(&window_energies(&energy, blocks_per(3.0), blocks_per(0.1)));
-        Self { block_len, energy, integrated, lra, true_peak_db: db(true_peak), env_peak, env_ms, hist: None }
+        Self { block_len, energy, integrated, lra, true_peak_db: db(true_peak), env_peak, env_ms, hist: None, bands: Vec::new() }
     }
 
     /// Overview columns: `n` columns of `dt` seconds starting at `t0` seconds.
@@ -216,6 +222,69 @@ impl FileLoudness {
             let pan = if ml + mr > 1e-20 { ((mr - ml) / (mr + ml)) as f32 } else { 0.0 };
             out.push([rms, pk, pan, 1.0]);
         }
+    }
+
+    /// Split the file into the three crossover bands (in padded chunks, so
+    /// the zero-phase filters never hold the whole file) and store each
+    /// band's mean square per block.
+    pub fn compute_bands(&mut self, track: &Track, xo: crate::analysis::Crossover) {
+        let frames = track.frames() as i64;
+        let bl = self.block_len as i64;
+        let chunk = bl * 1000; // 10 s
+        let pad = (track.sample_rate as i64 / 2).max(1);
+        let mut out = Vec::with_capacity(self.env_ms.len());
+        let mut a = 0;
+        while a < frames {
+            let b = (a + chunk).min(frames);
+            let bands = crate::analysis::split_bands(track, a - pad, b + pad, xo);
+            let mut s = a;
+            while s < b {
+                let e = (s + bl).min(b);
+                let mut ms = [0f32; 3];
+                for (k, band) in bands.iter().enumerate() {
+                    let sum: f64 = (s..e)
+                        .map(|i| {
+                            let [l, r] = band.data[(i - (a - pad)) as usize];
+                            (l as f64 * l as f64 + r as f64 * r as f64) * 0.5
+                        })
+                        .sum();
+                    ms[k] = (sum / (e - s) as f64) as f32;
+                }
+                out.push(ms);
+                s = e;
+            }
+            a = b;
+        }
+        self.bands = out;
+    }
+
+    /// Band overview columns: `n` columns of `dt` seconds from `t0`. Each is
+    /// (low, mid, high, has audio), each band the loudest 10 ms RMS within
+    /// the column, mapped from BAND_FLOOR_DB..0 dBFS to 0..1.
+    pub fn band_envelope(&self, sample_rate: u32, t0: f64, dt: f64, n: usize, out: &mut Vec<[f32; 4]>) {
+        out.clear();
+        let per = self.block_len as f64 / sample_rate as f64;
+        let level = |ms: f32| ((10.0 * ms.max(1e-12).log10() - BAND_FLOOR_DB) / -BAND_FLOOR_DB).clamp(0.0, 1.0);
+        for c in 0..n {
+            let a = ((t0 + c as f64 * dt) / per).floor() as i64;
+            let b = (((t0 + (c + 1) as f64 * dt) / per).floor() as i64).max(a + 1);
+            let (a, b) = (a.max(0), b.min(self.bands.len() as i64));
+            if b <= a {
+                out.push([0.0; 4]);
+                continue;
+            }
+            let mut m = [0f32; 3];
+            for v in &self.bands[a as usize..b as usize] {
+                for k in 0..3 {
+                    m[k] = m[k].max(v[k]);
+                }
+            }
+            out.push([level(m[0]), level(m[1]), level(m[2]), 1.0]);
+        }
+    }
+
+    pub fn has_bands(&self) -> bool {
+        !self.bands.is_empty()
     }
 
     /// Mean K-weighted energy over the `secs` ending at frame `pos`. Time
