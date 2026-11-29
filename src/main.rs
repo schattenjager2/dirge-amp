@@ -8,6 +8,7 @@ mod render;
 mod rta;
 mod scope;
 mod settings;
+mod shortlist;
 mod spectrogram;
 mod strip;
 mod tempo;
@@ -58,6 +59,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   v            meter strip on/off
   n / N        overview waveform on/off; N: span 30 s / 1 min / 2 min
   j            file card on/off (format, rate, channels, output, tempo, time)
+  k            keep: add / remove the track on today's shortlist (~/Music/Shortlists/DATE.m3u8)
   up/down      beam brightness       z            zoom 1x / 2x / 4x (both scopes)
   p            persistence           t            spectrum tilt 0 / 3 / 4.5 dB/oct
   o            smoothing off / 1/24 / 1/12 / 1/6 octave
@@ -372,6 +374,10 @@ struct App {
     space_at: Option<Instant>,
     /// Tape pane cursor while space is held.
     cue: Option<usize>,
+    /// Tracks kept this session (`k`), saved as an M3U8 playlist.
+    shortlist: shortlist::Shortlist,
+    /// Whether the track playing is on the shortlist.
+    kept: bool,
     /// Whole-file loudness analysis, computed in the background after loading.
     loudness: Option<Arc<FileLoudness>>,
     loudness_rx: Option<Receiver<FileLoudness>>,
@@ -440,6 +446,8 @@ impl App {
             next: None,
             space_at: None,
             cue: None,
+            shortlist: shortlist::Shortlist::open(),
+            kept: false,
             loudness: None,
             loudness_rx: None,
             tempo: None,
@@ -605,6 +613,7 @@ impl App {
     /// Make `prep`'s analysis (and tape position) the current one.
     fn adopt(&mut self, prep: Prep) {
         self.tape_pos = prep.index;
+        self.kept = self.tape.get(self.tape_pos).is_some_and(|e| self.shortlist.contains(&e.path));
         self.loudness = prep.loud.map(Arc::new);
         self.loudness_rx = self.loudness.is_none().then_some(prep.loud_rx);
         self.tempo = prep.tempo;
@@ -673,14 +682,31 @@ impl App {
         }
     }
 
+    /// `k`: keep the track playing on this session's shortlist, or take it
+    /// off again.
+    fn keep(&mut self) {
+        let (Some(p), Some(e)) = (&self.player, self.tape.get(self.tape_pos)) else { return };
+        let label = match &e.artist {
+            Some(a) => format!("{a} - {}", e.title),
+            None => e.title.clone(),
+        };
+        match self.shortlist.toggle(&e.path, p.track.duration_secs(), &label) {
+            Ok(kept) => {
+                self.kept = kept;
+                eprintln!("{} {label} ({})", if kept { "kept" } else { "un-kept" }, self.shortlist.file().display());
+            }
+            Err(e) => eprintln!("could not write {}: {e}", self.shortlist.file().display()),
+        }
+    }
+
     fn move_cue(&mut self, d: i64) {
         if let Some(c) = &mut self.cue {
             *c = (*c as i64 + d).clamp(0, self.tape.len().saturating_sub(1) as i64) as usize;
         }
     }
 
-    /// Tape pane: number, title and length per track; ▸ marks the cue and
-    /// • the track playing. The artist is left out when it's the same on
+    /// Tape pane: number, title and length per track; ▸ marks the cue, •
+    /// the track playing and ◆ tracks on the shortlist. The artist is left out when it's the same on
     /// every track (an album), as on a tape's track list.
     fn tape_rows(&self, cue: usize) -> Vec<(String, String)> {
         let mmss = |s: f64| format!("{}:{:02}", (s / 60.0) as u64, (s % 60.0) as u64);
@@ -704,10 +730,11 @@ impl App {
                 let t = &titles[i];
                 let title: String = if t.chars().count() > w { t.chars().take(w - 1).chain(['…']).collect() } else { t.clone() };
                 let mark = if i == cue { '▸' } else { ' ' };
-                let now = if i == self.tape_pos { " •" } else { "" };
+                let now = if i == self.tape_pos { '•' } else { ' ' };
+                let kept = if self.shortlist.contains(&e.path) { '◆' } else { ' ' };
                 (
                     format!("{mark} {:02}", i + 1),
-                    format!("{title:<w$}  {:>5}{now}", e.secs.map(mmss).unwrap_or_default()),
+                    format!("{title:<w$}  {:>5} {now} {kept}", e.secs.map(mmss).unwrap_or_default()),
                 )
             })
             .collect()
@@ -840,6 +867,7 @@ impl App {
             "v" => self.k.meters = !self.k.meters,
             "n" => self.k.overview = !self.k.overview,
             "j" => self.k.card = !self.k.card,
+            "k" => self.keep(),
             "N" => self.k.overview_span = (self.k.overview_span + 1) % OVERVIEW_S.len(),
             // Named-key tokens for DIRGE_KEYS (never produced by typing).
             "tab" => self.k.layout = self.k.layout.next(),
@@ -1116,7 +1144,8 @@ impl App {
             let t = &p.track;
             let i = &t.info;
             let stem = std::path::Path::new(&t.name).file_stem().map_or(t.name.clone(), |s| s.to_string_lossy().into_owned());
-            self.card_title = i.display_title(&stem);
+            let title = i.display_title(&stem);
+            self.card_title = if self.kept { format!("\u{25c6}  {title}") } else { title };
             let pos = (p.audible_pos() / t.sample_rate as f64).max(0.0);
             self.card_fields = vec![
                 ("FORMAT".into(), format!("{} \u{00b7} {}", i.container, i.encoding())),
@@ -1338,6 +1367,7 @@ impl App {
                 "off".to_string()
             })),
             ("j", format!("file card     {}", on(k.card))),
+            ("k", format!("keep          {}", self.shortlist.file().file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()))),
             ("t", format!("tilt          {} dB/oct", TILT[k.tilt])),
             ("o", format!("smoothing     {}", SMOOTHING_NAME[k.smoothing])),
             ("g", format!("grid          {}", on(k.grid))),

@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 ab_glyph = "0.2"
+libc = "0.2"
 cpal = "0.15"
 pollster = "0.4"
 realfft = "3"

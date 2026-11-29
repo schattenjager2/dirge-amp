@@ -41,6 +41,7 @@ is supersampled and the look doesn't change with window size.
 | v | meter strip on/off |
 | n / N | overview waveform on/off; N cycles its span: 30 s / 1 min / 2 min |
 | j | file card on/off |
+| k | keep: add / remove the track on today's shortlist (M3U8) |
 | up / down | beam brightness |
 | z | zoom 1x / 2x / 4x (both scopes) |
 | p | persistence 15 / 35 / 100 / 300 ms |
@@ -135,6 +136,21 @@ track playing. **↑ / ↓** move the cue while the music keeps playing;
 on until the new one is decoded, then cuts over). **Esc** while holding
 cancels. A quick tap of space is still play / pause (it acts on release, once
 it's clear it was a tap).
+
+## Shortlist
+
+Press **k** while a track plays to keep it; press again to take it back off.
+Kept tracks go into an M3U8 playlist for the session, named by the date the
+app started: `~/Music/Shortlists/2026-11-28.m3u8` (set `DIRGE_SHORTLIST_DIR`
+to use another folder). The file is rewritten on every keep, so nothing is
+lost if the app closes, and a later run on the same day picks it up.
+
+Mixxx imports it directly (Playlists or Crates → right-click → Import), as do
+VLC and foobar2000: absolute paths, one `#EXTINF` line per track with its
+length and "Artist - Title".
+
+Acknowledgement stays quiet: a ◆ before the title on the file card while a
+kept track plays, and beside kept tracks in the tape pane.
 
 ## Tempo
 
@@ -307,7 +323,9 @@ error is reported in the terminal and the last working version stays on screen.
 
 - `DIRGE_STATS=1` prints fps and analysis cost every 2 s
 - `DIRGE_KEYS="w r a"` presses those keys once the file has loaded (scripted
-  testing); also accepts `tab` and `fwd` (seek +30 s)
+  testing); also accepts `tab`, `fwd` (seek +30 s), and `hold` / `up` /
+  `down` / `release` for the tape pane
 - `DIRGE_NO_SETTINGS=1` starts from defaults and never saves
 - `DIRGE_ON_TOP=1` keeps the window above others (screenshot tests)
+- `DIRGE_SHORTLIST_DIR=path` keeps shortlists there instead of ~/Music/Shortlists
 - `DIRGE_MUTE=1` plays silently (the clock still runs), useful for testing
