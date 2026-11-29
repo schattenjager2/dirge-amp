@@ -22,7 +22,7 @@ is supersampled and the look doesn't change with window size.
 
 | key | action |
 | --- | --- |
-| space | play / pause |
+| space | play / pause (tap); hold for the tape: ↑ ↓ cue, release to drop the needle, esc cancels |
 | left / right | seek 5 s (shift: 30 s) |
 | home | back to start |
 | tab | layout: both / left / right |
@@ -114,6 +114,27 @@ clock:
   played on both sides.
 
 It's hidden when the bottom margin is too small for it.
+
+## Tape
+
+Drop several files (or a folder) and they load like a tape: track 1 starts,
+and nothing about the rest is shown. Tracks play through in order and join
+without a gap when they share a sample rate (the next track is decoded ahead
+and the audio callback carries straight on into it, sample for sample). The
+tape stops at the end of the last track. Dropping again loads a new tape; a
+single file is a tape of one.
+
+Order comes from the files, not from how they were selected or dragged: disc
+and track-number tags when every file has a track number, else file names
+with numbers compared as numbers (2 before 10).
+
+To change tracks, hold **space**: the track list appears (titles and lengths;
+the artist only when it differs between tracks), ▸ on the cue and • on the
+track playing. **↑ / ↓** move the cue while the music keeps playing;
+**releasing space drops the needle** on the cued track (the current one plays
+on until the new one is decoded, then cuts over). **Esc** while holding
+cancels. A quick tap of space is still play / pause (it acts on release, once
+it's clear it was a tap).
 
 ## Tempo
 

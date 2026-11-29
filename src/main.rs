@@ -40,7 +40,8 @@ use theme::Theme;
 const HELP: &str = "\
 dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
 
-  space        play / pause          left/right   seek 5 s (shift: 30 s)
+  space        play / pause; hold for the tape (↑↓ cue, release to drop the needle, esc cancels)
+               left/right   seek 5 s (shift: 30 s)
   home         back to start         tab          layout: both / left / right
   l            left panel: goniometer / polar / phase portrait / sample histogram / cycle return map
   d            phase portrait delay 0.5 / 1 / 2 / 5 / 10 ms; histogram window 0.5 / 2 / 10 s / whole file
@@ -271,12 +272,106 @@ impl Knobs {
     }
 }
 
+/// A track decoding and being analyzed in the background, with its results
+/// as they arrive.
+struct Prep {
+    /// Position on the tape.
+    index: usize,
+    name: String,
+    track_rx: Receiver<Result<Arc<Track>, String>>,
+    loud_rx: Receiver<FileLoudness>,
+    tempo_rx: Receiver<tempo::Reading>,
+    track: Option<Arc<Track>>,
+    loud: Option<FileLoudness>,
+    tempo: Option<tempo::Reading>,
+    failed: bool,
+    /// Whether the player took it for a gapless handoff (None: not offered).
+    queued: Option<bool>,
+}
+
+impl Prep {
+    fn spawn(index: usize, path: &std::path::Path) -> Self {
+        let path = path.to_path_buf();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (tx, track_rx) = channel();
+        let (ltx, loud_rx) = channel();
+        let (ttx, tempo_rx) = channel();
+        std::thread::spawn(move || match audio::decode(&path) {
+            Ok(track) => {
+                let track = Arc::new(track);
+                let _ = tx.send(Ok(track.clone()));
+                // Tempo in its own thread, alongside the loudness pass.
+                let tt = track.clone();
+                std::thread::spawn(move || {
+                    let t = Instant::now();
+                    let r = tempo::analyze(&tempo::onsets(&tt)).map_or(tempo::Reading::None, |a| tempo::reading(&a));
+                    eprintln!("tempo analysis: {:.1} s, {}", t.elapsed().as_secs_f32(), r.text());
+                    let _ = ttx.send(r);
+                });
+                let t = Instant::now();
+                let mut loud = FileLoudness::analyze(&track);
+                loud.hist = Some([
+                    hist::Histogram::of_track(&track, hist::Scale::Linear),
+                    hist::Histogram::of_track(&track, hist::Scale::Log),
+                ]);
+                eprintln!("loudness analysis: {:.1} s", t.elapsed().as_secs_f32());
+                let _ = ltx.send(loud);
+            }
+            Err(e) => {
+                let _ = tx.send(Err(e));
+            }
+        });
+        Self { index, name, track_rx, loud_rx, tempo_rx, track: None, loud: None, tempo: None, failed: false, queued: None }
+    }
+
+    fn poll(&mut self) {
+        if self.track.is_none() && !self.failed {
+            match self.track_rx.try_recv() {
+                Ok(Ok(t)) => self.track = Some(t),
+                Ok(Err(e)) => {
+                    eprintln!("could not load {}: {e}", self.name);
+                    self.failed = true;
+                }
+                Err(_) => {}
+            }
+        }
+        if self.loud.is_none() {
+            self.loud = self.loud_rx.try_recv().ok();
+        }
+        if self.tempo.is_none() {
+            self.tempo = self.tempo_rx.try_recv().ok();
+        }
+    }
+}
+
+/// How long space must be held before the tape pane appears (shorter is a
+/// tap: play / pause).
+const HOLD: Duration = Duration::from_millis(250);
+/// Tape pane rows shown at once (it scrolls with the cue).
+const TAPE_ROWS: usize = 30;
+
 struct App {
     canvas: (u32, u32),
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     player: Option<Player>,
-    loading: Option<(String, Receiver<Result<Arc<Track>, String>>)>,
+    /// A track being loaded to replace the current one (which keeps playing
+    /// until it's ready).
+    loading: Option<Prep>,
+    /// The tape: the dropped tracks, in order, and which one is playing.
+    tape: Vec<audio::TapeEntry>,
+    tape_pos: usize,
+    tape_rx: Option<Receiver<Vec<audio::TapeEntry>>>,
+    /// Files from the drop in progress (a multi-file drop arrives as one
+    /// event per file).
+    drops: Vec<PathBuf>,
+    drop_at: Instant,
+    /// The next track on the tape, decoded ahead for a gapless handoff.
+    next: Option<Prep>,
+    /// When space went down (None: not held, or the hold was cancelled).
+    space_at: Option<Instant>,
+    /// Tape pane cursor while space is held.
+    cue: Option<usize>,
     /// Whole-file loudness analysis, computed in the background after loading.
     loudness: Option<Arc<FileLoudness>>,
     loudness_rx: Option<Receiver<FileLoudness>>,
@@ -301,7 +396,8 @@ struct App {
     /// Running hardware playback streams (from /proc/asound), polled ~1/s.
     hw: Vec<audio::HwStream>,
     hw_at: Instant,
-    pending_path: Option<PathBuf>,
+    /// Files from the command line (a tape, like a drop).
+    pending_paths: Vec<PathBuf>,
     spectrum: Spectrum,
     spec_cols: Vec<[f32; 2]>,
     scope: Scope,
@@ -329,13 +425,21 @@ struct App {
 }
 
 impl App {
-    fn new(canvas: (u32, u32), path: Option<PathBuf>) -> Self {
+    fn new(canvas: (u32, u32), paths: Vec<PathBuf>) -> Self {
         Self {
             canvas,
             window: None,
             renderer: None,
             player: None,
             loading: None,
+            tape: Vec::new(),
+            tape_pos: 0,
+            tape_rx: None,
+            drops: Vec::new(),
+            drop_at: Instant::now(),
+            next: None,
+            space_at: None,
+            cue: None,
             loudness: None,
             loudness_rx: None,
             tempo: None,
@@ -355,7 +459,7 @@ impl App {
             card_fields: Vec::new(),
             hw: Vec::new(),
             hw_at: Instant::now(),
-            pending_path: path,
+            pending_paths: paths,
             spectrum: Spectrum::new(8192, 4, render::SPEC_COLS),
             spec_cols: vec![[analysis::DB_BOTTOM; 2]; render::SPEC_COLS],
             scope: Scope::default(),
@@ -410,46 +514,20 @@ impl App {
         }
     }
 
-    fn load(&mut self, path: PathBuf) {
-        let (tx, rx) = channel();
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        eprintln!("loading {}", path.display());
-        let (ltx, lrx) = channel();
-        let (ttx, trx) = channel();
-        std::thread::spawn(move || match audio::decode(&path) {
-            Ok(track) => {
-                let track = Arc::new(track);
-                let _ = tx.send(Ok(track.clone()));
-                // Tempo in its own thread, alongside the loudness pass.
-                let tt = track.clone();
-                std::thread::spawn(move || {
-                    let t = Instant::now();
-                    let r = tempo::analyze(&tempo::onsets(&tt)).map_or(tempo::Reading::None, |a| tempo::reading(&a));
-                    eprintln!("tempo analysis: {:.1} s, {}", t.elapsed().as_secs_f32(), r.text());
-                    let _ = ttx.send(r);
-                });
-                // Then the whole-file loudness pass; playback has already started.
-                let t = Instant::now();
-                let mut loud = FileLoudness::analyze(&track);
-                loud.hist = Some([
-                    hist::Histogram::of_track(&track, hist::Scale::Linear),
-                    hist::Histogram::of_track(&track, hist::Scale::Log),
-                ]);
-                eprintln!("loudness analysis: {:.1} s", t.elapsed().as_secs_f32());
-                let _ = ltx.send(loud);
-            }
-            Err(e) => {
-                let _ = tx.send(Err(e));
-            }
-        });
-        self.loading = Some((name, rx));
-        self.loudness = None;
-        self.loudness_rx = Some(lrx);
-        self.tempo = None;
-        self.tempo_rx = Some(trx);
+    /// Load tape track `index`; the current track plays on until it's ready.
+    /// Uses the preloaded next track when that's the one.
+    fn load(&mut self, index: usize) {
+        if let Some(n) = self.next.take_if(|n| n.index == index) {
+            eprintln!("loading {} (preloaded)", n.name);
+            self.loading = Some(n);
+        } else if let Some(e) = self.tape.get(index) {
+            eprintln!("loading {}", e.path.display());
+            self.loading = Some(Prep::spawn(index, &e.path));
+        }
     }
 
     fn poll_loading(&mut self) {
+        self.poll_tape();
         self.poll_track();
         // Only after the track is in place: for short files the analysis can
         // finish in the same frame the track arrives.
@@ -469,6 +547,85 @@ impl App {
         }
     }
 
+    /// Drops become tapes; the next track is decoded ahead and handed to
+    /// the player for a gapless join; the tape moves on at a track's end.
+    fn poll_tape(&mut self) {
+        if !self.drops.is_empty() && self.drop_at.elapsed() > Duration::from_millis(150) {
+            let paths = std::mem::take(&mut self.drops);
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(audio::tape_from(&paths));
+            });
+            self.tape_rx = Some(rx);
+        }
+        if let Some(rx) = &self.tape_rx {
+            if let Ok(tape) = rx.try_recv() {
+                self.tape_rx = None;
+                if tape.is_empty() {
+                    eprintln!("nothing playable in that drop");
+                } else {
+                    eprintln!("tape: {} track(s)", tape.len());
+                    self.tape = tape;
+                    self.next = None;
+                    self.cue = None;
+                    self.load(0);
+                }
+            }
+        }
+        if self.loading.is_some() || self.player.is_none() {
+            return;
+        }
+
+        // Decode the next track once the current one's analysis is done.
+        let want = self.tape_pos + 1;
+        if want < self.tape.len() && self.next.is_none() && self.loudness.is_some() {
+            self.next = Some(Prep::spawn(want, &self.tape[want].path));
+        }
+        if let (Some(n), Some(p)) = (&mut self.next, &self.player) {
+            n.poll();
+            if let (Some(t), None) = (&n.track, n.queued) {
+                n.queued = Some(p.queue_next(t.clone()));
+            }
+        }
+
+        let advanced = self.player.as_mut().is_some_and(|p| p.poll_advance());
+        if advanced {
+            // Gapless: the player has carried on into the queued track.
+            if let Some(n) = self.next.take() {
+                eprintln!("{}: continuing (gapless)", n.name);
+                self.adopt(n);
+            }
+        } else if self.player.as_ref().is_some_and(|p| p.finished()) && want < self.tape.len() {
+            // End of a track that couldn't be joined (different sample rate,
+            // or not decoded in time): start the next one as soon as it's ready.
+            self.load(want);
+        }
+    }
+
+    /// Make `prep`'s analysis (and tape position) the current one.
+    fn adopt(&mut self, prep: Prep) {
+        self.tape_pos = prep.index;
+        self.loudness = prep.loud.map(Arc::new);
+        self.loudness_rx = self.loudness.is_none().then_some(prep.loud_rx);
+        self.tempo = prep.tempo;
+        self.tempo_rx = self.tempo.is_none().then_some(prep.tempo_rx);
+        self.reset_views();
+    }
+
+    fn reset_views(&mut self) {
+        self.spectrum.reset();
+        self.last_pos = 0.0;
+        self.last_pt = None;
+        self.clear_gonio = true;
+        self.scope.reset();
+        self.scope_sig = None;
+        self.meters.reset();
+        self.sg.invalidate();
+        self.rta.reset();
+        self.hist_roll.reset();
+        self.cycles = Cycles::default();
+    }
+
     fn run_pending_keys(&mut self) {
         for k in std::mem::take(&mut self.pending_keys) {
             self.command(&k);
@@ -476,38 +633,84 @@ impl App {
     }
 
     fn poll_track(&mut self) {
-        let Some((_, rx)) = &self.loading else { return };
-        let Ok(result) = rx.try_recv() else { return };
-        self.loading = None;
-        match result {
-            Ok(track) => {
-                eprintln!(
-                    "{}: {} Hz, {:.1} s",
-                    track.name,
-                    track.sample_rate,
-                    track.duration_secs()
-                );
-                self.player = None; // stop the old stream before opening a new one
-                match Player::new(track) {
-                    Ok(p) => {
-                        self.player = Some(p);
-                        self.spectrum.reset();
-                        self.last_pos = 0.0;
-                        self.last_pt = None;
-                        self.clear_gonio = true;
-                        self.scope.reset();
-                        self.scope_sig = None;
-                        self.meters.reset();
-                        self.sg.invalidate();
-                        self.rta.reset();
-                        self.hist_roll.reset();
-                        self.run_pending_keys();
-                    }
-                    Err(e) => eprintln!("audio output failed: {e}"),
-                }
-            }
-            Err(e) => eprintln!("could not load file: {e}"),
+        let Some(prep) = &mut self.loading else { return };
+        prep.poll();
+        if prep.failed {
+            self.loading = None;
+            return;
         }
+        let Some(track) = prep.track.clone() else { return };
+        let prep = self.loading.take().unwrap();
+        eprintln!("{}: {} Hz, {:.1} s", track.name, track.sample_rate, track.duration_secs());
+        self.player = None; // stop the old stream before opening a new one
+        // A queued track belonged to the old stream; decode ahead again.
+        self.next = None;
+        match Player::new(track) {
+            Ok(p) => {
+                self.player = Some(p);
+                self.adopt(prep);
+                self.run_pending_keys();
+            }
+            Err(e) => eprintln!("audio output failed: {e}"),
+        }
+    }
+
+    /// Space released: a tap plays / pauses; after a hold, drop the needle
+    /// on the cued track.
+    fn space_up(&mut self) {
+        let held = self.space_at.take();
+        if let Some(c) = self.cue.take() {
+            if c != self.tape_pos {
+                self.load(c);
+            }
+        } else if held.is_some() {
+            if let Some(p) = &self.player {
+                if !p.is_playing() && p.audible_pos() >= p.track.frames() as f64 - 1.0 {
+                    p.seek_to(0.0);
+                }
+                p.toggle_pause();
+            }
+        }
+    }
+
+    fn move_cue(&mut self, d: i64) {
+        if let Some(c) = &mut self.cue {
+            *c = (*c as i64 + d).clamp(0, self.tape.len().saturating_sub(1) as i64) as usize;
+        }
+    }
+
+    /// Tape pane: number, title and length per track; ▸ marks the cue and
+    /// • the track playing. The artist is left out when it's the same on
+    /// every track (an album), as on a tape's track list.
+    fn tape_rows(&self, cue: usize) -> Vec<(String, String)> {
+        let mmss = |s: f64| format!("{}:{:02}", (s / 60.0) as u64, (s % 60.0) as u64);
+        let one_artist = self.tape.windows(2).all(|w| w[0].artist == w[1].artist);
+        let titles: Vec<String> = self
+            .tape
+            .iter()
+            .map(|e| match (&e.artist, one_artist) {
+                (Some(a), false) => format!("{a} \u{2014} {}", e.title),
+                _ => e.title.clone(),
+            })
+            .collect();
+        let w = titles.iter().map(|t| t.chars().count()).max().unwrap_or(0).min(56);
+        let start = cue.saturating_sub(TAPE_ROWS / 2).min(self.tape.len().saturating_sub(TAPE_ROWS));
+        self.tape
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(TAPE_ROWS)
+            .map(|(i, e)| {
+                let t = &titles[i];
+                let title: String = if t.chars().count() > w { t.chars().take(w - 1).chain(['…']).collect() } else { t.clone() };
+                let mark = if i == cue { '▸' } else { ' ' };
+                let now = if i == self.tape_pos { " •" } else { "" };
+                (
+                    format!("{mark} {:02}", i + 1),
+                    format!("{title:<w$}  {:>5}{now}", e.secs.map(mmss).unwrap_or_default()),
+                )
+            })
+            .collect()
     }
 
     fn key(&mut self, ev: &KeyEvent, el: &ActiveEventLoop) {
@@ -517,13 +720,19 @@ impl App {
             p.seek_to(p.audible_pos() + secs * sr);
         };
         match &ev.logical_key {
-            Key::Named(NamedKey::Escape) => el.exit(),
+            Key::Named(NamedKey::Escape) => {
+                // While space is held, Esc cancels the cue instead of quitting.
+                if self.space_at.is_some() {
+                    self.space_at = None;
+                    self.cue = None;
+                } else {
+                    el.exit()
+                }
+            }
+            // Play / pause happens on release, once it's clear this was a tap.
             Key::Named(NamedKey::Space) => {
-                if let Some(p) = &self.player {
-                    if !p.is_playing() && p.audible_pos() >= p.track.frames() as f64 - 1.0 {
-                        p.seek_to(0.0);
-                    }
-                    p.toggle_pause();
+                if !ev.repeat {
+                    self.space_at = Some(Instant::now());
                 }
             }
             Key::Named(NamedKey::ArrowRight) => {
@@ -541,6 +750,8 @@ impl App {
                     p.seek_to(0.0)
                 }
             }
+            Key::Named(NamedKey::ArrowUp) if self.cue.is_some() => self.move_cue(-1),
+            Key::Named(NamedKey::ArrowDown) if self.cue.is_some() => self.move_cue(1),
             Key::Named(NamedKey::ArrowUp) => self.k.exposure *= 1.25,
             Key::Named(NamedKey::ArrowDown) => self.k.exposure /= 1.25,
             Key::Named(NamedKey::Tab) => self.k.layout = self.k.layout.next(),
@@ -552,6 +763,14 @@ impl App {
     /// Single-character controls (also used by DIRGE_KEYS for testing).
     fn command(&mut self, c: &str) {
         match c {
+            // Tape hold, for DIRGE_KEYS testing: hold / up / down / release.
+            "hold" => {
+                self.space_at = Some(Instant::now());
+                self.cue = (!self.tape.is_empty()).then_some(self.tape_pos);
+            }
+            "up" => self.move_cue(-1),
+            "down" => self.move_cue(1),
+            "release" => self.space_up(),
             "f" => {
                 if let Some(w) = &self.window {
                     let fs = w.fullscreen().is_some();
@@ -769,6 +988,11 @@ impl App {
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
         self.poll_loading();
+        if let (Some(t), None) = (self.space_at, self.cue) {
+            if now.duration_since(t) >= HOLD && !self.tape.is_empty() {
+                self.cue = Some(self.tape_pos);
+            }
+        }
 
         if now.duration_since(self.last_reload_check) > Duration::from_millis(300) {
             self.last_reload_check = now;
@@ -1037,7 +1261,7 @@ impl App {
         let k = &self.k;
         let on = |b: bool| if b { "on" } else { "off" };
         [
-            ("space", "play / pause".to_string()),
+            ("space", "play / pause  (hold: tape; ↑↓ cue, release to drop)".to_string()),
             ("← →", "seek 5 s  (shift: 30 s)".into()),
             ("home", "back to start".into()),
             ("tab", format!("layout        {}", match k.layout {
@@ -1129,7 +1353,11 @@ impl App {
     }
 
     fn sync_help(&mut self) {
-        let want = if self.k.help { self.help_rows() } else { Vec::new() };
+        let want = match self.cue {
+            Some(c) => self.tape_rows(c),
+            None if self.k.help => self.help_rows(),
+            None => Vec::new(),
+        };
         if want == self.help_shown {
             return;
         }
@@ -1144,8 +1372,8 @@ impl App {
     fn update_title(&self) {
         let Some(w) = &self.window else { return };
         let mmss = |s: f64| format!("{}:{:02}", (s / 60.0) as u64, (s % 60.0) as u64);
-        let title = if let Some((name, _)) = &self.loading {
-            format!("dirge-viz · loading {name}…")
+        let title = if let Some(prep) = &self.loading {
+            format!("dirge-viz · loading {}…", prep.name)
         } else if let Some(p) = &self.player {
             let sr = p.track.sample_rate as f64;
             format!(
@@ -1224,13 +1452,11 @@ impl ApplicationHandler for App {
         // there's no file.
         if let Ok(keys) = std::env::var("DIRGE_KEYS") {
             self.pending_keys = keys.split_whitespace().map(String::from).collect();
-            if self.pending_path.is_none() {
+            if self.pending_paths.is_empty() {
                 self.run_pending_keys();
             }
         }
-        if let Some(p) = self.pending_path.take() {
-            self.load(p);
-        }
+        self.drops.append(&mut self.pending_paths);
         self.update_title();
     }
 
@@ -1242,7 +1468,20 @@ impl ApplicationHandler for App {
                     r.resize(s.width, s.height);
                 }
             }
-            WindowEvent::DroppedFile(path) => self.load(path),
+            WindowEvent::DroppedFile(path) => {
+                self.drops.push(path);
+                self.drop_at = Instant::now();
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Released && event.logical_key == Key::Named(NamedKey::Space) =>
+            {
+                self.space_up()
+            }
+            // Losing focus mid-hold would strand the cue; drop it.
+            WindowEvent::Focused(false) => {
+                self.space_at = None;
+                self.cue = None;
+            }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.key(&event, el)
@@ -1296,7 +1535,7 @@ fn tempo_report(path: &std::path::Path) {
 
 fn main() {
     let mut canvas = (3840, 2160);
-    let mut path = None;
+    let mut paths = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -1319,15 +1558,15 @@ fn main() {
                 return;
             }
             "-h" | "--help" => {
-                print!("{HELP}\nusage: dirge-viz [--canvas WxH] [FILE]\n");
+                print!("{HELP}\nusage: dirge-viz [--canvas WxH] [FILE|FOLDER...]\n");
                 return;
             }
-            _ => path = Some(PathBuf::from(a)),
+            _ => paths.push(PathBuf::from(a)),
         }
     }
     eprint!("{HELP}");
     let el = EventLoop::new().expect("event loop");
     el.set_control_flow(ControlFlow::Poll);
-    let mut app = App::new(canvas, path);
+    let mut app = App::new(canvas, paths);
     el.run_app(&mut app).expect("run");
 }

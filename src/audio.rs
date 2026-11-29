@@ -4,7 +4,7 @@
 //! callback reads straight from that buffer and publishes where it is; the
 //! renderer uses that to know exactly which samples are reaching the speakers.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -217,6 +217,137 @@ pub fn decode(path: &Path) -> Result<Track, String> {
     Ok(Track { name, sample_rate, samples: out, info })
 }
 
+/// One track on a tape: what the shift-free "tape pane" lists.
+#[derive(Clone, Debug)]
+pub struct TapeEntry {
+    pub path: PathBuf,
+    /// Title from tags, else the file name without extension.
+    pub title: String,
+    pub artist: Option<String>,
+    pub secs: Option<f64>,
+    disc: Option<u32>,
+    number: Option<u32>,
+}
+
+const AUDIO_EXTS: [&str; 4] = ["wav", "wave", "flac", "mp3"];
+
+/// Leading number of a tag like "3", "03" or "3/12".
+fn tag_number(v: &str) -> Option<u32> {
+    let d: String = v.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
+    d.parse().ok()
+}
+
+/// Read a file's tags and length without decoding it. `None` if it isn't
+/// audio symphonia can open.
+pub fn probe_entry(path: &Path) -> Option<TapeEntry> {
+    let ext = path.extension()?.to_str()?.to_lowercase();
+    if !AUDIO_EXTS.contains(&ext.as_str()) {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension(&ext);
+    let mut probed = symphonia::default::get_probe()
+        .format(&hint, mss, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
+        .ok()?;
+    let mut tags: Vec<symphonia::core::meta::Tag> = Vec::new();
+    if let Some(rev) = probed.metadata.get().as_ref().and_then(|m| m.current().cloned()) {
+        tags.extend(rev.tags().iter().cloned());
+    }
+    let mut format = probed.format;
+    if let Some(rev) = format.metadata().current() {
+        tags.extend(rev.tags().iter().cloned());
+    }
+    let params = &format.default_track()?.codec_params;
+    let secs = match (params.n_frames, params.sample_rate) {
+        (Some(n), Some(sr)) if sr > 0 => Some(n as f64 / sr as f64),
+        _ => None,
+    };
+    let (mut info, mut disc, mut number) = (FileInfo::default(), None, None);
+    for t in &tags {
+        use symphonia::core::meta::StandardTagKey as K;
+        let v: String = t.value.to_string().chars().filter(|c| !c.is_control()).collect();
+        let v = v.trim().to_string();
+        if v.is_empty() {
+            continue;
+        }
+        match t.std_key {
+            Some(K::TrackTitle) => info.title = Some(v),
+            Some(K::Artist) => info.artist = Some(v),
+            Some(K::TrackNumber) => number = tag_number(&v),
+            Some(K::DiscNumber) => disc = tag_number(&v),
+            _ => {}
+        }
+    }
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let title = if info.title.is_some() { info.title.clone().unwrap() } else { stem };
+    Some(TapeEntry { path: path.to_path_buf(), title, artist: info.artist, secs, disc, number })
+}
+
+/// Compare strings with runs of digits compared as numbers ("2" < "10").
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (a.peek().copied(), b.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, _) => return std::cmp::Ordering::Less,
+            (_, None) => return std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let run = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut s = String::new();
+                    while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
+                        s.push(c);
+                        it.next();
+                    }
+                    s
+                };
+                let (ra, rb) = (run(&mut a), run(&mut b));
+                let (ta, tb) = (ra.trim_start_matches('0'), rb.trim_start_matches('0'));
+                let o = ta.len().cmp(&tb.len()).then(ta.cmp(tb)).then(ra.len().cmp(&rb.len()));
+                if o.is_ne() {
+                    return o;
+                }
+            }
+            (Some(x), Some(y)) => {
+                let o = x.to_lowercase().cmp(y.to_lowercase());
+                if o.is_ne() {
+                    return o;
+                }
+                a.next();
+                b.next();
+            }
+        }
+    }
+}
+
+/// A tape from dropped paths: folders contribute their audio files (not
+/// recursively). Ordered by disc and track-number tags when every file has
+/// a track number, else by file name with numbers compared as numbers. The
+/// order things were selected or dragged in plays no part.
+pub fn tape_from(paths: &[PathBuf]) -> Vec<TapeEntry> {
+    let mut files = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(p) {
+                files.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_file()));
+            }
+        } else {
+            files.push(p.clone());
+        }
+    }
+    let mut tape: Vec<TapeEntry> = files.iter().filter_map(|p| probe_entry(p)).collect();
+    let name = |e: &TapeEntry| e.path.to_string_lossy().into_owned();
+    if !tape.is_empty() && tape.iter().all(|e| e.number.is_some()) {
+        tape.sort_by(|a, b| {
+            (a.disc.unwrap_or(1), a.number).cmp(&(b.disc.unwrap_or(1), b.number)).then_with(|| natural_cmp(&name(a), &name(b)))
+        });
+    } else {
+        tape.sort_by(|a, b| natural_cmp(&name(a), &name(b)));
+    }
+    tape
+}
+
 /// Snapshot published by the audio callback each time it runs.
 #[derive(Clone, Copy)]
 struct ClockSnap {
@@ -227,6 +358,9 @@ struct ClockSnap {
     /// Seconds between the callback and those samples reaching the DAC.
     latency: f64,
     playing: bool,
+    /// Which track `pos` is in: bumped each time the callback moves on to a
+    /// queued track.
+    generation: u64,
 }
 
 struct Shared {
@@ -234,12 +368,20 @@ struct Shared {
     /// Pending seek target as f64 bits; u64::MAX means none.
     seek: AtomicU64,
     clock: Mutex<ClockSnap>,
+    /// Track to continue into, sample-for-sample, when the current one ends
+    /// (same sample rate only).
+    next: Mutex<Option<Arc<Track>>>,
+    /// The track the callback is playing now, with its generation.
+    current: Mutex<(u64, Arc<Track>)>,
 }
 
 pub struct Player {
+    /// The track being heard (it changes over to a queued track only once
+    /// that track's first sample reaches the speakers).
     pub track: Arc<Track>,
     /// True when the device refused the file's rate and we resample.
     pub resampled: bool,
+    generation: u64,
     shared: Arc<Shared>,
     _stream: cpal::Stream,
 }
@@ -259,7 +401,9 @@ impl Player {
         let shared = Arc::new(Shared {
             playing: AtomicBool::new(true),
             seek: AtomicU64::new(u64::MAX),
-            clock: Mutex::new(ClockSnap { pos: 0.0, at: Instant::now(), latency: 0.0, playing: false }),
+            clock: Mutex::new(ClockSnap { pos: 0.0, at: Instant::now(), latency: 0.0, playing: false, generation: 0 }),
+            next: Mutex::new(None),
+            current: Mutex::new((0, track.clone())),
         });
 
         let (stream, device_rate) = match build(&device, &want, track.clone(), shared.clone()) {
@@ -283,7 +427,46 @@ impl Player {
             eprintln!("output: {device_rate} Hz (resampled)");
         }
         let resampled = device_rate != track.sample_rate;
-        Ok(Self { track, resampled, shared, _stream: stream })
+        Ok(Self { track, resampled, generation: 0, shared, _stream: stream })
+    }
+
+    /// Continue into `next` without a gap when the current track ends. Only
+    /// for a track at the same sample rate (the stream runs at one rate);
+    /// returns false otherwise.
+    pub fn queue_next(&self, next: Arc<Track>) -> bool {
+        if next.sample_rate != self.track.sample_rate {
+            return false;
+        }
+        *self.shared.next.lock().unwrap() = Some(next);
+        true
+    }
+
+    /// True once the queued track has started reaching the speakers; `track`
+    /// is then that track. Call once per frame.
+    pub fn poll_advance(&mut self) -> bool {
+        let snap = *self.shared.clock.lock().unwrap();
+        if snap.generation == self.generation {
+            return false;
+        }
+        let (generation, track) = self.shared.current.lock().unwrap().clone();
+        let heard = snap.pos + (self.elapsed(&snap) - snap.latency) * track.sample_rate as f64;
+        if generation != snap.generation || heard < 0.0 {
+            return false;
+        }
+        self.track = track;
+        self.generation = generation;
+        true
+    }
+
+    /// True when the current track has played to its end with nothing queued.
+    pub fn finished(&self) -> bool {
+        !self.is_playing()
+            && self.shared.clock.lock().unwrap().generation == self.generation
+            && self.audible_pos() >= self.track.frames() as f64 - 1.0
+    }
+
+    fn elapsed(&self, snap: &ClockSnap) -> f64 {
+        if snap.playing { Instant::now().duration_since(snap.at).as_secs_f64() } else { 0.0 }
     }
 
     pub fn toggle_pause(&self) {
@@ -303,9 +486,12 @@ impl Player {
     pub fn audible_pos(&self) -> f64 {
         let snap = *self.shared.clock.lock().unwrap();
         let sr = self.track.sample_rate as f64;
-        let now = Instant::now();
-        let elapsed = if snap.playing { now.duration_since(snap.at).as_secs_f64() } else { 0.0 };
-        let p = snap.pos + (elapsed - snap.latency) * sr;
+        let mut p = snap.pos + (self.elapsed(&snap) - snap.latency) * sr;
+        if snap.generation != self.generation {
+            // The callback has moved on to the queued track, but its first
+            // samples haven't reached the speakers yet: still the old tail.
+            p += self.track.frames() as f64;
+        }
         p.clamp(0.0, self.track.frames() as f64)
     }
 }
@@ -326,7 +512,9 @@ fn build(
     let mut pos: f64 = 0.0;
     // DIRGE_MUTE=1: output silence but keep the clock running (for testing).
     let mute = std::env::var_os("DIRGE_MUTE").is_some_and(|v| v != "0");
-    let total = track.frames() as f64;
+    let mut track = track;
+    let mut total = track.frames() as f64;
+    let mut generation: u64 = 0;
 
     device
         .build_output_stream(
@@ -344,7 +532,7 @@ fn build(
                     .map(|d| d.as_secs_f64())
                     .unwrap_or(0.0);
                 if let Ok(mut c) = shared.clock.try_lock() {
-                    *c = ClockSnap { pos, at: Instant::now(), latency, playing };
+                    *c = ClockSnap { pos, at: Instant::now(), latency, playing, generation };
                 }
 
                 for frame in data.chunks_exact_mut(channels) {
@@ -356,6 +544,16 @@ fn build(
                             _ => track.frame(i as i64),
                         };
                         pos += step;
+                        if pos >= total {
+                            // Gapless: carry straight on into the queued track.
+                            if let Some(n) = shared.next.try_lock().ok().and_then(|mut n| n.take()) {
+                                pos -= total;
+                                track = n;
+                                total = track.frames() as f64;
+                                generation += 1;
+                                *shared.current.lock().unwrap() = (generation, track.clone());
+                            }
+                        }
                         s
                     } else {
                         (0.0, 0.0)
@@ -491,6 +689,15 @@ pub fn running_hw_streams() -> Vec<HwStream> {
 
 #[cfg(test)]
 mod tests {
+    use super::natural_cmp;
+
+    #[test]
+    fn natural_order() {
+        let mut v = vec!["10 b.wav", "2 a.wav", "01 c.wav", "1 d.wav", "Track 11", "track 9"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, ["1 d.wav", "01 c.wav", "2 a.wav", "10 b.wav", "track 9", "Track 11"]);
+    }
+
     use super::*;
 
     /// Resampling a 1 kHz sine from 44.1 to 48 kHz: the output matches the
