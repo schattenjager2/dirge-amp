@@ -69,7 +69,7 @@ noise, flicker, chromatic aberration).
 | P7 | two-layer radar phosphor | fast blue-white flash plus slow yellow-green afterglow (4x the persistence time): hue shows the signal's age |
 | Stereo Pair | channel color coding, RCA convention | right red, left blue; goniometer beam hue follows stereo position; mid/side lanes: mid neutral, side between |
 | Sodium | amber gas discharge | narrow-band amber that deepens rather than whitening |
-| Plotter | pen plotter on engineering paper | ink absorbs light (Beer-Lambert): slow pen movement pools darker, crossings darken; peak hold in red pen |
+| Plotter | pen plotter on slate-grey chart paper (the light theme, kept well below white to avoid glare) | ink absorbs light (Beer-Lambert): slow pen movement pools darker, crossings darken; peak hold in red pen |
 
 ## Meter strip
 

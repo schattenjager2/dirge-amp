@@ -20,7 +20,7 @@ pub enum Theme {
     StereoPair,
     /// Amber gas discharge: narrow-band, deepens rather than whitening.
     Sodium,
-    /// Pen plotter on engineering paper: ink absorbs instead of emitting, so
+    /// Pen plotter on slate-grey chart paper: ink absorbs instead of emitting, so
     /// overlapping strokes darken. Peak hold is drawn with a red pen.
     Plotter,
 }
@@ -180,13 +180,15 @@ impl Theme {
                 }
             }
             Theme::Plotter => {
-                // Transmittances: blue-black drafting ink, pale green printed
+                // Transmittances: blue-black drafting ink, deep teal printed
                 // grid, red pen for peak hold and negative correlation.
                 let ink = [0.10, 0.13, 0.22];
                 Spec {
-                    bg: [0.70, 0.66, 0.58],
-                    panel: [0.88, 0.84, 0.75],
-                    grid: [0.22, 0.55, 0.52],
+                    // Slate-grey paper (~70% sRGB on the panels), kept well
+                    // below white so the light theme doesn't glare.
+                    bg: [0.300, 0.328, 0.361],
+                    panel: [0.402, 0.434, 0.467],
+                    grid: [0.05, 0.22, 0.24],
                     trace: ink,
                     hot: ink,
                     hot_start: 1.0,
