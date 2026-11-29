@@ -46,6 +46,9 @@ pub struct Onsets {
     /// Envelope samples per second.
     pub rate: f64,
     pub env: Vec<f64>,
+    /// The kick and body bands alone: where the beat lands (kick, snare),
+    /// for the grid's phase. Off-beat hats would otherwise outvote them.
+    pub low: Vec<f64>,
 }
 
 /// Stage 1: onset envelope.
@@ -107,7 +110,8 @@ pub fn onsets(track: &Track) -> Onsets {
     let rate = sr / hop as f64;
     let half = (0.5 * rate) as usize;
     let mut env = vec![0f64; count];
-    for f in &flux {
+    let mut low = vec![0f64; count];
+    for (band, f) in flux.iter().enumerate() {
         let mut pre = vec![0f64; count + 1];
         for i in 0..count {
             pre[i + 1] = pre[i] + f[i] as f64;
@@ -121,9 +125,12 @@ pub fn onsets(track: &Track) -> Onsets {
         let rms = (x.iter().map(|v| v * v).sum::<f64>() / count.max(1) as f64).sqrt();
         if rms > 1e-9 {
             env.iter_mut().zip(&x).for_each(|(e, v)| *e += v / rms);
+            if band < 2 {
+                low.iter_mut().zip(&x).for_each(|(e, v)| *e += v / rms);
+            }
         }
     }
-    Onsets { rate, env }
+    Onsets { rate, env, low }
 }
 
 /// Whitened magnitude spectrum of the whole onset envelope: |O(f)| over its
@@ -521,6 +528,89 @@ impl Reading {
     }
 }
 
+/// The measured beat grid as a tempo map: beat count as a function of time,
+/// piecewise linear through (time s, beat) knots and extended past the ends
+/// at the first / last segment's tempo. Beats are at the displayed tempo
+/// (the reading's octave), with integer counts on the beats.
+#[derive(Clone, Debug)]
+pub struct BeatMap {
+    knots: Vec<(f64, f64)>,
+}
+
+impl BeatMap {
+    pub fn beat_at(&self, t: f64) -> f64 {
+        let k = &self.knots;
+        let i = k.partition_point(|&(kt, _)| kt <= t).clamp(1, k.len() - 1);
+        let ((t0, b0), (t1, b1)) = (k[i - 1], k[i]);
+        b0 + (t - t0) * (b1 - b0) / (t1 - t0)
+    }
+}
+
+/// Where the beats of a grid with `period` (s) fall in a stretch of the
+/// envelope starting at `offset` s: the envelope folded at the period, its
+/// peak bin refined. Returns the time of a beat, in [0, period).
+fn grid_phase(env: &[f64], rate: f64, period: f64, offset: f64) -> f64 {
+    const BINS: usize = 96;
+    let (mut sum, mut cnt) = ([0f64; BINS], [0f64; BINS]);
+    for (i, v) in env.iter().enumerate() {
+        let t = offset + i as f64 / rate;
+        let b = (((t / period).rem_euclid(1.0)) * BINS as f64) as usize % BINS;
+        sum[b] += v;
+        cnt[b] += 1.0;
+    }
+    let prof: Vec<f64> = (0..BINS).map(|b| if cnt[b] > 0.0 { sum[b] / cnt[b] } else { 0.0 }).collect();
+    let sm: Vec<f64> =
+        (0..BINS).map(|b| prof[(b + BINS - 1) % BINS] + 2.0 * prof[b] + prof[(b + 1) % BINS]).collect();
+    let k = (0..BINS).max_by(|&a, &b| sm[a].total_cmp(&sm[b])).unwrap();
+    let (y0, y1, y2) = (sm[(k + BINS - 1) % BINS], sm[k], sm[(k + 1) % BINS]);
+    let d = y0 - 2.0 * y1 + y2;
+    let off = if d < 0.0 { (0.5 * (y0 - y2) / d).clamp(-0.5, 0.5) } else { 0.0 };
+    // Bin centers; flux marks a rise between frames, half a hop early.
+    (((k as f64 + 0.5 + off) / BINS as f64) * period + 0.5 / rate).rem_euclid(period)
+}
+
+/// The beat grid behind a reading, for the metronome. One grid across the
+/// file when it holds; otherwise linked from each pulsed window's own tempo
+/// and phase, so it follows a drifting band. None when there's no reading.
+pub fn beat_map(o: &Onsets, a: &Analysis, r: &Reading) -> Option<BeatMap> {
+    let bpm = match *r {
+        Reading::None => return None,
+        Reading::Steady { bpm, .. } | Reading::Varies { bpm } => bpm,
+    };
+    let k = bpm / a.bpm; // octave from the pulse to the display
+    if a.coherent {
+        let period = 60.0 / bpm;
+        let t0 = grid_phase(&o.low, o.rate, period, 0.0);
+        return Some(BeatMap { knots: vec![(t0, 0.0), (t0 + period, 1.0)] });
+    }
+    let wlen = (LOCAL_LEN * o.rate) as usize;
+    let mut knots: Vec<(f64, f64)> = Vec::new();
+    let mut prev_period = 0.0;
+    for l in a.local.iter().filter(|l| l.clarity >= LOCAL_PULSE) {
+        let period = 60.0 / (l.bpm * k);
+        let s = ((l.t * o.rate) as usize).saturating_sub(wlen / 2);
+        let e = (s + wlen).min(o.env.len());
+        let ph = grid_phase(&o.low[s..e], o.rate, period, s as f64 / o.rate);
+        // The beat nearest the window's center.
+        let b = ph + ((l.t - ph) / period).round() * period;
+        match knots.last() {
+            None => knots.push((b, 0.0)),
+            Some(&(tb, kb)) => {
+                let n = ((b - tb) / (0.5 * (period + prev_period))).round();
+                if n >= 1.0 {
+                    knots.push((b, kb + n));
+                }
+            }
+        }
+        prev_period = period;
+    }
+    match knots.len() {
+        0 => None,
+        1 => Some(BeatMap { knots: vec![knots[0], (knots[0].0 + prev_period, knots[0].1 + 1.0)] }),
+        _ => Some(BeatMap { knots }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,6 +692,23 @@ mod tests {
         let t = Track { name: "j".into(), sample_rate: 44100, samples, info: Default::default() };
         let a = run(&t);
         assert!((octave_near(&a, 130.0) - 130.0).abs() < 0.02, "{} ±{} coherent {}", a.bpm, a.se, a.coherent);
+    }
+
+    /// The beat map puts beats on the kicks (within 10 ms).
+    #[test]
+    fn beat_map_is_on_the_kicks() {
+        let t = beat_track(|_| 124.0, 120.0, 44100, 0.0);
+        let o = onsets(&t);
+        let a = analyze(&o).unwrap();
+        let r = reading(&a);
+        let m = beat_map(&o, &a, &r).expect("beat map");
+        let period = 60.0 / 124.0;
+        for k in [10.0, 100.0, 200.0] {
+            let kick = k * period;
+            let b = m.beat_at(kick);
+            let err = (b - b.round()) * period;
+            assert!(err.abs() < 0.010, "beat {k}: {:.1} ms off", err * 1000.0);
+        }
     }
 
     #[test]

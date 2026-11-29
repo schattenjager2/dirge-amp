@@ -42,6 +42,7 @@ is supersampled and the look doesn't change with window size.
 | v | meter strip on/off |
 | n / N | overview: dot matrix / frequency bands / off; N cycles its span: 30 s / 1 min / 2 min |
 | j | file card on/off |
+| x | metronome on/off: a ball meeting a wall on every beat of the measured grid |
 | k | keep: add / remove the track on today's shortlist (M3U8) |
 | up / down | beam brightness |
 | z | zoom 1x / 2x / 4x (both scopes) |
@@ -227,6 +228,26 @@ How it's measured (`src/tempo.rs`):
 4. **Convention**: the pulse is moved by octaves into 89-178 BPM, so dub reads
    140, DnB 172, house 124. Hip-hop at 85-88 reads double; a deliberate trade
    for club music.
+
+### Metronome
+
+The tempo measurement made visible, so it can be checked by eye. A small
+dot-matrix panel in the bottom-left margin (like a pinball score display): a
+ball travels wall to wall in exactly one measured beat, so it meets a wall on
+every beat of the grid behind the TEMPO reading, and the wall flashes. If the
+reading is right, the ball hits the walls on the kicks for the whole track; if
+it were wrong, you'd see it drift off within a few bars. **x** toggles it.
+
+- **Steady reading, one grid across the file**: the grid's phase comes from
+  folding the kick and body bands' onsets at the beat period (off-beat hats
+  would otherwise pull it half a beat out). The ball keeps strict time.
+- **"≈ · varies", or a steady tempo whose grid shifts (edits)**: each pulsed
+  10 s window's own tempo and phase are linked into a tempo map, so the ball
+  follows the band as it drifts.
+- **"—"**: the ball lies still in the middle. Nothing to keep time to.
+- It runs off the track position, so it follows a hand on the record too,
+  backwards included. Beats are where the reading's octave puts them (dub at
+  140, not 70); one beat per swing, no claim about bars or downbeats.
 
 `dirge-viz --tempo FILE...` prints the measurements behind the reading for
 each file and exits (pulse, precision, coverage, local spread, 3:2 score).

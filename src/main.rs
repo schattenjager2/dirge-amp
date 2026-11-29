@@ -60,6 +60,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   n / N        overview: dot matrix / frequency bands / off; N: span 30 s / 1 min / 2 min
   mouse        hold the overview strip: hand on the record (drag to scratch / scrub, let go to spin back up)
   j            file card on/off (format, rate, channels, output, tempo, time)
+  x            metronome: a ball meeting a wall on every beat of the measured grid (on/off)
   k            keep: add / remove the track on today's shortlist (~/Music/Shortlists/DATE.m3u8)
   up/down      beam brightness       z            zoom 1x / 2x / 4x (both scopes)
   p            persistence           t            spectrum tilt 0 / 3 / 4.5 dB/oct
@@ -169,6 +170,7 @@ struct Knobs {
     overview_span: usize,
     /// The file card in the bottom-right margin.
     card: bool,
+    metronome: bool,
     /// Bars (RTA): band resolution and time weighting.
     bars_res: Resolution,
     bars_response: Response,
@@ -225,6 +227,7 @@ impl Knobs {
             format!("overview {}", self.overview.key()),
             format!("overview_span_s {}", OVERVIEW_S[self.overview_span]),
             format!("card {}", on(self.card)),
+            format!("metronome {}", on(self.metronome)),
             format!("bars_bands {:?}", self.bars_res),
             format!("bars_response {:?}", self.bars_response),
             format!(
@@ -294,6 +297,7 @@ impl Knobs {
             "meters" => self.meters = flag(v),
             "overview" => self.overview = OverviewMode::parse(v),
             "card" => self.card = flag(v),
+            "metronome" => self.metronome = flag(v),
             "hist_window" => {
                 self.hist_window = if v == "file" {
                     HIST_WINDOW_S.len()
@@ -319,10 +323,10 @@ struct Prep {
     name: String,
     track_rx: Receiver<Result<Arc<Track>, String>>,
     loud_rx: Receiver<FileLoudness>,
-    tempo_rx: Receiver<tempo::Reading>,
+    tempo_rx: Receiver<TempoResult>,
     track: Option<Arc<Track>>,
     loud: Option<FileLoudness>,
-    tempo: Option<tempo::Reading>,
+    tempo: Option<TempoResult>,
     failed: bool,
     /// Whether the player took it for a gapless handoff (None: not offered).
     queued: Option<bool>,
@@ -343,9 +347,17 @@ impl Prep {
                 let tt = track.clone();
                 std::thread::spawn(move || {
                     let t = Instant::now();
-                    let r = tempo::analyze(&tempo::onsets(&tt)).map_or(tempo::Reading::None, |a| tempo::reading(&a));
-                    eprintln!("tempo analysis: {:.1} s, {}", t.elapsed().as_secs_f32(), r.text());
-                    let _ = ttx.send(r);
+                    let o = tempo::onsets(&tt);
+                    let result = match tempo::analyze(&o) {
+                        Some(a) => {
+                            let r = tempo::reading(&a);
+                            let m = tempo::beat_map(&o, &a, &r);
+                            (r, m)
+                        }
+                        None => (tempo::Reading::None, None),
+                    };
+                    eprintln!("tempo analysis: {:.1} s, {}", t.elapsed().as_secs_f32(), result.0.text());
+                    let _ = ttx.send(result);
                 });
                 let t = Instant::now();
                 let mut loud = FileLoudness::analyze(&track);
@@ -381,6 +393,76 @@ impl Prep {
         if self.tempo.is_none() {
             self.tempo = self.tempo_rx.try_recv().ok();
         }
+    }
+}
+
+/// A file's tempo reading and the beat grid behind it.
+type TempoResult = (tempo::Reading, Option<tempo::BeatMap>);
+
+/// Metronome display: dot columns across a small dot-matrix panel.
+const METRO_COLS: usize = 41;
+/// How long the ball's trail and a wall's flash take to fade (s).
+const METRO_TRAIL_S: f32 = 0.10;
+const METRO_FLASH_S: f32 = 0.16;
+
+/// The metronome ball: it travels wall to wall in exactly one measured
+/// beat, so it meets a wall on every beat of the grid behind the TEMPO
+/// reading (and with it the file's kicks, if the reading is right). It lies
+/// still in the middle when there's no reading.
+#[derive(Default)]
+struct Metro {
+    /// Per column: (trail brightness, wall flash, resting, has data).
+    cols: Vec<[f32; 4]>,
+    /// Beat count last frame.
+    last: Option<f64>,
+}
+
+impl Metro {
+    /// Ball position (0 = left wall, 1 = right wall) at beat count `b`:
+    /// left on even beats, right on odd ones, constant speed between.
+    fn x(b: f64) -> f64 {
+        let k = b.floor();
+        let f = b - k;
+        if (k as i64).rem_euclid(2) == 0 { f } else { 1.0 - f }
+    }
+
+    fn update(&mut self, beat: Option<f64>, dt: f32) {
+        let n = METRO_COLS;
+        if self.cols.len() != n {
+            self.cols = vec![[0.0, 0.0, 0.0, 1.0]; n];
+        }
+        let (trail, flash) = ((-dt / METRO_TRAIL_S).exp(), (-dt / METRO_FLASH_S).exp());
+        for c in &mut self.cols {
+            c[0] *= trail;
+            c[1] *= flash;
+            c[2] = 0.0;
+        }
+        let Some(b) = beat else {
+            self.cols[n / 2][2] = 1.0;
+            self.last = None;
+            return;
+        };
+        let col = |b: f64| (Self::x(b) * (n - 1) as f64).round() as usize;
+        match self.last.filter(|l| (b - l).abs() < 2.0) {
+            Some(l) => {
+                // Sweep the path since last frame so a fast ball leaves an
+                // unbroken trail; flash each wall it reached.
+                let steps = (((b - l).abs() * n as f64 * 2.0).ceil() as usize).max(1);
+                for i in 0..=steps {
+                    let c = col(l + (b - l) * i as f64 / steps as f64);
+                    self.cols[c][0] = 1.0;
+                }
+                let (lo, hi) = (l.min(b), l.max(b));
+                let mut k = lo.floor() + 1.0;
+                while k <= hi {
+                    let w = if (k as i64).rem_euclid(2) == 0 { 0 } else { n - 1 };
+                    self.cols[w][1] = 1.0;
+                    k += 1.0;
+                }
+            }
+            None => self.cols[col(b)][0] = 1.0,
+        }
+        self.last = Some(b);
     }
 }
 
@@ -458,8 +540,10 @@ struct App {
     loudness: Option<Arc<FileLoudness>>,
     loudness_rx: Option<Receiver<FileLoudness>>,
     /// Whole-file tempo reading, computed in the background after loading.
-    tempo: Option<tempo::Reading>,
-    tempo_rx: Option<Receiver<tempo::Reading>>,
+    tempo: Option<TempoResult>,
+    tempo_rx: Option<Receiver<TempoResult>>,
+    /// The metronome: a ball swinging wall to wall on the measured beat grid.
+    metro: Metro,
     meters: Meters,
     sg: Spectrogram,
     rta: Rta,
@@ -532,6 +616,7 @@ impl App {
             loudness_rx: None,
             tempo: None,
             tempo_rx: None,
+            metro: Metro::default(),
             meters: Meters::new(),
             sg: Spectrogram::new(),
             rta: Rta::new(),
@@ -592,6 +677,7 @@ impl App {
                 overview: OverviewMode::Dots,
                 overview_span: 1,
                 card: true,
+                metronome: true,
                 bars_res: Resolution::Third,
                 bars_response: Response::Fast,
                 hist_window: 1,
@@ -1034,6 +1120,7 @@ impl App {
             "n" => self.k.overview = self.k.overview.next(),
             "j" => self.k.card = !self.k.card,
             "k" => self.keep(),
+            "x" => self.k.metronome = !self.k.metronome,
             "N" => self.k.overview_span = (self.k.overview_span + 1) % OVERVIEW_S.len(),
             // Named-key tokens for DIRGE_KEYS (never produced by typing).
             "tab" => self.k.layout = self.k.layout.next(),
@@ -1219,6 +1306,7 @@ impl App {
         let mut sg_pos: Option<(f64, f64)> = None;
         let mut ov_frac: Option<f32> = None;
         let mut ov_bands = false;
+        let mut metro_on = false;
         let mut bars_on = false;
         let mut hist_on = false;
         let mut corr = 0.0;
@@ -1271,6 +1359,11 @@ impl App {
                 }
                 ov_frac = Some((t / dt - k_now) as f32);
                 ov_bands = bands;
+            }
+            if self.k.metronome {
+                let beat = self.tempo.as_ref().and_then(|t| t.1.as_ref()).map(|m| m.beat_at(pos / sr));
+                self.metro.update(beat, dt);
+                metro_on = true;
             }
             if self.k.right == RightPanel::Spectrogram && self.k.layout != LayoutMode::Gonio {
                 self.sg.update(&track, pos, SPAN_S[self.k.span], TILT[self.k.tilt]);
@@ -1345,7 +1438,7 @@ impl App {
                 ("RATE".into(), card::rate(t.sample_rate)),
                 ("CHANNELS".into(), i.channel_name()),
                 ("OUTPUT".into(), card::output(&self.hw, t.sample_rate, p.resampled)),
-                ("TEMPO".into(), self.tempo.as_ref().map_or("\u{00b7}\u{00b7}\u{00b7}".into(), |r| r.text())),
+                ("TEMPO".into(), self.tempo.as_ref().map_or("\u{00b7}\u{00b7}\u{00b7}".into(), |r| r.0.text())),
                 ("TIME".into(), card::counter(pos, t.duration_secs())),
             ];
         }
@@ -1377,6 +1470,7 @@ impl App {
             mid_side: self.k.lanes == Lanes::MidSide,
             theme: self.k.theme,
             overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, frac, bands: ov_bands }),
+            metro: metro_on.then_some(&self.metro.cols[..]),
             hist: hist_on.then(|| render::HistView {
                 scale: self.k.hist_scale,
                 rows: &self.hist_rows,
@@ -1560,6 +1654,7 @@ impl App {
                 m => format!("{} \u{00b7} {} s", m.key(), OVERVIEW_S[k.overview_span]),
             })),
             ("j", format!("file card     {}", on(k.card))),
+            ("x", format!("metronome     {}", on(k.metronome))),
             ("k", format!("keep          {}", self.shortlist.file().file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()))),
             ("t", format!("tilt          {} dB/oct", TILT[k.tilt])),
             ("o", format!("smoothing     {}", SMOOTHING_NAME[k.smoothing])),

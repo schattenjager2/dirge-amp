@@ -107,12 +107,55 @@ fn band_lanes(px: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(col, 1.0);
 }
 
+// Metronome (q.w = 2): a small dot-matrix panel in the bottom margin, like a
+// pinball score display. A ball travels the middle row wall to wall in one
+// measured beat (cols: x = trail, from main.rs); the wall columns are dim
+// bumpers that flash when the ball meets them (y). With no tempo reading the
+// ball rests, dim, in the middle (z). p: (columns, -, dot pitch, rows).
+fn metronome(px: vec2<f32>) -> vec4<f32> {
+    let r = u.rect;
+    let pitch = u.p.z;
+    let n = i32(u.p.x);
+    let rows = i32(u.p.w);
+    let ci = i32(floor((px.x - r.x) / pitch));
+    let ri = i32(floor((px.y - r.y) / pitch));
+    if (ci < 0 || ci >= n || ri < 0 || ri >= rows) {
+        return vec4<f32>(0.0);
+    }
+    let center = r.xy + (vec2<f32>(f32(ci), f32(ri)) + 0.5) * pitch;
+    let c = clamp(pitch * 0.34 + 0.5 - length(px - center), 0.0, 1.0);
+    if (c <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    var col = theme.bg.rgb;
+    if (u.q.y > 0.5) {
+        col = stroke(col, c * 0.07, theme.grid.rgb);
+    }
+    let v = cols[ci];
+    var lit = 0.0;
+    var tint = theme.trace.rgb;
+    if (ri == rows / 2) {
+        lit = max(v.x, v.z * 0.4);
+    }
+    if (ci == 0 || ci == n - 1) {
+        lit = max(lit, 0.14 + 0.86 * v.y);
+        tint = mix(theme.trace.rgb, theme.hot.rgb, v.y);
+    }
+    if (lit > 0.0) {
+        col = stroke(col, c * lit, tint);
+    }
+    return vec4<f32>(col, 1.0);
+}
+
 @fragment
 fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     let px = fp.xy;
     let r = u.rect;
     if (px.x < r.x || px.y < r.y || px.x >= r.x + r.z || px.y >= r.y + r.w) {
         return vec4<f32>(0.0);
+    }
+    if (u.q.w > 1.5) {
+        return metronome(px);
     }
     if (u.q.w > 0.5) {
         return band_lanes(px);

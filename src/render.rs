@@ -198,6 +198,8 @@ pub struct FrameParams<'a> {
     pub meters: Option<MeterView<'a>>,
     pub spectrogram: Option<SpectrogramView<'a>>,
     pub overview: Option<OverviewView<'a>>,
+    /// Metronome columns (see main.rs Metro), drawn in the bottom-left margin.
+    pub metro: Option<&'a [[f32; 4]]>,
     pub card: Option<CardView<'a>>,
     pub bars: Option<BarsView<'a>>,
     pub hist: Option<HistView<'a>>,
@@ -306,6 +308,10 @@ pub struct Renderer {
     /// the overview strip's rect on the canvas, for mouse hit testing.
     viewport: [f32; 4],
     ov_rect: Option<[f32; 4]>,
+    /// Metronome: drawn by the overview pipeline (mode 2) with its own data.
+    metro_ubuf: wgpu::Buffer,
+    metro_sbuf: wgpu::Buffer,
+    metro_bg: wgpu::BindGroup,
     ov_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
     ov_text_key: String,
     card_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
@@ -449,6 +455,8 @@ impl Renderer {
         let card_ubuf = buf("card u", 32, uni);
         let rmap_ubuf = buf("return map labels u", 32, uni);
         let ov_text_ubuf = buf("band lane labels u", 32, uni);
+        let metro_ubuf = buf("metronome u", 48, uni);
+        let metro_sbuf = buf("metronome data", (64 * 16) as u64, wgpu::BufferUsages::STORAGE);
         let bars_ubuf = buf("bars u", 64, uni);
         let bars_sbuf = buf("bars data", 64 * 16, wgpu::BufferUsages::STORAGE);
         let hist_ubuf = buf("hist u", 64, uni);
@@ -552,6 +560,7 @@ impl Renderer {
         let theme_bg = bg(&theme_bgl, &[e_buf(0, &theme_ubuf)]);
         let sg_bg = bg(&sg_bgl, &[e_buf(0, &sg_ubuf), e_tex(1, &sg_view)]);
         let ov_bg = bg(&spec_bgl, &[e_buf(0, &ov_ubuf), e_buf(1, &ov_sbuf)]);
+        let metro_bg = bg(&spec_bgl, &[e_buf(0, &metro_ubuf), e_buf(1, &metro_sbuf)]);
         let bars_bg = bg(&spec_bgl, &[e_buf(0, &bars_ubuf), e_buf(1, &bars_sbuf)]);
         let hist_bg = bg(&spec_bgl, &[e_buf(0, &hist_ubuf), e_buf(1, &hist_sbuf)]);
         let present_bg = bg(&tex_bgl, &[e_buf(0, &present_ubuf), e_tex(1, &canvas_view), e_samp(2)]);
@@ -643,6 +652,9 @@ impl Renderer {
             ov_text_ubuf,
             viewport: [0.0; 4],
             ov_rect: None,
+            metro_ubuf,
+            metro_sbuf,
+            metro_bg,
             ov_text: None,
             ov_text_key: String::new(),
             card_text: None,
@@ -1168,6 +1180,34 @@ impl Renderer {
             );
             Some(rect)
         });
+        // Metronome: bottom margin, flush with the left margin, centered on
+        // the same line as the card.
+        let metro_rect = p.metro.and_then(|cols| {
+            let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
+            let _ = cw;
+            let unit = ch / 2160.0;
+            let bottom = [gonio_rect, Some(bar_rect), spec_rect, strip_rect]
+                .iter()
+                .flatten()
+                .map(|r| r[1] + r[3])
+                .fold(0.0, f32::max);
+            let n = cols.len().min(64);
+            let pitch = 15.0 * unit;
+            let rows = 5.0;
+            let (w, h) = (pitch * n as f32, pitch * rows);
+            if ch - bottom < h + 24.0 * unit {
+                return None;
+            }
+            let m = 0.06 * ch;
+            let rect = [m.round(), (bottom + (ch - bottom - h) / 2.0).round(), w, h];
+            self.queue.write_buffer(&self.metro_sbuf, 0, bytes(&cols[..n]));
+            self.queue.write_buffer(
+                &self.metro_ubuf,
+                0,
+                bytes(&[rect, [n as f32, 0.0, pitch, rows], [line_px, p.grid as u32 as f32, 0.0, 2.0]]),
+            );
+            Some(rect)
+        });
         let axis = match p.right {
             RightPanel::Spectrum => Some(crate::labels::Axis::Spectrum),
             RightPanel::Spectrogram => Some(crate::labels::Axis::Spectrogram),
@@ -1474,6 +1514,11 @@ impl Renderer {
             if let (Some(pipe), true) = (&self.pipes.overview, ov_rect.is_some()) {
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, &self.ov_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            if let (Some(pipe), true) = (&self.pipes.overview, metro_rect.is_some()) {
+                rp.set_pipeline(pipe);
+                rp.set_bind_group(0, &self.metro_bg, &[]);
                 rp.draw(0..3, 0..1);
             }
             let band_labels = ov_rect.is_some() && p.overview.as_ref().is_some_and(|o| o.bands);
