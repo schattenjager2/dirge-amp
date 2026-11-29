@@ -60,7 +60,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   n / N        overview: dot matrix / frequency bands / off; N: span 30 s / 1 min / 2 min
   mouse        hold the overview strip: hand on the record (drag to scratch / scrub, let go to spin back up)
   j            file card on/off (format, rate, channels, output, tempo, time)
-  x            metronome: a ball meeting a wall on every beat of the measured grid (on/off)
+  x            metronome: a ball meeting a wall on every measured beat; blurs where the beat is unclear (on/off)
   k            keep: add / remove the track on today's shortlist (~/Music/Shortlists/DATE.m3u8)
   up/down      beam brightness       z            zoom 1x / 2x / 4x (both scopes)
   p            persistence           t            spectrum tilt 0 / 3 / 4.5 dB/oct
@@ -399,19 +399,23 @@ impl Prep {
 /// A file's tempo reading and the beat grid behind it.
 type TempoResult = (tempo::Reading, Option<tempo::BeatMap>);
 
-/// Metronome display: dot columns across a small dot-matrix panel.
+/// Metronome display: a single row of dots, a wall at each end.
 const METRO_COLS: usize = 41;
 /// How long the ball's trail and a wall's flash take to fade (s).
-const METRO_TRAIL_S: f32 = 0.10;
+const METRO_TRAIL_S: f32 = 0.07;
 const METRO_FLASH_S: f32 = 0.16;
+/// The ball's spread (Gaussian sigma, in dots) at full focus and at none.
+const METRO_SIGMA: (f32, f32) = (0.3, 3.8);
 
 /// The metronome ball: it travels wall to wall in exactly one measured
 /// beat, so it meets a wall on every beat of the grid behind the TEMPO
-/// reading (and with it the file's kicks, if the reading is right). It lies
-/// still in the middle when there's no reading.
+/// reading (and with it the file's kicks, if the reading is right). Where
+/// the local analysis hears no clear pulse at that tempo, the ball spreads
+/// out and dims, like an error bar; it tightens to one dot as the pulse
+/// comes into focus. It lies still in the middle when there's no reading.
 #[derive(Default)]
 struct Metro {
-    /// Per column: (trail brightness, wall flash, resting, has data).
+    /// Per column: (ball brightness, wall flash, resting, has data).
     cols: Vec<[f32; 4]>,
     /// Beat count last frame.
     last: Option<f64>,
@@ -426,7 +430,8 @@ impl Metro {
         if (k as i64).rem_euclid(2) == 0 { f } else { 1.0 - f }
     }
 
-    fn update(&mut self, beat: Option<f64>, dt: f32) {
+    /// `beat`: (beat count, focus 0..1).
+    fn update(&mut self, beat: Option<(f64, f32)>, dt: f32) {
         let n = METRO_COLS;
         if self.cols.len() != n {
             self.cols = vec![[0.0, 0.0, 0.0, 1.0]; n];
@@ -437,30 +442,51 @@ impl Metro {
             c[1] *= flash;
             c[2] = 0.0;
         }
-        let Some(b) = beat else {
+        let Some((b, focus)) = beat else {
             self.cols[n / 2][2] = 1.0;
             self.last = None;
             return;
         };
-        let col = |b: f64| (Self::x(b) * (n - 1) as f64).round() as usize;
+        let f = focus.clamp(0.0, 1.0);
+        let blur = 1.0 - f;
+        let sigma = METRO_SIGMA.0 + (METRO_SIGMA.1 - METRO_SIGMA.0) * blur * blur;
+        let peak = 0.4 + 0.6 * f;
+        let span = (n - 1) as f64;
+        // Light the ball at beat count `b`: snapped to a dot when in focus,
+        // a soft spread around its true position when not.
+        let light = |cols: &mut [[f32; 4]], b: f64| {
+            let x = Self::x(b) * span;
+            let c = (x.round() + (x - x.round()) * blur as f64) as f32;
+            let reach = (sigma * 3.0).ceil() as i32;
+            for i in (c.round() as i32 - reach)..=(c.round() as i32 + reach) {
+                if i < 0 || i >= n as i32 {
+                    continue;
+                }
+                let d = (i as f32 - c) / sigma;
+                let v = peak * (-0.5 * d * d).exp();
+                let cell = &mut cols[i as usize][0];
+                *cell = cell.max(v);
+            }
+        };
         match self.last.filter(|l| (b - l).abs() < 2.0) {
             Some(l) => {
                 // Sweep the path since last frame so a fast ball leaves an
-                // unbroken trail; flash each wall it reached.
+                // unbroken trail; flash each wall it reached, as sure of
+                // the hit as the analysis is of the beat.
                 let steps = (((b - l).abs() * n as f64 * 2.0).ceil() as usize).max(1);
-                for i in 0..=steps {
-                    let c = col(l + (b - l) * i as f64 / steps as f64);
-                    self.cols[c][0] = 1.0;
+                for i in 1..=steps {
+                    light(&mut self.cols, l + (b - l) * i as f64 / steps as f64);
                 }
                 let (lo, hi) = (l.min(b), l.max(b));
                 let mut k = lo.floor() + 1.0;
                 while k <= hi {
                     let w = if (k as i64).rem_euclid(2) == 0 { 0 } else { n - 1 };
-                    self.cols[w][1] = 1.0;
+                    let c = &mut self.cols[w][1];
+                    *c = c.max(0.25 + 0.75 * f);
                     k += 1.0;
                 }
             }
-            None => self.cols[col(b)][0] = 1.0,
+            None => light(&mut self.cols, b),
         }
         self.last = Some(b);
     }
@@ -1361,7 +1387,7 @@ impl App {
                 ov_bands = bands;
             }
             if self.k.metronome {
-                let beat = self.tempo.as_ref().and_then(|t| t.1.as_ref()).map(|m| m.beat_at(pos / sr));
+                let beat = self.tempo.as_ref().and_then(|t| t.1.as_ref()).map(|m| (m.beat_at(pos / sr), m.focus_at(pos / sr)));
                 self.metro.update(beat, dt);
                 metro_on = true;
             }
@@ -1863,6 +1889,10 @@ fn tempo_report(path: &std::path::Path) {
     if std::env::var_os("TEMPO_LOCAL").is_some() {
         for l in &a.local {
             println!("  {:6.1}s {:7.2} {:5.1} {}", l.t, l.bpm, l.clarity, "#".repeat((l.clarity * 4.0) as usize));
+        }
+        if let Some(m) = tempo::beat_map(&o, &a, &tempo::reading(&a)) {
+            let f: Vec<String> = a.local.iter().map(|l| format!("{:.0}", m.focus_at(l.t) * 9.0)).collect();
+            println!("  focus (0-9) {}", f.join(""));
         }
         println!("  sections {:?}", a.sections.iter().map(|b| format!("{b:.3}")).collect::<Vec<_>>());
     }

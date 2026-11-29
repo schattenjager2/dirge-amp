@@ -535,6 +535,9 @@ impl Reading {
 #[derive(Clone, Debug)]
 pub struct BeatMap {
     knots: Vec<(f64, f64)>,
+    /// (window center s, focus 0..1): how clearly the local analysis hears
+    /// a pulse that agrees with the map there. Linear between centers.
+    focus: Vec<(f64, f32)>,
 }
 
 impl BeatMap {
@@ -544,7 +547,57 @@ impl BeatMap {
         let ((t0, b0), (t1, b1)) = (k[i - 1], k[i]);
         b0 + (t - t0) * (b1 - b0) / (t1 - t0)
     }
+
+    /// Tempo of the map at `t` (beats per second).
+    fn rate_at(&self, t: f64) -> f64 {
+        let k = &self.knots;
+        let i = k.partition_point(|&(kt, _)| kt <= t).clamp(1, k.len() - 1);
+        (k[i].1 - k[i - 1].1) / (k[i].0 - k[i - 1].0)
+    }
+
+    /// How sure the analysis is of the beat at `t`: 1 where a window hears
+    /// a clear pulse at the map's tempo, 0 where it hears none (or another).
+    pub fn focus_at(&self, t: f64) -> f32 {
+        let f = &self.focus;
+        if f.is_empty() {
+            return 1.0;
+        }
+        let i = f.partition_point(|&(ft, _)| ft <= t);
+        if i == 0 {
+            return f[0].1;
+        }
+        if i == f.len() {
+            return f[i - 1].1;
+        }
+        let ((t0, a), (t1, b)) = (f[i - 1], f[i]);
+        a + (b - a) * ((t - t0) / (t1 - t0)) as f32
+    }
+
+    /// Focus from each window's clarity (log scale, `FOCUS_CLARITY`) times
+    /// its agreement with the map's local tempo (octave-free).
+    fn with_focus(mut self, a: &Analysis, k: f64) -> Self {
+        let (lo, hi) = (FOCUS_CLARITY.0.ln(), FOCUS_CLARITY.1.ln());
+        self.focus = a
+            .local
+            .iter()
+            .map(|l| {
+                let c = ((l.clarity.max(1e-9).ln() - lo) / (hi - lo)).clamp(0.0, 1.0);
+                let c = c * c * (3.0 - 2.0 * c);
+                let dev = (l.bpm * k / (self.rate_at(l.t) * 60.0) - 1.0).abs();
+                let agree = (1.0 - (dev - FOCUS_AGREE.0) / (FOCUS_AGREE.1 - FOCUS_AGREE.0)).clamp(0.0, 1.0);
+                (l.t, (c * agree) as f32)
+            })
+            .collect();
+        self
+    }
 }
+
+/// Window clarity mapped to metronome focus: blurred at or below the first,
+/// sharp at or above the second (log scale between).
+const FOCUS_CLARITY: (f64, f64) = (3.0, 10.0);
+/// Relative tempo disagreement with the map: full focus within the first,
+/// none past the second.
+const FOCUS_AGREE: (f64, f64) = (0.005, 0.015);
 
 /// Where the beats of a grid with `period` (s) fall in a stretch of the
 /// envelope starting at `offset` s: the envelope folded at the period, its
@@ -581,7 +634,7 @@ pub fn beat_map(o: &Onsets, a: &Analysis, r: &Reading) -> Option<BeatMap> {
     if a.coherent {
         let period = 60.0 / bpm;
         let t0 = grid_phase(&o.low, o.rate, period, 0.0);
-        return Some(BeatMap { knots: vec![(t0, 0.0), (t0 + period, 1.0)] });
+        return Some(BeatMap { knots: vec![(t0, 0.0), (t0 + period, 1.0)], focus: vec![] }.with_focus(a, k));
     }
     let wlen = (LOCAL_LEN * o.rate) as usize;
     let mut knots: Vec<(f64, f64)> = Vec::new();
@@ -604,11 +657,12 @@ pub fn beat_map(o: &Onsets, a: &Analysis, r: &Reading) -> Option<BeatMap> {
         }
         prev_period = period;
     }
-    match knots.len() {
-        0 => None,
-        1 => Some(BeatMap { knots: vec![knots[0], (knots[0].0 + prev_period, knots[0].1 + 1.0)] }),
-        _ => Some(BeatMap { knots }),
-    }
+    let knots = match knots.len() {
+        0 => return None,
+        1 => vec![knots[0], (knots[0].0 + prev_period, knots[0].1 + 1.0)],
+        _ => knots,
+    };
+    Some(BeatMap { knots, focus: vec![] }.with_focus(a, k))
 }
 
 #[cfg(test)]
@@ -709,6 +763,24 @@ mod tests {
             let err = (b - b.round()) * period;
             assert!(err.abs() < 0.010, "beat {k}: {:.1} ms off", err * 1000.0);
         }
+    }
+
+    /// An ambient intro (noise, no pulse) before the beat comes in: the
+    /// metronome's focus is low there and full once the kicks start.
+    #[test]
+    fn focus_follows_the_pulse() {
+        let sr = 44100;
+        let mut t = beat_track(|_| 124.0, 150.0, sr, 0.0);
+        let mut seed = 7u32;
+        for v in &mut t.samples[..(40 * sr as usize) * 2] {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = ((seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * 0.1;
+        }
+        let o = onsets(&t);
+        let a = analyze(&o).unwrap();
+        let m = beat_map(&o, &a, &reading(&a)).expect("beat map");
+        assert!(m.focus_at(15.0) < 0.2, "intro focus {}", m.focus_at(15.0));
+        assert!(m.focus_at(100.0) > 0.9, "groove focus {}", m.focus_at(100.0));
     }
 
     #[test]

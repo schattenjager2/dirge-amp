@@ -232,7 +232,7 @@ How it's measured (`src/tempo.rs`):
 ### Metronome
 
 The tempo measurement made visible, so it can be checked by eye. A small
-dot-matrix panel in the bottom-left margin (like a pinball score display): a
+single row of dots in the bottom-left margin (an LED strip): a
 ball travels wall to wall in exactly one measured beat, so it meets a wall on
 every beat of the grid behind the TEMPO reading, and the wall flashes. If the
 reading is right, the ball hits the walls on the kicks for the whole track; if
@@ -245,12 +245,20 @@ it were wrong, you'd see it drift off within a few bars. **x** toggles it.
   10 s window's own tempo and phase are linked into a tempo map, so the ball
   follows the band as it drifts.
 - **"—"**: the ball lies still in the middle. Nothing to keep time to.
+- **Focus**: how clearly each 10 s window hears a pulse at the map's tempo
+  (its clarity, on a log scale, times its agreement with the map). Where it
+  hears one, the ball is a single bright dot and the wall flashes hard; where
+  it doesn't (an ambient intro, a breakdown), the ball spreads over several
+  dots and dims, like an error bar, still swinging on the grid. It tightens
+  back to a point as the beat comes in. A blurred ball is the grid carried
+  through a passage the analysis can't confirm.
 - It runs off the track position, so it follows a hand on the record too,
   backwards included. Beats are where the reading's octave puts them (dub at
   140, not 70); one beat per swing, no claim about bars or downbeats.
 
 `dirge-viz --tempo FILE...` prints the measurements behind the reading for
-each file and exits (pulse, precision, coverage, local spread, 3:2 score).
+each file and exits (pulse, precision, coverage, local spread, 3:2 score);
+with `TEMPO_LOCAL=1` it also lists every window and the metronome's focus.
 
 ## Playback path
 

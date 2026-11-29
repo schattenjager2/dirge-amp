@@ -1193,7 +1193,7 @@ impl Renderer {
                 .fold(0.0, f32::max);
             let n = cols.len().min(64);
             let pitch = 15.0 * unit;
-            let rows = 5.0;
+            let rows = 1.0;
             let (w, h) = (pitch * n as f32, pitch * rows);
             if ch - bottom < h + 24.0 * unit {
                 return None;
