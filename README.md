@@ -25,6 +25,7 @@ is supersampled and the look doesn't change with window size.
 | space | play / pause (tap); hold for the tape: ↑ ↓ cue, release to drop the needle, esc cancels |
 | left / right | seek 5 s (shift: 30 s) |
 | home | back to start |
+| mouse | hold the overview strip: hand on the record (drag to scratch / scrub; let go to spin back up) |
 | tab | layout: both / left / right |
 | l | left panel: goniometer / polar / phase portrait / sample histogram / cycle return map |
 | d | phase portrait delay: 0.5 / 1 / 2 / 5 / 10 ms; histogram window: 0.5 / 2 / 10 s / whole file |
@@ -135,6 +136,31 @@ clock:
   played on both sides.
 
 It's hidden when the bottom margin is too small for it.
+
+## Hand on the record
+
+The one mouse control: press on the overview strip and you've put a hand on
+the record. It stops under your hand; dragging moves it, left to play forward
+and right to pull it back (backwards), at whatever speed your hand moves, so
+you can scratch, scrub, or rock a beat back and forth. Holding still is
+silence, as with a held record. Let go and the motor brings it back up to
+speed over 0.15 s, like a high-torque direct-drive deck. While paused,
+dragging still sounds (cueing by hand) and letting go leaves it paused.
+
+- The hand moves the record 0.6 s per 100 px, whatever the overview's span,
+  about how far a hand moves vinyl; the waveform shows where the record
+  really is. Long jumps are what the seek keys and the tape are for.
+- The audio callback steers the platter after the hand sample by sample
+  (hand velocity plus a 20 ms catch-up toward where the hand holds it,
+  through 8 ms of smoothing), so speed changes don't step or crackle. The
+  record keeps within about 25 ms of the hand, less than 40 ms at a reversal.
+- Reading at varying speed uses the same windowed-sinc interpolation as the
+  resampler, with the cutoff lowered as the record spins faster (up to 8x),
+  so fast spins don't alias. Once the record is back at speed it snaps back
+  onto the sample grid: bit-exact playback again.
+- Audio runs in small buffers (512 frames requested) so the record answers
+  the hand quickly; the displays follow the record, backwards included (the
+  goniometer beam retraces its path, the RTA hears the reversed audio).
 
 ## Tape
 
@@ -343,8 +369,10 @@ error is reported in the terminal and the last working version stays on screen.
 
 - `DIRGE_STATS=1` prints fps and analysis cost every 2 s
 - `DIRGE_KEYS="w r a"` presses those keys once the file has loaded (scripted
-  testing); also accepts `tab`, `fwd` (seek +30 s), and `hold` / `up` /
-  `down` / `release` for the tape pane
+  testing); also accepts `tab`, `fwd` (seek +30 s), `hold` / `up` /
+  `down` / `release` for the tape pane, and `scratch` (two seconds of a
+  synthetic hand swinging the record back and forth)
+- `DIRGE_SCRATCH_LOG=1` prints hand vs record position while a hand is on it
 - `DIRGE_NO_SETTINGS=1` starts from defaults and never saves
 - `DIRGE_ON_TOP=1` keeps the window above others (screenshot tests)
 - `DIRGE_SHORTLIST_DIR=path` keeps shortlists there instead of ~/Music/Shortlists

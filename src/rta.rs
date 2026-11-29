@@ -246,7 +246,10 @@ impl Rta {
         }
         let fs = sr as f64;
         let end = pos.floor() as i64;
-        let fresh = self.next.is_none_or(|n| end < n || (end - n) as f64 > 0.25 * fs);
+        // A short step backwards (the record pulled back by hand): run the
+        // filters over those frames in reverse, the order they were heard.
+        let back = self.next.filter(|&n| end < n && (n - end) as f64 <= 0.25 * fs);
+        let fresh = back.is_none() && self.next.is_none_or(|n| end < n || (end - n) as f64 > 0.25 * fs);
         let mut start = self.next.unwrap_or(end);
         // Frames before this one only settle the filters (after a seek).
         let mut measure_from = i64::MIN;
@@ -264,7 +267,11 @@ impl Rta {
             self.peak.fill(SILENT_DB);
         }
         let k = 1.0 - (-1.0 / (response.tau() * fs)).exp();
-        for i in start.max(0)..end {
+        let frames: Box<dyn Iterator<Item = i64>> = match back {
+            Some(n) => Box::new((end..n).rev()),
+            None => Box::new(start.max(0)..end),
+        };
+        for i in frames {
             let (l, r) = track.frame(i);
             let (l, r) = (l as f64, r as f64);
             let measure = i >= measure_from;

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
@@ -58,6 +58,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   h            theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter
   v            meter strip on/off
   n / N        overview: dot matrix / frequency bands / off; N: span 30 s / 1 min / 2 min
+  mouse        hold the overview strip: hand on the record (drag to scratch / scrub, let go to spin back up)
   j            file card on/off (format, rate, channels, output, tempo, time)
   k            keep: add / remove the track on today's shortlist (~/Music/Shortlists/DATE.m3u8)
   up/down      beam brightness       z            zoom 1x / 2x / 4x (both scopes)
@@ -383,6 +384,36 @@ impl Prep {
     }
 }
 
+/// A hand on the record (mouse held on the overview strip).
+struct Grab {
+    /// Window x (physical px) where the hand went down, and the record
+    /// position then.
+    x0: f32,
+    pos0: f64,
+    /// Track frames per physical px of drag (SCRATCH_S_PER_PX, scaled for
+    /// the display's pixel density).
+    frames_per_px: f64,
+    /// Latest hand x (window px).
+    x: f32,
+    /// DIRGE_KEYS "scratch": a synthetic hand swinging back and forth
+    /// (start time), for testing without a mouse.
+    synthetic: Option<Instant>,
+    /// Previous hand position (frames), when it was read, and the hand's
+    /// smoothed velocity (frames/s).
+    prev: f64,
+    at: Instant,
+    vel: f64,
+}
+
+/// The hand's velocity is smoothed over this long (s) before it's sent to
+/// the platter (the audio callback does the steering).
+const HAND_VEL_S: f64 = 0.02;
+/// In fullscreen, the cursor hides after this long without moving.
+const CURSOR_HIDE: Duration = Duration::from_secs(2);
+/// How far the record moves per (logical) px of hand movement, whatever the
+/// overview's span: 100 px is 0.6 s, about how far a hand moves vinyl.
+const SCRATCH_S_PER_PX: f64 = 0.006;
+
 /// How long space must be held before the tape pane appears (shorter is a
 /// tap: play / pause).
 const HOLD: Duration = Duration::from_millis(250);
@@ -411,6 +442,14 @@ struct App {
     space_at: Option<Instant>,
     /// Tape pane cursor while space is held.
     cue: Option<usize>,
+    /// Mouse position (window px) and the hand on the record, if any.
+    cursor: [f32; 2],
+    grab: Option<Grab>,
+    /// DIRGE_KEYS "scratch" waiting for the overview strip to be drawn.
+    scratch_pending: bool,
+    /// Fullscreen hides the cursor; moving the mouse shows it until it's
+    /// been still for CURSOR_HIDE (never while a hand is on the record).
+    cursor_shown_at: Option<Instant>,
     /// Tracks kept this session (`k`), saved as an M3U8 playlist.
     shortlist: shortlist::Shortlist,
     /// Whether the track playing is on the shortlist.
@@ -483,6 +522,10 @@ impl App {
             next: None,
             space_at: None,
             cue: None,
+            cursor: [0.0; 2],
+            grab: None,
+            scratch_pending: false,
+            cursor_shown_at: None,
             shortlist: shortlist::Shortlist::open(),
             kept: false,
             loudness: None,
@@ -659,6 +702,7 @@ impl App {
     }
 
     fn reset_views(&mut self) {
+        self.hand_up();
         self.spectrum.reset();
         self.last_pos = 0.0;
         self.last_pt = None;
@@ -716,6 +760,88 @@ impl App {
                 }
                 p.toggle_pause();
             }
+        }
+    }
+
+    /// Mouse down on the overview strip: a hand on the record. Dragging moves
+    /// the record under the playhead (right pulls earlier audio back: plays
+    /// backwards); holding still stops it.
+    fn hand_down(&mut self) {
+        let (Some(r), Some(p)) = (&self.renderer, &self.player) else { return };
+        let Some([x, y]) = r.window_to_canvas(self.cursor[0], self.cursor[1]) else { return };
+        let Some(rect) = r.overview_rect() else { return };
+        if x < rect[0] || x > rect[0] + rect[2] || y < rect[1] || y > rect[1] + rect[3] {
+            return;
+        }
+        let pos0 = p.engine_pos();
+        p.set_grab(true);
+        let fpp = self.frames_per_px(p.track.sample_rate);
+        let x = self.cursor[0];
+        self.grab = Some(Grab { x0: x, pos0, frames_per_px: fpp, x, synthetic: None, prev: pos0, at: Instant::now(), vel: 0.0 });
+    }
+
+    fn frames_per_px(&self, sample_rate: u32) -> f64 {
+        let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+        SCRATCH_S_PER_PX * sample_rate as f64 / scale
+    }
+
+    fn start_synthetic_scratch(&mut self) {
+        let (Some(p), Some(_)) = (&self.player, self.renderer.as_ref().and_then(|r| r.overview_rect())) else { return };
+        self.scratch_pending = false;
+        let pos0 = p.engine_pos();
+        p.set_grab(true);
+        let x = 0.0;
+        let fpp = self.frames_per_px(p.track.sample_rate);
+        self.grab = Some(Grab {
+            x0: x,
+            pos0,
+            frames_per_px: fpp,
+            x,
+            synthetic: Some(Instant::now()),
+            prev: pos0,
+            at: Instant::now(),
+            vel: 0.0,
+        });
+    }
+
+    fn hand_up(&mut self) {
+        if self.grab.take().is_some() {
+            if let Some(p) = &self.player {
+                p.set_grab(false);
+            }
+        }
+    }
+
+    /// With a hand on the record, on every mouse move and every frame: tell
+    /// the platter where the hand is and how fast it's moving.
+    fn steer(&mut self) {
+        let (Some(g), Some(p)) = (&mut self.grab, &self.player) else { return };
+        if let Some(t0) = g.synthetic {
+            // Two seconds of back-and-forth, half a second per swing.
+            let t = t0.elapsed().as_secs_f64();
+            if t > 2.0 {
+                self.hand_up();
+                return;
+            }
+            // ±40 px at 2 Hz: up to about 3x speed, a typical scratch.
+            g.x = g.x0 + (40.0 * (std::f64::consts::TAU * 2.0 * t).sin()) as f32;
+        } else {
+            g.x = self.cursor[0];
+        }
+        let sr = p.track.sample_rate as f64;
+        let hand = (g.pos0 - (g.x - g.x0) as f64 * g.frames_per_px).clamp(0.0, p.track.frames() as f64);
+        let now = Instant::now();
+        let dt = now.duration_since(g.at).as_secs_f64();
+        g.at = now;
+        if dt > 0.0 {
+            let raw = (hand - g.prev) / dt;
+            g.vel += (raw - g.vel) * (1.0 - (-dt / HAND_VEL_S).exp());
+        }
+        g.prev = hand;
+        p.set_hand(hand, g.vel);
+        if std::env::var_os("DIRGE_SCRATCH_LOG").is_some() {
+            let rec = p.engine_pos();
+            eprintln!("hand {hand:9.0}  record {rec:9.0}  error {:6.1} ms  hand speed {:+.2}", (hand - rec) / sr * 1000.0, g.vel / sr);
         }
     }
 
@@ -835,11 +961,14 @@ impl App {
             "up" => self.move_cue(-1),
             "down" => self.move_cue(1),
             "release" => self.space_up(),
+            // Synthetic scratch on the overview, for DIRGE_KEYS testing.
+            "scratch" => self.scratch_pending = true,
             "f" => {
                 if let Some(w) = &self.window {
                     let fs = w.fullscreen().is_some();
                     w.set_fullscreen((!fs).then_some(Fullscreen::Borderless(None)));
                     w.set_cursor_visible(fs);
+                    self.cursor_shown_at = None;
                 }
             }
             "g" => self.k.grid = !self.k.grid,
@@ -933,7 +1062,7 @@ impl App {
             return self.trace_cycles(src, sr, pos, delta);
         }
         let mut start = self.last_pos;
-        if !(0.0..=0.25 * sr).contains(&delta) {
+        if delta.abs() > 0.25 * sr {
             // Seek or stall: start fresh from one frame's worth of audio.
             start = (pos - sr / 60.0).max(0.0);
             self.last_pt = None;
@@ -981,15 +1110,21 @@ impl App {
         }
         // Sub-sample grid is anchored to absolute track time, so the path is
         // identical regardless of frame timing.
-        let mut k = (start * UPSAMPLE).floor() as i64 + 1;
-        let k_end = (pos * UPSAMPLE).floor() as i64;
+        // Backwards (a hand pulling the record back): the beam retraces the
+        // same path in reverse, as it would with the reversed audio.
+        let back = pos < start;
+        let (mut k, k_end) = if back {
+            ((start * UPSAMPLE).ceil() as i64 - 1, (pos * UPSAMPLE).ceil() as i64)
+        } else {
+            ((start * UPSAMPLE).floor() as i64 + 1, (pos * UPSAMPLE).floor() as i64)
+        };
         let mut prev = self.last_pt.unwrap_or_else(|| point(start).0);
-        while k <= k_end {
+        while if back { k >= k_end } else { k <= k_end } {
             let (p, pan) = point(k as f64 / UPSAMPLE);
             let a = if dots { p } else { prev };
             self.segments.push(Segment { a, b: p, e, pan });
             prev = p;
-            k += 1;
+            k += if back { -1 } else { 1 };
         }
         self.last_pt = Some(prev);
         self.last_pos = pos;
@@ -1053,6 +1188,20 @@ impl App {
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
         self.poll_loading();
+        if let Some(t) = self.cursor_shown_at {
+            if self.grab.is_some() {
+                self.cursor_shown_at = Some(now);
+            } else if now.duration_since(t) > CURSOR_HIDE {
+                self.cursor_shown_at = None;
+                if let Some(w) = self.window.as_ref().filter(|w| w.fullscreen().is_some()) {
+                    w.set_cursor_visible(false);
+                }
+            }
+        }
+        if self.scratch_pending {
+            self.start_synthetic_scratch();
+        }
+        self.steer();
         if let (Some(t), None) = (self.space_at, self.cue) {
             if now.duration_since(t) >= HOLD && !self.tape.is_empty() {
                 self.cue = Some(self.tape_pos);
@@ -1337,6 +1486,7 @@ impl App {
             ("space", "play / pause  (hold: tape; ↑↓ cue, release to drop)".to_string()),
             ("← →", "seek 5 s  (shift: 30 s)".into()),
             ("home", "back to start".into()),
+            ("mouse", "hold the overview: hand on the record".into()),
             ("tab", format!("layout        {}", match k.layout {
                 LayoutMode::Both => "both",
                 LayoutMode::Gonio => "left only",
@@ -1550,11 +1700,28 @@ impl ApplicationHandler for App {
             {
                 self.space_up()
             }
-            // Losing focus mid-hold would strand the cue; drop it.
+            // Losing focus mid-hold would strand the cue (or the hand); drop it.
             WindowEvent::Focused(false) => {
                 self.space_at = None;
                 self.cue = None;
+                self.hand_up();
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = [position.x as f32, position.y as f32];
+                if let Some(w) = self.window.as_ref().filter(|w| w.fullscreen().is_some()) {
+                    if self.cursor_shown_at.is_none() {
+                        w.set_cursor_visible(true);
+                    }
+                    self.cursor_shown_at = Some(Instant::now());
+                }
+                if self.grab.is_some() {
+                    self.steer();
+                }
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
+                ElementState::Pressed => self.hand_down(),
+                ElementState::Released => self.hand_up(),
+            },
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.key(&event, el)

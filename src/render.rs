@@ -302,6 +302,10 @@ pub struct Renderer {
     rmap_text_key: String,
     /// Band overview lane captions.
     ov_text_ubuf: wgpu::Buffer,
+    /// Where the canvas was last presented in the window (x, y, w, h), and
+    /// the overview strip's rect on the canvas, for mouse hit testing.
+    viewport: [f32; 4],
+    ov_rect: Option<[f32; 4]>,
     ov_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
     ov_text_key: String,
     card_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
@@ -637,6 +641,8 @@ impl Renderer {
             rmap_text: None,
             rmap_text_key: String::new(),
             ov_text_ubuf,
+            viewport: [0.0; 4],
+            ov_rect: None,
             ov_text: None,
             ov_text_key: String::new(),
             card_text: None,
@@ -830,6 +836,21 @@ impl Renderer {
     }
 
     /// Show (Some) or hide (None) the help overlay.
+    /// A window position (physical px) on the canvas, if it's inside it.
+    pub fn window_to_canvas(&self, x: f32, y: f32) -> Option<[f32; 2]> {
+        let [vx, vy, vw, vh] = self.viewport;
+        if vw <= 0.0 || x < vx || y < vy || x >= vx + vw || y >= vy + vh {
+            return None;
+        }
+        let k = self.canvas_size.0 as f32 / vw;
+        Some([(x - vx) * k, (y - vy) * k])
+    }
+
+    /// The overview strip on the canvas (x, y, w, h), when it was drawn last frame.
+    pub fn overview_rect(&self) -> Option<[f32; 4]> {
+        self.ov_rect
+    }
+
     pub fn set_overlay(&mut self, img: Option<&crate::text::TextImage>) {
         self.overlay = img.map(|img| {
             let size = wgpu::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 };
@@ -1320,6 +1341,8 @@ impl Renderer {
         let aspect = self.canvas_size.0 as f32 / self.canvas_size.1 as f32;
         let (vw, vh) = if ww / wh > aspect { (wh * aspect, wh) } else { (ww, ww / aspect) };
         let (vx, vy) = (((ww - vw) / 2.0).floor(), ((wh - vh) / 2.0).floor());
+        self.viewport = [vx, vy, vw, vh];
+        self.ov_rect = ov_rect;
         self.frame_no = self.frame_no.wrapping_add(1);
         q.write_buffer(
             &self.present_ubuf,

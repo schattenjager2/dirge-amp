@@ -357,7 +357,8 @@ struct ClockSnap {
     at: Instant,
     /// Seconds between the callback and those samples reaching the DAC.
     latency: f64,
-    playing: bool,
+    /// Platter speed at that moment (1 = normal; negative = backwards).
+    speed: f64,
     /// Which track `pos` is in: bumped each time the callback moves on to a
     /// queued track.
     generation: u64,
@@ -373,7 +374,37 @@ struct Shared {
     next: Mutex<Option<Arc<Track>>>,
     /// The track the callback is playing now, with its generation.
     current: Mutex<(u64, Arc<Track>)>,
+    /// A hand is on the record: the platter follows `hand` instead of the
+    /// motor.
+    grab: AtomicBool,
+    /// Where the hand holds the record (frames), its velocity (frames/s),
+    /// and when that was measured.
+    hand: Mutex<(f64, f64, Instant)>,
 }
+
+/// Audio buffer size requested from the device (frames): about 12 ms.
+const BUFFER_FRAMES: u32 = 512;
+
+/// Turntable feel: the motor brings the platter back to speed over this
+/// long (s) after the hand lets go, like a high-torque direct-drive deck.
+const SPIN_UP_S: f64 = 0.15;
+/// The platter follows the hand through this much smoothing (s), so speed
+/// changes at the screen's frame rate don't step audibly.
+const HAND_SMOOTH_S: f64 = 0.008;
+/// Under the hand, the record closes any gap to where the hand holds it
+/// within about this long (s), on top of matching the hand's velocity.
+const HAND_CATCH_S: f64 = 0.02;
+/// The hand's position is extrapolated at most this far (s) past its last
+/// reading.
+const HAND_AHEAD_S: f64 = 0.05;
+/// Fastest the hand can spin the record (times normal speed).
+pub const MAX_SPEED: f64 = 8.0;
+/// Below this speed the output fades out: a record held still (or barely
+/// moving) is silent, not a frozen sample value.
+const QUIET_SPEED: f64 = 0.06;
+/// Anti-aliasing kernels for these speeds; the kernel for the next faster
+/// speed is used.
+const SPEED_STEPS: [f64; 7] = [1.0, 1.5, 2.0, 3.0, 4.0, 6.0, MAX_SPEED];
 
 pub struct Player {
     /// The track being heard (it changes over to a queued track only once
@@ -401,12 +432,27 @@ impl Player {
         let shared = Arc::new(Shared {
             playing: AtomicBool::new(true),
             seek: AtomicU64::new(u64::MAX),
-            clock: Mutex::new(ClockSnap { pos: 0.0, at: Instant::now(), latency: 0.0, playing: false, generation: 0 }),
+            clock: Mutex::new(ClockSnap {
+                pos: 0.0,
+                at: Instant::now(),
+                latency: 0.0,
+                speed: 0.0,
+                generation: 0,
+            }),
             next: Mutex::new(None),
             current: Mutex::new((0, track.clone())),
+            grab: AtomicBool::new(false),
+            hand: Mutex::new((0.0, 0.0, Instant::now())),
         });
 
-        let (stream, device_rate) = match build(&device, &want, track.clone(), shared.clone()) {
+        // Small buffers keep the record responsive under a hand (and the
+        // displays close to what's heard); fall back to the device's own
+        // buffer size if it won't take them.
+        let small = |c: &cpal::StreamConfig| cpal::StreamConfig { buffer_size: cpal::BufferSize::Fixed(BUFFER_FRAMES), ..c.clone() };
+        let open = |c: &cpal::StreamConfig| {
+            build(&device, &small(c), track.clone(), shared.clone()).or_else(|_| build(&device, c, track.clone(), shared.clone()))
+        };
+        let (stream, device_rate) = match open(&want) {
             Ok(s) => (s, track.sample_rate),
             Err(e) => {
                 let def = device.default_output_config().map_err(|e| e.to_string())?;
@@ -419,7 +465,7 @@ impl Player {
                     "note: device refused {} Hz ({e}); playing at {} Hz, resampled (windowed sinc)",
                     track.sample_rate, cfg.sample_rate.0
                 );
-                (build(&device, &cfg, track.clone(), shared.clone())?, cfg.sample_rate.0)
+                (open(&cfg)?, cfg.sample_rate.0)
             }
         };
         stream.play().map_err(|e| e.to_string())?;
@@ -449,7 +495,7 @@ impl Player {
             return false;
         }
         let (generation, track) = self.shared.current.lock().unwrap().clone();
-        let heard = snap.pos + (self.elapsed(&snap) - snap.latency) * track.sample_rate as f64;
+        let heard = snap.pos + (self.elapsed(&snap) - snap.latency) * track.sample_rate as f64 * snap.speed;
         if generation != snap.generation || heard < 0.0 {
             return false;
         }
@@ -466,7 +512,31 @@ impl Player {
     }
 
     fn elapsed(&self, snap: &ClockSnap) -> f64 {
-        if snap.playing { Instant::now().duration_since(snap.at).as_secs_f64() } else { 0.0 }
+        Instant::now().duration_since(snap.at).as_secs_f64()
+    }
+
+    /// Put a hand on the record (true) or lift it (false). While it's on,
+    /// the platter turns at the speed given to `set_hand_speed`; lifting it
+    /// lets the motor bring the record back up to speed (if playing).
+    pub fn set_grab(&self, on: bool) {
+        if on {
+            self.set_hand(self.engine_pos(), 0.0);
+        }
+        self.shared.grab.store(on, Ordering::Relaxed);
+    }
+
+    /// Where the hand holds the record (track frames) and how fast it's
+    /// moving it (frames/s; negative = backwards). The audio callback steers
+    /// the platter after it sample by sample.
+    pub fn set_hand(&self, pos: f64, vel: f64) {
+        *self.shared.hand.lock().unwrap() = (pos, vel, Instant::now());
+    }
+
+    /// Where the callback is reading now (frames), without the output
+    /// latency: the record's position under the needle as the engine sees it.
+    pub fn engine_pos(&self) -> f64 {
+        let snap = *self.shared.clock.lock().unwrap();
+        snap.pos + self.elapsed(&snap) * self.track.sample_rate as f64 * snap.speed
     }
 
     pub fn toggle_pause(&self) {
@@ -486,7 +556,7 @@ impl Player {
     pub fn audible_pos(&self) -> f64 {
         let snap = *self.shared.clock.lock().unwrap();
         let sr = self.track.sample_rate as f64;
-        let mut p = snap.pos + (self.elapsed(&snap) - snap.latency) * sr;
+        let mut p = snap.pos + (self.elapsed(&snap) - snap.latency) * sr * snap.speed;
         if snap.generation != self.generation {
             // The callback has moved on to the queued track, but its first
             // samples haven't reached the speakers yet: still the old tail.
@@ -503,18 +573,30 @@ fn build(
     shared: Arc<Shared>,
 ) -> Result<cpal::Stream, String> {
     let channels = cfg.channels as usize;
-    // File frames to advance per device frame. When rates match this is 1.0,
-    // the position stays an integer, and samples pass through untouched.
-    let step = track.sample_rate as f64 / cfg.sample_rate.0 as f64;
-    // Otherwise: band-limited interpolation, low-passed below the lower of
-    // the two Nyquist frequencies.
-    let sinc = (step != 1.0).then(|| SincTable::new(0.5 * (1.0 / step).min(1.0)));
+    let dev_sr = cfg.sample_rate.0 as f64;
+    // File frames to advance per device frame at normal speed. When rates
+    // match this is 1.0, the position stays an integer, and samples pass
+    // through untouched.
+    let step = track.sample_rate as f64 / dev_sr;
+    // Otherwise (resampling, or the record moving at another speed under a
+    // hand): band-limited interpolation, low-passed below the lower of the
+    // two Nyquist frequencies, and lower still the faster the record turns,
+    // so a fast spin doesn't alias.
+    let base_cut = 0.5 * (1.0 / step).min(1.0);
+    let kernels: Vec<SincTable> = SPEED_STEPS.iter().map(|v| SincTable::new(base_cut / v)).collect();
     let mut pos: f64 = 0.0;
     // DIRGE_MUTE=1: output silence but keep the clock running (for testing).
     let mute = std::env::var_os("DIRGE_MUTE").is_some_and(|v| v != "0");
     let mut track = track;
     let mut total = track.frames() as f64;
     let mut generation: u64 = 0;
+    // Platter speed, and whether the motor is bringing it back to speed
+    // after a hand let go.
+    let mut speed: f64 = 1.0;
+    let mut spinning_up = false;
+    let mut was_grabbed = false;
+    let hand_k = 1.0 - (-1.0 / (HAND_SMOOTH_S * dev_sr)).exp();
+    let torque = 1.0 / (SPIN_UP_S * dev_sr);
 
     device
         .build_output_stream(
@@ -524,7 +606,21 @@ fn build(
                 if seek != u64::MAX {
                     pos = f64::from_bits(seek);
                 }
-                let playing = shared.playing.load(Ordering::Relaxed) && pos < total;
+                let grab = shared.grab.load(Ordering::Relaxed);
+                let (hand_pos, hand_vel, hand_at) = *shared.hand.lock().unwrap();
+                let file_sr = track.sample_rate as f64;
+                let now = Instant::now();
+                let motor = shared.playing.load(Ordering::Relaxed) && pos < total;
+                if was_grabbed && !grab {
+                    spinning_up = motor;
+                }
+                was_grabbed = grab;
+                if !grab && !motor {
+                    speed = 0.0;
+                    spinning_up = false;
+                } else if !grab && !spinning_up {
+                    speed = 1.0;
+                }
                 let ts = info.timestamp();
                 let latency = ts
                     .playback
@@ -532,19 +628,44 @@ fn build(
                     .map(|d| d.as_secs_f64())
                     .unwrap_or(0.0);
                 if let Ok(mut c) = shared.clock.try_lock() {
-                    *c = ClockSnap { pos, at: Instant::now(), latency, playing, generation };
+                    *c = ClockSnap { pos, at: now, latency, speed, generation };
                 }
+                let ahead0 = now.saturating_duration_since(hand_at).as_secs_f64();
 
-                for frame in data.chunks_exact_mut(channels) {
-                    let (l, r) = if playing {
+                for (n, frame) in data.chunks_exact_mut(channels).enumerate() {
+                    if grab {
+                        // Where the hand is now (extrapolated a little past its
+                        // last reading), and the speed that keeps up with it.
+                        let ahead = (ahead0 + n as f64 / dev_sr).min(HAND_AHEAD_S);
+                        let target = hand_pos + hand_vel * ahead;
+                        let want = (hand_vel + (target - pos) / HAND_CATCH_S) / file_sr;
+                        speed += (want.clamp(-MAX_SPEED, MAX_SPEED) - speed) * hand_k;
+                    } else if spinning_up {
+                        speed += (1.0 - speed).clamp(-torque, torque);
+                        if speed == 1.0 {
+                            spinning_up = false;
+                            if step == 1.0 {
+                                // Back on the sample grid: bit-exact again.
+                                pos = pos.round();
+                            }
+                        }
+                    }
+                    let (l, r) = if speed != 0.0 {
                         let i = pos.floor();
                         let t = pos - i;
-                        let s = match &sinc {
-                            Some(k) if t != 0.0 || step != 1.0 => k.at(&track, i as i64, t),
-                            _ => track.frame(i as i64),
+                        let s = if t == 0.0 && step == 1.0 && speed == 1.0 {
+                            track.frame(i as i64)
+                        } else {
+                            let v = speed.abs();
+                            let k = SPEED_STEPS.iter().position(|&x| v <= x).unwrap_or(SPEED_STEPS.len() - 1);
+                            kernels[k].at(&track, i as i64, t)
                         };
-                        pos += step;
-                        if pos >= total {
+                        let g = (speed.abs() / QUIET_SPEED).min(1.0) as f32;
+                        pos += step * speed;
+                        if grab || spinning_up {
+                            // Under the hand the record stays on this track.
+                            pos = pos.clamp(0.0, (total - 1.0).max(0.0));
+                        } else if pos >= total {
                             // Gapless: carry straight on into the queued track.
                             if let Some(n) = shared.next.try_lock().ok().and_then(|mut n| n.take()) {
                                 pos -= total;
@@ -552,9 +673,11 @@ fn build(
                                 total = track.frames() as f64;
                                 generation += 1;
                                 *shared.current.lock().unwrap() = (generation, track.clone());
+                            } else {
+                                speed = 0.0;
                             }
                         }
-                        s
+                        (s.0 * g, s.1 * g)
                     } else {
                         (0.0, 0.0)
                     };

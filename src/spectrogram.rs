@@ -139,7 +139,7 @@ impl Spectrogram {
         let fresh = self.key != Some(key)
             // A seek, or a long gap (e.g. the panel was hidden): repaint
             // smoothly via backfill rather than computing it all this frame.
-            || self.newest.is_none_or(|n| now_k < n || now_k - n > MAX_NEW_PER_FRAME);
+            || self.newest.is_none_or(|n| n - now_k > MAX_NEW_PER_FRAME || now_k - n > MAX_NEW_PER_FRAME);
         if fresh {
             self.key = Some(key);
             self.hop = span_secs * track.sample_rate as f64 / COLS as f64;
@@ -149,6 +149,13 @@ impl Spectrogram {
             self.reset = true;
         }
         let now_k = (pos / self.hop).floor() as i64;
+        if let Some(n) = self.newest.filter(|&n| now_k < n) {
+            // Stepped back (the record pulled back by hand): the columns up to
+            // now are still here, except those whose ring slots newer columns
+            // took over; backfill repaints those.
+            self.oldest = self.oldest.max(n - COLS as i64 + 1);
+            self.newest = Some(now_k);
+        }
         let started = Instant::now();
         // New columns first: the present is always current.
         let newest = self.newest.unwrap_or(now_k - 1);

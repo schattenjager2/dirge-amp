@@ -396,7 +396,8 @@ impl Meters {
     pub fn update(&mut self, track: &Track, file: Option<&FileLoudness>, pos: f64, dt: f32) {
         let sr = track.sample_rate as f64;
         let delta = pos - self.last_pos;
-        let jumped = !(0.0..=0.25 * sr).contains(&delta);
+        // (Small steps back are the record moving backwards, not a seek.)
+        let jumped = delta.abs() > 0.25 * sr;
         if jumped {
             self.momentary_max = None;
         }
@@ -406,7 +407,7 @@ impl Meters {
         // True peak of the audio played since the last frame.
         let mut new_peak = [0.0f64; 2];
         if delta != 0.0 {
-            let (a, b) = (start.floor() as i64, pos.floor() as i64);
+            let (a, b) = (start.min(pos).floor() as i64, start.max(pos).floor() as i64);
             for i in a..b.max(a + 1) {
                 for (c, p) in new_peak.iter_mut().enumerate() {
                     *p = p.max(self.tp.around(track, c, i));
