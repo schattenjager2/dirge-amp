@@ -148,12 +148,59 @@ fn metronome(px: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(col, 1.0);
 }
 
+// Strobe (q.w = 3): the edge of the platter under a turntable's strobe
+// lamp, below the overview's left end. The platter carries a pair of dots,
+// one bright and one dim, per 1/120 s of tape at 1x; the lamp flashes 120
+// times a second, so at exactly 1x each flash finds the pairs where the last
+// one did, and they stand still. Faster or slower, they drift, in
+// proportion. cols[j].x: where the pairs stood at each flash this frame (in
+// pairs, 0-1), drawn over each other as the eye sees them; p: (dots,
+// flashes, pitch, lamp on). With the lamp off (no tape) the dots are there,
+// unlit.
+fn strobe(px: vec2<f32>) -> vec4<f32> {
+    let r = u.rect;
+    let pitch = u.p.z;
+    let n = u.p.x;
+    let k = i32(u.p.y);
+    let cy = r.y + r.w * 0.5;
+    var c = 0.0;
+    var lit = 0.0;
+    for (var j = 0; j < 4; j++) {
+        if (j >= k) {
+            break;
+        }
+        let off = 2.0 * cols[j].x; // in dots
+        let x = (px.x - r.x) / pitch - off;
+        let ci = floor(x);
+        let center = vec2<f32>(r.x + (ci + 0.5 + off) * pitch, cy);
+        let cj = clamp(pitch * 0.34 + 0.5 - length(px - center), 0.0, 1.0);
+        // Dots coming into and leaving the lit arc fade over a dot.
+        let edge = clamp(min(ci + 0.5 + off, n - ci - 0.5 - off), 0.0, 1.0);
+        // Every other dot (on the platter, so it moves with it) is dim.
+        let dim = select(1.0, 0.5, i32(ci) % 2 != 0);
+        c = max(c, cj * edge);
+        lit += cj * edge * dim / f32(k);
+    }
+    if (c <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    var col = theme.bg.rgb;
+    col = stroke(col, c * 0.07, theme.grid.rgb);
+    if (u.p.w > 0.5) {
+        col = stroke(col, min(lit, 1.0) * 0.75, theme.trace.rgb);
+    }
+    return vec4<f32>(col, 1.0);
+}
+
 @fragment
 fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     let px = fp.xy;
     let r = u.rect;
     if (px.x < r.x || px.y < r.y || px.x >= r.x + r.z || px.y >= r.y + r.w) {
         return vec4<f32>(0.0);
+    }
+    if (u.q.w > 2.5) {
+        return strobe(px);
     }
     if (u.q.w > 1.5) {
         return metronome(px);

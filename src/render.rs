@@ -289,7 +289,24 @@ pub struct FrameParams<'a> {
     /// Album art pane (left panel): Some when shown; its art, if the track
     /// has any (see art.rs).
     pub art: Option<ArtView<'a>>,
+    /// The strobe window under the overview's left end (see main.rs Strobe).
+    pub strobe: Option<StrobeView<'a>>,
 }
+
+pub struct StrobeView<'a> {
+    /// Where the dot pairs stood at each lamp flash this frame (pairs, 0-1).
+    pub phases: &'a [f32],
+    /// The lamp is on (a tape is in the deck).
+    pub lamp: bool,
+}
+
+/// Most lamp flashes drawn in one frame.
+pub const STROBE_FLASHES: usize = 4;
+/// Dots in the strobe window, and their pitch (4K px; at least
+/// STROBE_MIN_PITCH logical px on screen, as the other dot displays).
+const STROBE_DOTS: usize = 28;
+const STROBE_PITCH: f32 = 14.0;
+const STROBE_MIN_PITCH: f32 = 5.0;
 
 pub struct ArtView<'a> {
     pub art: Option<&'a crate::art::Art>,
@@ -413,6 +430,10 @@ pub struct Renderer {
     ov_rect: Option<[f32; 4]>,
     /// Metronome: drawn by the overview pipeline (mode 2) with its own data.
     metro_ubuf: wgpu::Buffer,
+    /// Strobe: drawn by the overview pipeline (mode 3) with its own data.
+    strobe_ubuf: wgpu::Buffer,
+    strobe_sbuf: wgpu::Buffer,
+    strobe_bg: wgpu::BindGroup,
     metro_sbuf: wgpu::Buffer,
     metro_bg: wgpu::BindGroup,
     ov_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
@@ -568,6 +589,8 @@ impl Renderer {
         let ov_text_ubuf = buf("band lane labels u", 48, uni);
         let scope_text_ubuf = buf("scope readout u", 48, uni);
         let metro_ubuf = buf("metronome u", 64, uni);
+        let strobe_ubuf = buf("strobe u", 64, uni);
+        let strobe_sbuf = buf("strobe data", (STROBE_FLASHES * 16) as u64, wgpu::BufferUsages::STORAGE);
         let metro_sbuf = buf("metronome data", (64 * 16) as u64, wgpu::BufferUsages::STORAGE);
         let bars_ubuf = buf("bars u", 64, uni);
         let bars_sbuf = buf("bars data", 64 * 16, wgpu::BufferUsages::STORAGE);
@@ -675,6 +698,7 @@ impl Renderer {
         let sg_bg = bg(&sg_bgl, &[e_buf(0, &sg_ubuf), e_tex(1, &sg_view)]);
         let ov_bg = bg(&spec_bgl, &[e_buf(0, &ov_ubuf), e_buf(1, &ov_sbuf)]);
         let metro_bg = bg(&spec_bgl, &[e_buf(0, &metro_ubuf), e_buf(1, &metro_sbuf)]);
+        let strobe_bg = bg(&spec_bgl, &[e_buf(0, &strobe_ubuf), e_buf(1, &strobe_sbuf)]);
         let bars_bg = bg(&spec_bgl, &[e_buf(0, &bars_ubuf), e_buf(1, &bars_sbuf)]);
         let hist_bg = bg(&spec_bgl, &[e_buf(0, &hist_ubuf), e_buf(1, &hist_sbuf)]);
         let present_bg = bg(&tex_bgl, &[e_buf(0, &present_ubuf), e_tex(1, &canvas_view), e_samp(2)]);
@@ -775,6 +799,9 @@ impl Renderer {
             viewport: [0.0; 4],
             ov_rect: None,
             metro_ubuf,
+            strobe_ubuf,
+            strobe_sbuf,
+            strobe_bg,
             metro_sbuf,
             metro_bg,
             ov_text: None,
@@ -1441,6 +1468,33 @@ impl Renderer {
             }
             Some(rect)
         });
+        // Strobe: under the overview's left end, centered in the gap above
+        // the panels (the lit arc of the platter's edge, by the lamp).
+        let strobe_rect = match (&p.strobe, ov_rect) {
+            (Some(sv), Some(ov)) => {
+                let ch = self.canvas_size.1 as f32;
+                let unit = ch / 2160.0;
+                let below = [gonio_rect, spec_rect, strip_rect].iter().flatten().map(|r| r[1]).fold(ch, f32::min);
+                let gap = below - (ov[1] + ov[3]);
+                let pitch = (STROBE_PITCH * unit).max(STROBE_MIN_PITCH / shown).min(0.8 * gap).round().max(1.0);
+                let rect = [ov[0], (ov[1] + ov[3] + (gap - pitch) / 2.0).round(), STROBE_DOTS as f32 * pitch, pitch];
+                let k = sv.phases.len().min(STROBE_FLASHES);
+                let data: Vec<[f32; 4]> = (0..STROBE_FLASHES).map(|j| [sv.phases.get(j).copied().unwrap_or(0.0), 0.0, 0.0, 0.0]).collect();
+                self.queue.write_buffer(&self.strobe_sbuf, 0, bytes(&data));
+                self.queue.write_buffer(
+                    &self.strobe_ubuf,
+                    0,
+                    bytes(&[
+                        rect,
+                        [STROBE_DOTS as f32, k.max(1) as f32, pitch, sv.lamp as u32 as f32],
+                        [line_px, p.grid as u32 as f32, 0.0, 3.0],
+                        [1.0, 0.0, 0.0, 0.0],
+                    ]),
+                );
+                (gap > 0.0).then_some(rect)
+            }
+            _ => None,
+        };
         // Metronome: bottom margin, flush with the left margin, centered on
         // the same line as the card.
         let metro_rect = p.metro.and_then(|cols| {
@@ -1872,6 +1926,11 @@ impl Renderer {
             if let (Some(pipe), true) = (&self.pipes.overview, ov_rect.is_some()) {
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, &self.ov_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            if let (Some(pipe), true) = (&self.pipes.overview, strobe_rect.is_some()) {
+                rp.set_pipeline(pipe);
+                rp.set_bind_group(0, &self.strobe_bg, &[]);
                 rp.draw(0..3, 0..1);
             }
             if let (Some(pipe), true) = (&self.pipes.overview, metro_rect.is_some()) {

@@ -268,6 +268,16 @@ shows it, and the card's OUTPUT says so (`44.1 kHz · varispeed +4.0%`,
 `· reverse`): off 1x, playback is no longer bit-exact. TEMPO stays a fact
 about the file.
 
+The strobe window under the overview's left end shows it too, the way a
+turntable's strobe does: the platter's edge carries a bright and a dim dot
+per 1/120 s of tape under a lamp flashing 120 times a second (a neon lamp on
+60 Hz mains), so at exactly 1x the dots stand still, and off speed they
+drift in proportion (+1%: 2.4 dots a second; +0.1%: one dot every 4 s),
+backwards when slow.
+Under a hand or the motor's ramps they shimmer and jump; paused, or at
+exactly -1x, they stand still, as a real strobe's do. With no tape in, the
+lamp is off.
+
 - Playback interpolation (J. O. Smith's bandlimited interpolation: one
   finely tabulated Kaiser-windowed sinc, stretched to cut off exactly at the
   output's Nyquist frequency at every speed) is exact to -146 dB or better

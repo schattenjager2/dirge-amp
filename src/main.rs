@@ -485,6 +485,57 @@ const METRO_FLASH_S: f32 = 0.16;
 /// The ball's spread (Gaussian sigma, in dots) at full focus and at none.
 const METRO_SIGMA: (f32, f32) = (0.3, 3.8);
 
+/// The strobe window: a turntable's speed check. The platter's edge carries
+/// a bright and a dim dot per 1/120 s of tape at 1x, under a lamp that
+/// flashes 120 times a second (a neon lamp on 60 Hz mains). At exactly 1x
+/// the pairs move one pair between flashes and stand still; off speed they
+/// drift, 120 pairs/s per unit of speed off (+1%: 2.4 dots/s, +0.1%: one
+/// dot every 4 s), and under a hand or the motor's ramps they shimmer and
+/// jump, as a real strobe does. Paused (or at exactly -1x) they stand
+/// still, as they do.
+#[derive(Default)]
+struct Strobe {
+    /// The last frame: when (s since `start`) and the tape's position then
+    /// (s of tape).
+    start: Option<Instant>,
+    last: Option<(f64, f64)>,
+    /// Where the dot pairs stood (in pairs, 0-1) at each flash in the last
+    /// frame that had one.
+    phases: Vec<f32>,
+}
+
+const STROBE_HZ: f64 = 120.0;
+
+impl Strobe {
+    /// Bring the strobe up to `now`, the tape at `pos` s (None: no tape).
+    fn update(&mut self, now: Instant, pos: Option<f64>) {
+        let start = *self.start.get_or_insert(now);
+        let t = now.duration_since(start).as_secs_f64();
+        let Some(pos) = pos else {
+            self.last = None;
+            return;
+        };
+        if let Some((t0, p0)) = self.last.filter(|&(t0, _)| t > t0) {
+            // Flashes since the last frame, the tape between the two
+            // frames' positions (the newest few).
+            let (first, last) = ((t0 * STROBE_HZ).floor() as i64 + 1, (t * STROBE_HZ).floor() as i64);
+            if last >= first {
+                let from = first.max(last - render::STROBE_FLASHES as i64 + 1);
+                self.phases = (from..=last)
+                    .map(|n| {
+                        let tf = n as f64 / STROBE_HZ;
+                        let pf = p0 + (pos - p0) * (tf - t0) / (t - t0);
+                        (pf * STROBE_HZ).rem_euclid(1.0) as f32
+                    })
+                    .collect();
+            }
+        } else if self.phases.is_empty() {
+            self.phases = vec![(pos * STROBE_HZ).rem_euclid(1.0) as f32];
+        }
+        self.last = Some((t, pos));
+    }
+}
+
 /// The metronome ball: it travels wall to wall in exactly one measured
 /// beat, so it meets a wall on every beat of the grid behind the TEMPO
 /// reading (and with it the file's kicks, if the reading is right). Where
@@ -725,6 +776,7 @@ struct App {
     art_rx: Option<Receiver<Option<Arc<art::Art>>>>,
     /// The metronome: a ball swinging wall to wall on the measured beat grid.
     metro: Metro,
+    strobe: Strobe,
     meters: Meters,
     sg: Spectrogram,
     rta: Rta,
@@ -819,6 +871,7 @@ impl App {
             art: None,
             art_rx: None,
             metro: Metro::default(),
+            strobe: Strobe::default(),
             meters: Meters::new(),
             sg: Spectrogram::new(),
             rta: Rta::new(),
@@ -1779,6 +1832,7 @@ impl App {
         let mut ov_bands = false;
         let mut ov_n = 0;
         let mut metro_on = false;
+        let mut tape_secs: Option<f64> = None;
         let mut bars_on = false;
         let mut hist_on = false;
         let mut corr = 0.0;
@@ -1803,6 +1857,7 @@ impl App {
                 resample::heard_limit(fsr, player.device_rate as f64, speed)
             };
             let real = (player.audible_pos() - self.k.sync_ms / 1000.0 * sr).max(0.0);
+            tape_secs = Some(real / fsr);
             // The instruments hear what the speakers do. When the output goes
             // silent (paused, or a hand holding the record still), feed them
             // silence on a clock that keeps running, so they settle as after
@@ -1975,6 +2030,7 @@ impl App {
             *c = [*cur, *pk];
         }
 
+        self.strobe.update(now, tape_secs);
         let gsig = (self.k.left, self.k.delay, self.k.band, self.k.zoom);
         if self.gonio_sig != Some(gsig) {
             self.gonio_sig = Some(gsig);
@@ -2051,6 +2107,7 @@ impl App {
             theme: self.k.theme,
             overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm }),
             metro: metro_on.then_some(&self.metro.cols[..]),
+            strobe: Some(render::StrobeView { phases: &self.strobe.phases, lamp: self.player.is_some() }),
             art: (self.k.left == LeftPanel::Art && self.k.layout != LayoutMode::Right && !self.k.compact)
                 .then(|| render::ArtView { art: self.art.as_ref().and_then(|a| a.as_deref()), pending: self.player.is_none() || self.art.is_none() }),
             hist: hist_on.then(|| render::HistView {
@@ -2555,5 +2612,42 @@ mod tape_tests {
         assert_eq!(tape_played(&lens, 1, 999.0, 240.0), Some(1.0));
         assert_eq!(tape_played(&[Some(120.0), None], 0, 60.0, 120.0), None);
         assert_eq!(tape_played(&[], 0, 30.0, 120.0), Some(0.25));
+    }
+}
+
+#[cfg(test)]
+mod strobe_tests {
+    use super::*;
+
+    /// Drift of the strobe's dot pairs (pairs per second, wrapped to the
+    /// nearest whole pair each frame) for a platter at `speed`, over 2 s at
+    /// 60 fps.
+    fn drift(speed: f64) -> f64 {
+        let mut s = Strobe::default();
+        let t0 = Instant::now();
+        let mut first = None;
+        let mut total = 0.0;
+        let mut prev: Option<f32> = None;
+        for f in 0..=120 {
+            let t = f as f64 / 60.0;
+            s.update(t0 + Duration::from_secs_f64(t), Some(10.0 + speed * t));
+            let ph = *s.phases.last().unwrap();
+            if let Some(p) = prev {
+                let d = (ph - p + 0.5).rem_euclid(1.0) - 0.5;
+                total += d as f64;
+            }
+            first.get_or_insert(ph);
+            prev = Some(ph);
+        }
+        total / 2.0
+    }
+
+    /// Still at 1x, paused and at -1x; 1.2 pairs/s at +1%; -0.12 at -0.1%.
+    #[test]
+    fn strobe_drifts_with_the_speed() {
+        for (speed, want) in [(1.0, 0.0), (0.0, 0.0), (-1.0, 0.0), (1.01, 1.2), (0.999, -0.12)] {
+            let d = drift(speed);
+            assert!((d - want).abs() < 0.02, "speed {speed}: {d:.3} dots/s, want {want}");
+        }
     }
 }
