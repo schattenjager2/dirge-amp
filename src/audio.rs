@@ -408,9 +408,10 @@ struct Shared {
 /// Audio buffer size requested from the device (frames): about 12 ms.
 const BUFFER_FRAMES: u32 = 512;
 
-/// Turntable feel: after the hand lets go, the motor changes the platter's
-/// speed by 1x over this long (s), toward 1x when playing or a stop when
-/// paused, like a high-torque direct-drive deck.
+/// Turntable feel: the motor changes the platter's speed by 1x over this
+/// long (s), toward 1x when playing or a stop when paused, like a
+/// high-torque direct-drive deck: after the hand lets go, and on play /
+/// pause.
 const SPIN_UP_S: f64 = 0.15;
 /// The platter follows the hand through this much smoothing (s), so speed
 /// changes at the screen's frame rate don't step audibly.
@@ -621,11 +622,12 @@ fn build(
     let mut track = track;
     let mut total = track.frames() as f64;
     let mut generation: u64 = 0;
-    // Platter speed, and whether the motor is bringing it back to speed
-    // after a hand let go.
+    // Platter speed, and whether the motor is bringing it to speed (or to a
+    // stop) after a hand let go or play / pause.
     let mut speed: f64 = 1.0;
     let mut spinning_up = false;
     let mut was_grabbed = false;
+    let mut was_playing = shared.playing.load(Ordering::Relaxed);
     let hand_k = 1.0 - (-1.0 / (HAND_SMOOTH_S * dev_sr)).exp();
     let torque = 1.0 / (SPIN_UP_S * dev_sr);
 
@@ -641,15 +643,18 @@ fn build(
                 let (hand_pos, hand_vel, hand_at) = *shared.hand.lock().unwrap();
                 let file_sr = track.sample_rate as f64;
                 let now = Instant::now();
-                let motor = shared.playing.load(Ordering::Relaxed) && pos < total;
+                let playing = shared.playing.load(Ordering::Relaxed);
+                let motor = playing && pos < total;
                 // Letting go hands the platter, at whatever speed the hand
                 // left it, to the motor: it pulls it to 1x when playing and
                 // to a stop when paused, at the same torque either way, so a
                 // throw carries the same weight whether or not it's playing.
-                if was_grabbed && !grab {
+                // Play / pause is the same motor starting or stopping.
+                if (was_grabbed && !grab) || playing != was_playing {
                     spinning_up = true;
                 }
                 was_grabbed = grab;
+                was_playing = playing;
                 let goal = if motor { 1.0 } else { 0.0 };
                 if !grab && !spinning_up {
                     speed = goal;
