@@ -33,6 +33,14 @@ pub trait Audio: Frames {
     /// stretched in time, so analyzing the file as if its rate were
     /// rate x s gives exactly what analyzing the speakers' output would.
     fn rate(&self) -> f64;
+    /// The playback speed it's heard at (rate / the file's own rate).
+    fn speed(&self) -> f64 {
+        1.0
+    }
+    /// Frequency (Hz, as heard) above which the speakers get nothing.
+    fn limit(&self) -> f64 {
+        f64::INFINITY
+    }
 }
 
 impl Audio for Track {
@@ -49,10 +57,15 @@ impl Audio for Track {
 ///
 /// `rate` is the rate it's heard at: the file's rate times the playback
 /// speed (see Audio::rate).
+///
+/// `limit`: when the playback filter is in the path (any speed but 1x, or
+/// a device at another rate), the frequency (Hz, as heard) above which the
+/// speakers get nothing (resample::heard_limit); infinite when bit-exact.
 pub struct Heard<'a> {
     pub track: &'a Track,
     pub end: i64,
     pub rate: f64,
+    pub limit: f64,
 }
 
 impl Frames for Heard<'_> {
@@ -64,6 +77,12 @@ impl Frames for Heard<'_> {
 impl Audio for Heard<'_> {
     fn rate(&self) -> f64 {
         self.rate
+    }
+    fn speed(&self) -> f64 {
+        self.rate / self.track.sample_rate as f64
+    }
+    fn limit(&self) -> f64 {
+        self.limit
     }
 }
 
@@ -85,6 +104,12 @@ impl<A: Audio + ?Sized> Frames for Mirrored<'_, A> {
 impl<A: Audio + ?Sized> Audio for Mirrored<'_, A> {
     fn rate(&self) -> f64 {
         self.src.rate()
+    }
+    fn speed(&self) -> f64 {
+        self.src.speed()
+    }
+    fn limit(&self) -> f64 {
+        self.src.limit()
     }
 }
 
@@ -300,7 +325,27 @@ impl Biquad {
 
 /// FFT spectrum analyzer, log-frequency, dBFS-calibrated: a full-scale sine
 /// reads 0 dB (before tilt).
+/// 4-term Blackman-Harris window of `n` points: ~92 dB sidelobe rejection,
+/// so the noise floor you see is the music's, not the window's leakage.
+pub(crate) fn blackman_harris(n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| {
+            let x = 2.0 * PI * i as f64 / (n - 1) as f64;
+            (0.35875 - 0.48829 * x.cos() + 0.14128 * (2.0 * x).cos() - 0.01168 * (3.0 * x).cos()) as f32
+        })
+        .collect()
+}
+
+/// Frames of track in an analysis window of `base` frames at 1x, at playback
+/// speed `speed`: the window spans the same heard time at any speed (so the
+/// same frequency resolution), up to the FFT's length.
+pub(crate) fn heard_window(base: usize, speed: f64, fft_len: usize) -> usize {
+    ((base as f64 * speed).round() as usize).clamp(16, fft_len)
+}
+
 pub struct Spectrum {
+    /// Window length at 1x; at speed s it spans window_len x s frames of
+    /// track (the same heard time), zero-padded to fft_len.
     window_len: usize,
     fft_len: usize, // window_len * zero-pad factor; zero-padding interpolates the spectrum
     fft: Arc<dyn RealToComplex<f32>>,
@@ -328,15 +373,7 @@ impl Spectrum {
     pub fn new(window_len: usize, pad: usize, columns: usize) -> Self {
         let fft_len = window_len * pad;
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(fft_len);
-        // 4-term Blackman-Harris: ~92 dB sidelobe rejection, so the noise floor
-        // you see is the music's, not the window's leakage.
-        let window: Vec<f32> = (0..window_len)
-            .map(|i| {
-                let x = 2.0 * PI * i as f64 / (window_len - 1) as f64;
-                (0.35875 - 0.48829 * x.cos() + 0.14128 * (2.0 * x).cos() - 0.01168 * (3.0 * x).cos())
-                    as f32
-            })
-            .collect();
+        let window = blackman_harris(window_len);
         let wsum: f32 = window.iter().sum();
         Self {
             window_len,
@@ -369,12 +406,18 @@ impl Spectrum {
     /// `dt` is the time since the last update (seconds), for ballistics.
     pub fn update<A: Audio + ?Sized>(&mut self, track: &A, pos: f64, dt: f32) {
         self.sample_rate = track.rate();
-        let start = pos as i64 - self.window_len as i64 / 2;
+        let limit = track.limit();
+        let n = heard_window(self.window_len, track.speed(), self.fft_len);
+        if n != self.window.len() {
+            self.window = blackman_harris(n);
+            self.amp_scale = 2.0 / self.window.iter().sum::<f32>();
+        }
+        let start = pos as i64 - n as i64 / 2;
         for (i, w) in self.window.iter().enumerate() {
             let (l, r) = track.frame(start + i as i64);
             self.input[i] = 0.5 * (l + r) * w;
         }
-        self.input[self.window_len..].fill(0.0);
+        self.input[n..].fill(0.0);
         self.fft
             .process_with_scratch(&mut self.input, &mut self.output, &mut self.scratch)
             .expect("fft");
@@ -397,9 +440,10 @@ impl Spectrum {
             let f_mid = (f_lo * f_hi).sqrt();
             let b_lo = f_lo / hz_per_bin;
             let b_hi = f_hi / hz_per_bin;
-            if b_lo >= (nbins - 1) as f32 {
+            if b_lo >= (nbins - 1) as f32 || f_lo as f64 >= limit {
                 // Above the Nyquist frequency of what's heard (the record
-                // turning slowly): there's nothing there.
+                // turning slowly), or above the playback filter: there's
+                // nothing there.
                 self.raw[c] = DB_BOTTOM;
                 continue;
             }
@@ -523,7 +567,7 @@ mod tests {
         let sr = 48000;
         for s in [0.92f32, 1.08] {
             let t = sine(1000.0 / s, 0.5, sr, 1.0);
-            let heard = Heard { track: &t, end: i64::MAX, rate: sr as f64 * s as f64 };
+            let heard = Heard { track: &t, end: i64::MAX, rate: sr as f64 * s as f64, limit: f64::INFINITY };
             let mut a = Spectrum::new(8192, 4, 1600);
             a.tilt = 0.0;
             a.update(&heard, 24000.0, 1.0);
@@ -543,7 +587,7 @@ mod tests {
     #[test]
     fn spectrum_at_a_crawl() {
         let t = sine(10000.0, 0.5, 48000, 1.0);
-        let heard = Heard { track: &t, end: i64::MAX, rate: 48000.0 * 0.06 };
+        let heard = Heard { track: &t, end: i64::MAX, rate: 48000.0 * 0.06, limit: f64::INFINITY };
         let mut a = Spectrum::new(8192, 4, 1600);
         a.update(&heard, 24000.0, 1.0);
         // 10 kHz in the file is heard at 600 Hz; 5 kHz and up is empty.

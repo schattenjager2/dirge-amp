@@ -14,6 +14,7 @@ mod shortlist;
 mod spectrogram;
 mod strip;
 mod tempo;
+mod varispeed_test;
 mod text;
 mod theme;
 
@@ -1586,6 +1587,13 @@ impl App {
             let speed = if player.output_silent() { self.speed } else { player.speed().abs().max(audio::QUIET_SPEED) };
             let sr = fsr * speed;
             let backwards = !player.output_silent() && player.speed() < 0.0;
+            // Off 1x (or through a resampling device) the playback filter is
+            // in the path, and the speakers' band ends where it cuts off.
+            let limit = if !player.resampled && speed == 1.0 {
+                f64::INFINITY
+            } else {
+                resample::heard_limit(fsr, player.device_rate as f64, speed)
+            };
             let real = (player.audible_pos() - self.k.sync_ms / 1000.0 * sr).max(0.0);
             // The instruments hear what the speakers do. When the output goes
             // silent (paused, or a hand holding the record still), feed them
@@ -1602,7 +1610,7 @@ impl App {
                 }
                 (real, i64::MAX)
             };
-            let heard = analysis::Heard { track: &track, end: heard_end, rate: sr };
+            let heard = analysis::Heard { track: &track, end: heard_end, rate: sr, limit };
             // Band focus applies to the left panel and correlation meter too
             // (the stack has no single stereo image, so it shows full range).
             let band = match self.k.band {
@@ -1660,7 +1668,7 @@ impl App {
                 metro_on = true;
             }
             if self.k.right == RightPanel::Spectrogram && self.k.layout != LayoutMode::Gonio {
-                self.sg.update(&track, sr, real, SPAN_S[self.k.span], TILT[self.k.tilt]);
+                self.sg.update(&track, sr, limit, real, SPAN_S[self.k.span], TILT[self.k.tilt]);
                 sg_pos = Some((real, fsr));
             }
             if self.k.left == LeftPanel::Histogram && self.k.layout != LayoutMode::Right {
@@ -2223,6 +2231,13 @@ fn main() {
                         std::process::exit(2);
                     }
                 }
+            }
+            "--varispeed-test" => {
+                // Dev tool: do the instruments show what the speakers get at
+                // a held speed? Optional FILE adds music to the tone chord.
+                let f = args.next().map(PathBuf::from);
+                varispeed_test::run(f.as_deref());
+                return;
             }
             "--resample-test" => {
                 // Dev tool: measure the playback interpolator, then exit.

@@ -408,6 +408,7 @@ struct Shared {
     hand: Mutex<(f64, f64, Instant)>,
 }
 
+
 impl Shared {
     fn new(track: Arc<Track>, varispeed: f64) -> Self {
         Shared {
@@ -427,6 +428,35 @@ impl Shared {
             hand: Mutex::new((0.0, 0.0, Instant::now())),
         }
     }
+}
+
+/// Play `track` through the deck, offline, at the file's own rate: the motor
+/// brings it to set speed `speed` (negative: reverse) from position `from`
+/// (frames), then `secs` seconds of exactly what the speakers would get are
+/// recorded. Returns the recording and the track position where it starts.
+/// For `--varispeed-test`.
+pub fn record_deck(track: Arc<Track>, speed: f64, from: f64, secs: f64) -> (Track, f64) {
+    let sr = track.sample_rate as f64;
+    let shared = Shared::new(track.clone(), 1.0);
+    shared.seek.store(from.to_bits(), Ordering::Relaxed);
+    let mut deck = Deck::new(track.clone(), &shared, sr, 2);
+    let mut buf = vec![0.0f32; 1024];
+    deck.render(&shared, &mut buf, Instant::now(), 0.0);
+    shared.varispeed.store(speed.to_bits(), Ordering::Relaxed);
+    // Let the motor settle (up to 2x in 0.3 s), then a buffer more.
+    for _ in 0..((0.4 * sr) as usize / 512) {
+        deck.render(&shared, &mut buf, Instant::now(), 0.0);
+    }
+    assert_eq!(deck.speed, speed, "the motor should hold the set speed");
+    let start = deck.pos;
+    let n = (secs * sr) as usize;
+    let mut samples = Vec::with_capacity(2 * n + 1024);
+    while samples.len() < 2 * n {
+        deck.render(&shared, &mut buf, Instant::now(), 0.0);
+        samples.extend_from_slice(&buf);
+    }
+    samples.truncate(2 * n);
+    (Track { name: "recording".into(), sample_rate: track.sample_rate, samples, info: Default::default() }, start)
 }
 
 /// Audio buffer size requested from the device (frames): about 12 ms.
@@ -460,6 +490,7 @@ pub struct Player {
     pub track: Arc<Track>,
     /// True when the device refused the file's rate and we resample.
     pub resampled: bool,
+    pub device_rate: u32,
     generation: u64,
     shared: Arc<Shared>,
     _stream: cpal::Stream,
@@ -509,7 +540,7 @@ impl Player {
             eprintln!("output: {device_rate} Hz (resampled)");
         }
         let resampled = device_rate != track.sample_rate;
-        Ok(Self { track, resampled, generation: 0, shared, _stream: stream })
+        Ok(Self { track, resampled, device_rate, generation: 0, shared, _stream: stream })
     }
 
     /// Continue into `next` without a gap when the current track ends. Only
@@ -908,11 +939,19 @@ mod tests {
             name: "t".into(),
             sample_rate: SR as u32,
             samples: (0..(8.0 * SR) as usize)
-                .flat_map(|_| {
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    let v = ((x >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.4;
+                .flat_map(|i| {
+                    let v = if std::env::var_os("NOISE").is_some() {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        ((x >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.4
+                    } else {
+                        // A chord of steady tones, 40 Hz to 8 kHz.
+                        [40.0, 100.0, 250.0, 630.0, 1600.0, 4000.0, 8000.0]
+                            .iter()
+                            .map(|f| (0.08 * (TAU * f * i as f64 / SR).sin()) as f32)
+                            .sum()
+                    };
                     [v, v]
                 })
                 .collect(),
@@ -953,7 +992,7 @@ mod tests {
                     }
                     (d.pos, i64::MAX)
                 };
-                let heard = crate::analysis::Heard { track: &t, end, rate };
+                let heard = crate::analysis::Heard { track: &t, end, rate, limit: f64::INFINITY };
                 app.update(&heard, pos, 1.0 / 60.0, Resolution::Third, Response::Fast);
                 ma.update(&heard, pos, 1.0 / 60.0);
                 if f >= 60 {

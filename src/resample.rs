@@ -35,6 +35,14 @@ fn rho() -> f64 {
     0.5 / (0.5 + a / (57.44 * NZ as f64))
 }
 
+/// The frequency (Hz, as heard) where playback through the interpolator
+/// cuts off (its -6 dB point): content above it doesn't reach the speakers.
+/// `speed` is the platter's; the device rate bounds it when speeding up,
+/// the file's band when slowing down.
+pub fn heard_limit(file_rate: f64, device_rate: f64, speed: f64) -> f64 {
+    0.5 * rho() * device_rate.min(file_rate * speed.abs())
+}
+
 fn kaiser_beta(a: f64) -> f64 {
     if a > 50.0 { 0.1102 * (a - 8.7) } else { 0.5842 * (a - 21.0).powf(0.4) + 0.07886 * (a - 21.0) }
 }

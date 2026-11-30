@@ -231,6 +231,7 @@ pub struct Rta {
     /// Audio::rate). A new rate retunes them in place, state kept, so the
     /// bands follow the record through speed changes without restarting.
     fs: f64,
+    limit: f64,
     bands: Vec<Band>,
     /// Next track frame to process.
     next: Option<i64>,
@@ -251,6 +252,7 @@ impl Rta {
         Self {
             config: None,
             fs: 0.0,
+            limit: f64::INFINITY,
             bands: Vec::new(),
             next: None,
             weight: 0.0,
@@ -265,8 +267,10 @@ impl Rta {
         self.next = None;
     }
 
-    /// Band filters for `res` at rate `fs`.
-    fn design(res: Resolution, fs: f64) -> Vec<[Section; 3]> {
+    /// Band filters for `res` at rate `fs`, for audio with nothing above
+    /// `limit` Hz (the playback filter's cutoff): a band reaching past it
+    /// ends there.
+    fn design(res: Resolution, fs: f64, limit: f64) -> Vec<[Section; 3]> {
         let half = match res {
             Resolution::Third => 10f64.powf(1.0 / 20.0),
             Resolution::Octave => 10f64.powf(3.0 / 20.0),
@@ -274,8 +278,10 @@ impl Rta {
         bands(res)
             .into_iter()
             .map(|(fm, _, _)| {
-                let (fl, fh) = (fm / half, fm * half);
-                if fh < 0.45 * fs {
+                let (fl, fh) = (fm / half, (fm * half).min(limit));
+                if fl >= fh {
+                    [Section::ZERO, Section::THROUGH, Section::THROUGH]
+                } else if fh < 0.45 * fs {
                     bandpass(fl, fh, fs)
                 } else if fl < 0.45 * fs {
                     highpass(fl, fs)
@@ -287,19 +293,21 @@ impl Rta {
             .collect()
     }
 
-    /// Tune the filters for rate `fs`, keeping their state.
-    fn retune(&mut self, res: Resolution, fs: f64) {
-        if fs != self.fs {
-            for (b, f) in self.bands.iter_mut().zip(Self::design(res, fs)) {
+    /// Tune the filters for rate `fs` (and band limit), keeping their state.
+    fn retune(&mut self, res: Resolution, fs: f64, limit: f64) {
+        if fs != self.fs || limit != self.limit {
+            for (b, f) in self.bands.iter_mut().zip(Self::design(res, fs, limit)) {
                 b.f = f;
             }
             self.fs = fs;
+            self.limit = limit;
         }
     }
 
     fn build(&mut self, fs: f64, res: Resolution) {
-        self.bands = Self::design(res, fs).into_iter().map(|f| Band { f, st: Default::default(), pow: [0.0; 3] }).collect();
+        self.bands = Self::design(res, fs, f64::INFINITY).into_iter().map(|f| Band { f, st: Default::default(), pow: [0.0; 3] }).collect();
         self.fs = fs;
+        self.limit = f64::INFINITY;
         let n = self.bands.len();
         self.level = vec![SILENT_DB; n];
         self.peak = vec![SILENT_DB; n];
@@ -320,6 +328,7 @@ impl Rta {
     /// peak hold).
     pub fn update<A: Audio + ?Sized>(&mut self, track: &A, pos: f64, dt: f32, res: Resolution, response: Response) {
         let fs = track.rate();
+        let limit = track.limit();
         if self.config != Some(res) {
             self.build(fs, res);
         }
@@ -357,13 +366,13 @@ impl Rta {
         // than jumping at the end. A seek's replay is at the current speed.
         let sweep = !fresh && fs0 != fs && n > 0;
         if !sweep {
-            self.retune(res, fs);
+            self.retune(res, fs, limit);
         }
         let mut k = 1.0 - (-1.0 / (response.tau() * fs)).exp();
         for (j, i) in frames.enumerate() {
             if sweep && j as i64 % SWEEP_STEP == 0 {
                 let f = fs0 + (fs - fs0) * ((j as i64 + SWEEP_STEP / 2).min(n) as f64 / n as f64);
-                self.retune(res, f);
+                self.retune(res, f, limit);
                 k = 1.0 - (-1.0 / (response.tau() * f)).exp();
             }
             let (l, r) = track.frame(i);
@@ -383,7 +392,7 @@ impl Rta {
                 self.weight += (1.0 - self.weight) * k;
             }
         }
-        self.retune(res, fs);
+        self.retune(res, fs, limit);
         self.next = Some(end);
         let norm = 1.0 / self.weight.max(1e-9);
 
@@ -475,7 +484,7 @@ mod tests {
         let sr = 48000u32;
         for s in [0.92, 1.08] {
             let t = tone(1000.0 / s, sr, 1.0, 1.0);
-            let heard = crate::analysis::Heard { track: &t, end: i64::MAX, rate: sr as f64 * s };
+            let heard = crate::analysis::Heard { track: &t, end: i64::MAX, rate: sr as f64 * s, limit: f64::INFINITY };
             let mut r = Rta::new();
             r.update(&heard, t.frames() as f64 - 1.0, 0.016, Resolution::Third, Response::Fast);
             let i = bands(Resolution::Third).iter().position(|x| x.1 == "1k").unwrap();
@@ -487,7 +496,7 @@ mod tests {
         let mut r = Rta::new();
         r.update(&t, sr as f64, 0.016, Resolution::Third, Response::Fast);
         let w = r.weight;
-        let heard = crate::analysis::Heard { track: &t, end: i64::MAX, rate: sr as f64 * 1.04 };
+        let heard = crate::analysis::Heard { track: &t, end: i64::MAX, rate: sr as f64 * 1.04, limit: f64::INFINITY };
         r.update(&heard, sr as f64 + 800.0, 0.016, Resolution::Third, Response::Fast);
         assert!(r.weight >= w, "time weighting restarted");
     }
@@ -497,7 +506,7 @@ mod tests {
     #[test]
     fn bars_at_a_crawl() {
         let t = tone(10000.0, 48000, 1.0, 1.0);
-        let heard = crate::analysis::Heard { track: &t, end: i64::MAX, rate: 48000.0 * 0.06 };
+        let heard = crate::analysis::Heard { track: &t, end: i64::MAX, rate: 48000.0 * 0.06, limit: f64::INFINITY };
         let mut r = Rta::new();
         r.update(&heard, t.frames() as f64 - 1.0, 0.016, Resolution::Third, Response::Fast);
         let b = bands(Resolution::Third);

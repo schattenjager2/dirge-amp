@@ -7,7 +7,6 @@
 //! calibrated like the spectrum analyzer (a full-scale sine reads 0 dB);
 //! position is the power balance between R and L at that frequency.
 
-use std::f64::consts::PI;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,6 +49,8 @@ pub struct Spectrogram {
     /// the rate it's heard at, which the rows' frequencies are mapped for.
     sample_rate: u32,
     heard_rate: f64,
+    /// Frequency above which the speakers get nothing (see Heard::limit).
+    limit: f64,
     /// Track frames between columns.
     pub hop: f64,
     /// Newest column computed, and the oldest column filled in so far.
@@ -68,12 +69,7 @@ impl Spectrogram {
         let fft_len = WINDOW * PAD;
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(fft_len);
         // 4-term Blackman-Harris, as in the spectrum analyzer.
-        let window: Vec<f32> = (0..WINDOW)
-            .map(|i| {
-                let x = 2.0 * PI * i as f64 / (WINDOW - 1) as f64;
-                (0.35875 - 0.48829 * x.cos() + 0.14128 * (2.0 * x).cos() - 0.01168 * (3.0 * x).cos()) as f32
-            })
-            .collect();
+        let window = crate::analysis::blackman_harris(WINDOW);
         let wsum: f32 = window.iter().sum();
         Self {
             inputs: [fft.make_input_vec(), fft.make_input_vec()],
@@ -87,6 +83,7 @@ impl Spectrogram {
             row_freq: Vec::new(),
             sample_rate: 0,
             heard_rate: 0.0,
+            limit: f64::INFINITY,
             hop: 1.0,
             newest: None,
             oldest: 0,
@@ -110,6 +107,15 @@ impl Spectrogram {
 
     fn map_rows(&mut self, sr: f64) {
         self.heard_rate = sr;
+        // The window spans the same heard time at any speed (see
+        // analysis::heard_window).
+        if self.sample_rate > 0 {
+            let n = crate::analysis::heard_window(WINDOW, sr / self.sample_rate as f64, WINDOW * PAD);
+            if n != self.window.len() {
+                self.window = crate::analysis::blackman_harris(n);
+                self.amp_scale = 2.0 / self.window.iter().sum::<f32>();
+            }
+        }
         let hz_per_bin = (sr / (WINDOW * PAD) as f64) as f32;
         let nbins = WINDOW * PAD / 2 + 1;
         let ratio = F_MAX / F_MIN;
@@ -122,8 +128,9 @@ impl Spectrogram {
             let mid = (lo * hi).sqrt();
             self.row_freq.push(mid);
             let (a, b) = (lo / hz_per_bin, hi / hz_per_bin);
-            self.rows.push(if a >= (nbins - 1) as f32 {
-                // Above the Nyquist frequency of what's heard: nothing there.
+            self.rows.push(if a >= (nbins - 1) as f32 || lo as f64 >= self.limit {
+                // Above the Nyquist frequency of what's heard, or the
+                // playback filter's cutoff (`limit`): nothing there.
                 RowMap::Silent
             } else if b - a >= 1.0 {
                 RowMap::Range(a.ceil() as usize, (b.floor() as usize).min(nbins - 1))
@@ -139,14 +146,16 @@ impl Spectrogram {
     /// shows in the history as it happened (a repaint after a seek uses the
     /// speed then). `span_secs` is the visible span of tape time; `tilt` is
     /// dB/octave around 1 kHz, as on the spectrum.
-    pub fn update(&mut self, track: &Track, heard_rate: f64, pos: f64, span_secs: f64, tilt: f32) {
+    pub fn update(&mut self, track: &Track, heard_rate: f64, limit: f64, pos: f64, span_secs: f64, tilt: f32) {
         self.uploads.clear();
         self.reset = false;
         if self.sample_rate != track.sample_rate {
             self.sample_rate = track.sample_rate;
             self.key = None;
+            self.heard_rate = 0.0;
         }
-        if self.heard_rate != heard_rate {
+        if self.heard_rate != heard_rate || self.limit != limit {
+            self.limit = limit;
             self.map_rows(heard_rate);
         }
         let key = (span_secs.to_bits(), tilt.to_bits());
@@ -193,14 +202,15 @@ impl Spectrogram {
         if center < 0 {
             return vec![[SILENT_DB, 0.0]; ROWS];
         }
-        let start = center - WINDOW as i64 / 2;
+        let n = self.window.len();
+        let start = center - n as i64 / 2;
         for (i, w) in self.window.iter().enumerate() {
             let (l, r) = track.frame(start + i as i64);
             self.inputs[0][i] = l * w;
             self.inputs[1][i] = r * w;
         }
         for c in 0..2 {
-            self.inputs[c][WINDOW..].fill(0.0);
+            self.inputs[c][n..].fill(0.0);
             self.fft
                 .process_with_scratch(&mut self.inputs[c], &mut self.outputs[c], &mut self.scratch)
                 .expect("fft");
@@ -244,6 +254,7 @@ impl Spectrogram {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f64::consts::PI;
 
     /// A full-scale 1 kHz tone, hard left: the row containing 1 kHz reads
     /// ~0 dB of *mid* level (-6 dB, since mid = (L+R)/2) and pan -1.

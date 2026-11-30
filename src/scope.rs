@@ -220,7 +220,7 @@ mod tests {
         // 100 Hz rising sawtooth, mono.
         let samples = (0..sr as usize).flat_map(|i| { let v = ((i % 480) as f32 / 480.0 - 0.5) * 0.8; [v, v] }).collect();
         let t = Track { name: "t".into(), sample_rate: sr, samples, info: Default::default() };
-        let heard = Heard { track: &t, end: i64::MAX, rate: sr as f64 };
+        let heard = Heard { track: &t, end: i64::MAX, rate: sr as f64, limit: f64::INFINITY };
         let p = ScopeParams {
             span: 960.0,
             points: 960,
