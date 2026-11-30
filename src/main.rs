@@ -5,6 +5,8 @@ mod labels;
 mod meters;
 mod audio;
 mod render;
+mod resample;
+mod resample_test;
 mod rta;
 mod scope;
 mod settings;
@@ -2165,6 +2167,11 @@ fn main() {
                         std::process::exit(2);
                     }
                 }
+            }
+            "--resample-test" => {
+                // Dev tool: measure the playback interpolator, then exit.
+                resample_test::run();
+                return;
             }
             "--tempo" => {
                 // Dev tool: print the tempo analysis of each file, then exit.

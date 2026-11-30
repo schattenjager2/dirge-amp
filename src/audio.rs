@@ -427,9 +427,6 @@ pub const MAX_SPEED: f64 = 8.0;
 /// Below this speed the output fades out: a record held still (or barely
 /// moving) is silent, not a frozen sample value.
 pub const QUIET_SPEED: f64 = 0.06;
-/// Anti-aliasing kernels for these speeds; the kernel for the next faster
-/// speed is used.
-const SPEED_STEPS: [f64; 7] = [1.0, 1.5, 2.0, 3.0, 4.0, 6.0, MAX_SPEED];
 
 pub struct Player {
     /// The track being heard (it changes over to a queued track only once
@@ -610,12 +607,10 @@ fn build(
     // match this is 1.0, the position stays an integer, and samples pass
     // through untouched.
     let step = track.sample_rate as f64 / dev_sr;
-    // Otherwise (resampling, or the record moving at another speed under a
-    // hand): band-limited interpolation, low-passed below the lower of the
-    // two Nyquist frequencies, and lower still the faster the record turns,
-    // so a fast spin doesn't alias.
-    let base_cut = 0.5 * (1.0 / step).min(1.0);
-    let kernels: Vec<SincTable> = SPEED_STEPS.iter().map(|v| SincTable::new(base_cut / v)).collect();
+    // Otherwise (resampling, or the record at another speed): band-limited
+    // interpolation with its cutoff at exactly the output's Nyquist frequency
+    // for the speed of the moment (see resample.rs).
+    let interp = crate::resample::shared();
     let mut pos: f64 = 0.0;
     // DIRGE_MUTE=1: output silence but keep the clock running (for testing).
     let mute = std::env::var_os("DIRGE_MUTE").is_some_and(|v| v != "0");
@@ -694,9 +689,7 @@ fn build(
                         let s = if t == 0.0 && step == 1.0 && speed == 1.0 {
                             track.frame(i as i64)
                         } else {
-                            let v = speed.abs();
-                            let k = SPEED_STEPS.iter().position(|&x| v <= x).unwrap_or(SPEED_STEPS.len() - 1);
-                            kernels[k].at(&track, i as i64, t)
+                            interp.at(&track, pos, step * speed)
                         };
                         let g = (speed.abs() / QUIET_SPEED).min(1.0) as f32;
                         pos += step * speed;
@@ -736,71 +729,6 @@ fn build(
             None,
         )
         .map_err(|e| e.to_string())
-}
-
-/// Windowed-sinc interpolation kernel for resampling: a Kaiser-windowed sinc
-/// (beta 9, about 90 dB stopband), cut off at `cutoff` (fraction of the input
-/// rate), tabulated at PHASES fractional positions and linearly interpolated
-/// between them. Each row is normalized to unity gain at DC.
-struct SincTable {
-    rows: Vec<[f32; 2 * SINC_HALF]>,
-}
-
-const SINC_HALF: usize = 32;
-const SINC_PHASES: usize = 256;
-
-fn bessel_i0(x: f64) -> f64 {
-    let (mut sum, mut term, mut k) = (1.0, 1.0, 1.0);
-    while term > 1e-12 * sum {
-        term *= (x / (2.0 * k)) * (x / (2.0 * k));
-        sum += term;
-        k += 1.0;
-    }
-    sum
-}
-
-impl SincTable {
-    fn new(cutoff: f64) -> Self {
-        let fc = cutoff * 0.97; // leave a little transition band
-        let beta = 9.0;
-        let half = SINC_HALF as f64;
-        let rows = (0..=SINC_PHASES)
-            .map(|p| {
-                let frac = p as f64 / SINC_PHASES as f64;
-                let mut row = [0.0f64; 2 * SINC_HALF];
-                for (k, v) in row.iter_mut().enumerate() {
-                    // Distance from the output position to input sample i - HALF + 1 + k.
-                    let t = (k as f64 - half + 1.0) - frac;
-                    let x = 2.0 * fc * t;
-                    let sinc = if x.abs() < 1e-12 { 1.0 } else { (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x) };
-                    let r = t / half;
-                    let w = if r.abs() < 1.0 { bessel_i0(beta * (1.0 - r * r).sqrt()) / bessel_i0(beta) } else { 0.0 };
-                    *v = 2.0 * fc * sinc * w;
-                }
-                let sum: f64 = row.iter().sum();
-                row.map(|v| (v / sum) as f32)
-            })
-            .collect();
-        Self { rows }
-    }
-
-    /// Interpolated stereo frame at track position `i + frac`.
-    #[inline]
-    fn at(&self, track: &Track, i: i64, frac: f64) -> (f32, f32) {
-        let x = frac * SINC_PHASES as f64;
-        let p = (x.floor() as usize).min(SINC_PHASES - 1);
-        let w = (x - p as f64) as f32;
-        let (a, b) = (&self.rows[p], &self.rows[p + 1]);
-        let (mut l, mut r) = (0.0f32, 0.0f32);
-        let base = i - SINC_HALF as i64 + 1;
-        for k in 0..2 * SINC_HALF {
-            let c = a[k] + (b[k] - a[k]) * w;
-            let (sl, sr) = track.frame(base + k as i64);
-            l += sl * c;
-            r += sr * c;
-        }
-        (l, r)
-    }
 }
 
 /// What the sound hardware is doing right now, from the kernel's ALSA state
@@ -857,37 +785,5 @@ mod tests {
         let mut v = vec!["10 b.wav", "2 a.wav", "01 c.wav", "1 d.wav", "Track 11", "track 9"];
         v.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(v, ["1 d.wav", "01 c.wav", "2 a.wav", "10 b.wav", "track 9", "Track 11"]);
-    }
-
-    use super::*;
-
-    /// Resampling a 1 kHz sine from 44.1 to 48 kHz: the output matches the
-    /// exact sine at the new rate to better than -90 dB.
-    #[test]
-    fn sinc_resampler_is_clean() {
-        let (sr_in, sr_out) = (44100.0f64, 48000.0f64);
-        let f = 1000.0;
-        let n = 44100;
-        let samples: Vec<f32> = (0..n)
-            .flat_map(|i| {
-                let v = (2.0 * std::f64::consts::PI * f * i as f64 / sr_in).sin() as f32 * 0.5;
-                [v, v]
-            })
-            .collect();
-        let t = Track { name: "t".into(), sample_rate: sr_in as u32, samples, info: Default::default() };
-        let step = sr_in / sr_out;
-        let k = SincTable::new(0.5 * (1.0 / step).min(1.0));
-        let mut err = 0.0f64;
-        let mut sig = 0.0f64;
-        for j in 1000..40000 {
-            let pos = j as f64 * step;
-            let (l, _) = k.at(&t, pos.floor() as i64, pos - pos.floor());
-            let want = (2.0 * std::f64::consts::PI * f * j as f64 / sr_out).sin() * 0.5;
-            err += (l as f64 - want).powi(2);
-            sig += want * want;
-        }
-        let db = 10.0 * (err / sig).log10();
-        println!("resampler error: {db:.1} dB");
-        assert!(db < -90.0, "{db}");
     }
 }
