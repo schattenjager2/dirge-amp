@@ -199,22 +199,31 @@ impl FileLoudness {
         Self { block_len, energy, integrated, lra, true_peak_db: db(true_peak), env_peak, env_ms, hist: None, bands: Vec::new() }
     }
 
-    /// Overview columns: `n` columns of `dt` seconds starting at `t0` seconds.
-    /// Each is (RMS, peak, stereo position, has audio): RMS from mean power
+    /// Blocks [a, b) in overview column `k`, where columns of `span_s / per_span`
+    /// seconds tile the track from 0. Exact integer arithmetic: a column's
+    /// edges must not depend on where the strip has scrolled to, or float
+    /// rounding moves an edge across a block boundary from one frame to the
+    /// next and the column flickers (a loud neighbouring block in, then out).
+    fn column_blocks(&self, sample_rate: u32, span_s: u32, per_span: usize, k: i64, len: usize) -> Option<(usize, usize)> {
+        let edge = |k: i64| (k as i128 * span_s as i128 * sample_rate as i128).div_euclid(per_span as i128 * self.block_len as i128) as i64;
+        let (a, b) = (edge(k), edge(k + 1));
+        let b = b.max(a + 1);
+        let (a, b) = (a.max(0), b.min(len as i64));
+        (b > a).then_some((a as usize, b as usize))
+    }
+
+    /// Overview columns: `n` columns from column `first`, where `per_span`
+    /// columns cover `span_s` seconds (column 0 starts at the top of the
+    /// track). Each is (RMS, peak, stereo position, has audio): RMS from mean power
     /// over both channels, peak as the max, position as (R - L) / (R + L)
     /// power. Columns outside the file are empty.
-    pub fn envelope(&self, sample_rate: u32, t0: f64, dt: f64, n: usize, out: &mut Vec<[f32; 4]>) {
+    pub fn envelope(&self, sample_rate: u32, span_s: u32, per_span: usize, first: i64, n: usize, out: &mut Vec<[f32; 4]>) {
         out.clear();
-        let per = self.block_len as f64 / sample_rate as f64; // seconds per block
         for c in 0..n {
-            let a = ((t0 + c as f64 * dt) / per).floor() as i64;
-            let b = (((t0 + (c + 1) as f64 * dt) / per).floor() as i64).max(a + 1);
-            let (a, b) = (a.max(0), b.min(self.env_peak.len() as i64));
-            if b <= a {
+            let Some((a, b)) = self.column_blocks(sample_rate, span_s, per_span, first + c as i64, self.env_peak.len()) else {
                 out.push([0.0; 4]);
                 continue;
-            }
-            let (a, b) = (a as usize, b as usize);
+            };
             let pk = self.env_peak[a..b].iter().copied().fold(0.0f32, f32::max);
             let (ml, mr) = self.env_ms[a..b].iter().fold((0.0f64, 0.0f64), |(l, r), m| (l + m[0] as f64, r + m[1] as f64));
             let k = (b - a) as f64;
@@ -258,23 +267,19 @@ impl FileLoudness {
         self.bands = out;
     }
 
-    /// Band overview columns: `n` columns of `dt` seconds from `t0`. Each is
+    /// Band overview columns, laid out as in `envelope`. Each is
     /// (low, mid, high, has audio), each band the loudest 10 ms RMS within
     /// the column, mapped from BAND_FLOOR_DB..0 dBFS to 0..1.
-    pub fn band_envelope(&self, sample_rate: u32, t0: f64, dt: f64, n: usize, out: &mut Vec<[f32; 4]>) {
+    pub fn band_envelope(&self, sample_rate: u32, span_s: u32, per_span: usize, first: i64, n: usize, out: &mut Vec<[f32; 4]>) {
         out.clear();
-        let per = self.block_len as f64 / sample_rate as f64;
         let level = |ms: f32| ((10.0 * ms.max(1e-12).log10() - BAND_FLOOR_DB) / -BAND_FLOOR_DB).clamp(0.0, 1.0);
         for c in 0..n {
-            let a = ((t0 + c as f64 * dt) / per).floor() as i64;
-            let b = (((t0 + (c + 1) as f64 * dt) / per).floor() as i64).max(a + 1);
-            let (a, b) = (a.max(0), b.min(self.bands.len() as i64));
-            if b <= a {
+            let Some((a, b)) = self.column_blocks(sample_rate, span_s, per_span, first + c as i64, self.bands.len()) else {
                 out.push([0.0; 4]);
                 continue;
-            }
+            };
             let mut m = [0f32; 3];
-            for v in &self.bands[a as usize..b as usize] {
+            for v in &self.bands[a..b] {
                 for k in 0..3 {
                     m[k] = m[k].max(v[k]);
                 }

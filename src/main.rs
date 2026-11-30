@@ -1592,14 +1592,16 @@ impl App {
                 let bands = self.k.overview == OverviewMode::Bands && file.has_bands();
                 // Fewer, longer columns in a small window (same span).
                 let n = self.renderer.as_ref().map_or(if bands { render::BAND_COLS } else { render::OVERVIEW_COLS }, |r| r.overview_cols(bands));
-                let dt = OVERVIEW_S[self.k.overview_span] / n as f64;
+                // (Whole seconds, so column edges are exact; see column_blocks.)
+                let span_s = OVERVIEW_S[self.k.overview_span] as u32;
+                let dt = span_s as f64 / n as f64;
                 let t = real / sr;
                 let k_now = (t / dt).floor();
                 let first = k_now - (n / 2) as f64 - 1.0;
                 if bands {
-                    file.band_envelope(track.sample_rate, first * dt, dt, n + 3, &mut self.ov_cols);
+                    file.band_envelope(track.sample_rate, span_s, n, first as i64, n + 3, &mut self.ov_cols);
                 } else {
-                    file.envelope(track.sample_rate, first * dt, dt, n + 3, &mut self.ov_cols);
+                    file.envelope(track.sample_rate, span_s, n, first as i64, n + 3, &mut self.ov_cols);
                 }
                 ov_frac = Some((t / dt - k_now) as f32);
                 ov_bands = bands;
