@@ -141,6 +141,17 @@ clock:
 - CHANNELS is the file's own count; playback uses the first two, and mono is
   played on both sides.
 
+Two quiet signs of the tape, for a glance from across the room (no playlist,
+no seekbar):
+
+- A dim **[+]** after the title: there's more on the tape after this track.
+  It's gone on the last one.
+- The rule under the title is the take-up reel: a slightly brighter stretch
+  fills it from the left as the tape plays, by time over the whole tape (a
+  lone file is its own tape), so you can see the end of the side coming. No
+  marks, no numbers, nothing to click. If any track's length is unknown it
+  stays a plain rule rather than guess.
+
 It's hidden when the bottom margin is too small for it.
 
 With nothing loaded, the card reads **NO TAPE** and what it takes (drop

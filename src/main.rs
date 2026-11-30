@@ -498,6 +498,21 @@ impl Metro {
     }
 }
 
+/// How much of the tape has played (0-1), by time: the tracks before
+/// `pos_in` plus `secs` into it, over the whole tape (`lens`: each track's
+/// length). None if any track's length is unknown: the take-up reel isn't
+/// guessed. A lone file (no tape) is its own tape.
+fn tape_played(lens: &[Option<f64>], pos_in: usize, secs: f64, track_secs: f64) -> Option<f32> {
+    if lens.is_empty() {
+        return (track_secs > 0.0).then(|| (secs / track_secs).clamp(0.0, 1.0) as f32);
+    }
+    let lens: Vec<f64> = lens.iter().map(|l| l.filter(|&s| s > 0.0)).collect::<Option<_>>()?;
+    let total: f64 = lens.iter().sum();
+    let before: f64 = lens[..pos_in.min(lens.len())].iter().sum();
+    let here = lens.get(pos_in).map_or(0.0, |&l| secs.min(l));
+    Some(((before + here) / total).clamp(0.0, 1.0) as f32)
+}
+
 /// A hand on the record (mouse held on the overview strip).
 struct Grab {
     /// Window x (physical px) where the hand went down, and the record
@@ -615,6 +630,9 @@ struct App {
     /// File card: title and (caption, value) columns.
     card_title: String,
     card_fields: Vec<(String, String)>,
+    /// The tape goes on after this track, and how much of it has played.
+    card_more: bool,
+    card_tape: Option<f32>,
     /// Running hardware playback streams (from /proc/asound), polled ~1/s.
     hw: Vec<audio::HwStream>,
     hw_at: Instant,
@@ -695,6 +713,8 @@ impl App {
             readouts_at: Instant::now(),
             card_title: String::new(),
             card_fields: Vec::new(),
+            card_more: false,
+            card_tape: None,
             hw: Vec::new(),
             hw_at: Instant::now(),
             pending_paths: paths,
@@ -1745,6 +1765,9 @@ impl App {
             let title = i.display_title(&stem);
             self.card_title = if self.kept { format!("\u{25c6}  {title}") } else { title };
             let pos = (p.audible_pos() / t.sample_rate as f64).max(0.0);
+            self.card_more = self.tape_pos + 1 < self.tape.len();
+            let lens: Vec<Option<f64>> = self.tape.iter().map(|e| e.secs).collect();
+            self.card_tape = tape_played(&lens, self.tape_pos, pos, t.duration_secs());
             self.card_fields = vec![
                 ("FORMAT".into(), format!("{} \u{00b7} {}", i.container, i.encoding())),
                 ("RATE".into(), card::rate(t.sample_rate)),
@@ -1756,6 +1779,8 @@ impl App {
         } else if self.k.card {
             // No tape in the deck: the card says so, and what it takes. While
             // a drop is being read, it says that instead.
+            self.card_more = false;
+            self.card_tape = None;
             let reading = !self.drops.is_empty() || self.tape_rx.is_some() || self.loading.is_some();
             if reading {
                 self.card_title = "LOADING".into();
@@ -1802,7 +1827,7 @@ impl App {
             bars: bars_on.then(|| BarsView { res: self.k.bars_res, bands: &self.rta_cols }),
             scope_text: (self.k.right == RightPanel::Scope).then(|| self.scope_readout()),
             card: self.k.card
-                .then(|| CardView { title: &self.card_title, fields: &self.card_fields }),
+                .then(|| CardView { title: &self.card_title, more: self.card_more, fields: &self.card_fields, tape: self.card_tape }),
             spectrogram: sg_pos.map(|(pos, sr)| {
                 let (head, frac) = self.sg.head(pos);
                 SpectrogramView {
@@ -2263,4 +2288,23 @@ fn main() {
     el.set_control_flow(ControlFlow::Poll);
     let mut app = App::new(canvas, paths);
     el.run_app(&mut app).expect("run");
+}
+
+#[cfg(test)]
+mod tape_tests {
+    use super::tape_played;
+
+    /// Whole tape by time: halfway through a 4-minute track after a 2-minute
+    /// one is 4/6 = 2/3 of a 6-minute tape; any unknown length hides it; a
+    /// lone file is its own tape.
+    #[test]
+    fn take_up_reel() {
+        let lens = [Some(120.0), Some(240.0)];
+        let p = tape_played(&lens, 1, 120.0, 240.0).unwrap();
+        assert!((p - 2.0 / 3.0).abs() < 1e-6, "{p}");
+        assert_eq!(tape_played(&lens, 0, 0.0, 120.0), Some(0.0));
+        assert_eq!(tape_played(&lens, 1, 999.0, 240.0), Some(1.0));
+        assert_eq!(tape_played(&[Some(120.0), None], 0, 60.0, 120.0), None);
+        assert_eq!(tape_played(&[], 0, 30.0, 120.0), Some(0.25));
+    }
 }

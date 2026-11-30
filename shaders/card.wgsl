@@ -8,6 +8,7 @@
 struct CardU {
     rect: vec4<f32>, // image placement on the canvas (x, y, w, h)
     rule: vec4<f32>, // x, y, width in canvas px; w: line width (0 = no rule)
+    tape: vec4<f32>, // x: how much of the tape has played (0-1; < 0: unknown)
 };
 @group(0) @binding(0) var<uniform> u: CardU;
 @group(0) @binding(1) var text: texture_2d<f32>;
@@ -37,8 +38,15 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     let rl = u.rule;
     if (rl.w > 0.0) {
         let in_x = clamp(px.x - rl.x + 0.5, 0.0, 1.0) * clamp(rl.x + rl.z - px.x + 0.5, 0.0, 1.0);
-        let rule = in_x * clamp(rl.w * 0.5 + 0.5 - abs(px.y - rl.y), 0.0, 1.0);
-        acc = over(acc, theme.grid.rgb, rule * 0.55);
+        let dy = abs(px.y - rl.y);
+        let rule = in_x * clamp(rl.w * 0.5 + 0.5 - dy, 0.0, 1.0);
+        // The played part of the tape, wound onto the left: a shade
+        // brighter and three hairlines thick (odd, so it stays crisp on the
+        // rule's pixel row), centered on the rule; its end anti-aliased.
+        let wound = clamp(rl.x + rl.z * u.tape.x - px.x + 0.5, 0.0, 1.0);
+        let thick = in_x * clamp(rl.w * 1.5 + 0.5 - dy, 0.0, 1.0);
+        let ink = mix(theme.grid.rgb, theme.trace.rgb, 0.3 * wound);
+        acc = over(acc, ink, mix(rule * 0.55, thick * 0.85, wound));
     }
 
     let size = vec2<i32>(textureDimensions(text));

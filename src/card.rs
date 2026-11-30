@@ -4,7 +4,12 @@
 //! Everything on it is read from the file or the playback clock.
 //!
 //! Image channels: R = title and values, G = captions. The rule is drawn by
-//! the shader, so it stays one hairline at any size.
+//! the shader, so it stays one hairline at any size. It doubles as the tape's
+//! take-up reel: a slightly brighter stretch fills it from the left as the
+//! tape plays (see FrameParams::card), with no marks and no numbers.
+//!
+//! A "[+]" after the title, in the captions' dimmer ink, says there's more
+//! on the tape after this track; it's gone on the last one.
 
 use crate::text::{Align, TextCanvas, TextImage};
 
@@ -25,9 +30,12 @@ const TRACKING: f32 = 3.5;
 /// Longest title before it's shortened with an ellipsis.
 const MAX_TITLE_CHARS: usize = 64;
 
-/// `fields` are (caption, value) columns, left to right; `unit` is canvas px
-/// per 4K px.
-pub fn build(title: &str, fields: &[(String, String)], unit: f32) -> CardImage {
+/// The mark after the title when the tape goes on past this track.
+const MORE: &str = "[+]";
+
+/// `fields` are (caption, value) columns, left to right; `more`: the tape
+/// goes on after this track; `unit` is canvas px per 4K px.
+pub fn build(title: &str, more: bool, fields: &[(String, String)], unit: f32) -> CardImage {
     let u = unit;
     let title: String = if title.chars().count() > MAX_TITLE_CHARS {
         title.chars().take(MAX_TITLE_CHARS - 1).collect::<String>() + "…"
@@ -45,7 +53,9 @@ pub fn build(title: &str, fields: &[(String, String)], unit: f32) -> CardImage {
         .map(|(c, v)| tracked(c, CAPTION_PX * u).max(m.width_of(v, VALUE_PX * u)))
         .collect();
     let cols_w = cols.iter().sum::<f32>() + COLUMN_GAP * u * cols.len().saturating_sub(1) as f32;
-    let title_w = m.width_of(&title, TITLE_PX * u);
+    // The mark is added after shortening, so it's never cut off.
+    let more_w = if more { m.width_of(&format!(" {MORE}"), TITLE_PX * u) } else { 0.0 };
+    let title_w = m.width_of(&title, TITLE_PX * u) + more_w;
     let pad = 4.0 * u;
     let w = cols_w.max(title_w);
     let (iw, ih) = ((w + 2.0 * pad).ceil() as u32, (HEIGHT * u).ceil() as u32);
@@ -56,7 +66,10 @@ pub fn build(title: &str, fields: &[(String, String)], unit: f32) -> CardImage {
     let rule_y = (46.0 * u).round() + 0.5;
     let caption_y = 72.0 * u;
     let value_y = 104.0 * u;
-    t.draw(&title, right, title_y, TITLE_PX * u, Align::Right, 0);
+    t.draw(&title, right - more_w, title_y, TITLE_PX * u, Align::Right, 0);
+    if more {
+        t.draw(MORE, right, title_y, TITLE_PX * u, Align::Right, 1);
+    }
     let mut x = right - cols_w;
     for ((caption, value), cw) in fields.iter().zip(&cols) {
         let mut cx = x;

@@ -149,8 +149,13 @@ pub struct ScopeText {
 /// The file card's content (see card.rs).
 pub struct CardView<'a> {
     pub title: &'a str,
+    /// The tape goes on after this track ("[+]").
+    pub more: bool,
     /// (caption, value) columns.
     pub fields: &'a [(String, String)],
+    /// How much of the tape has played (0-1), by time; None when a track's
+    /// length is unknown (the rule then stays plain).
+    pub tape: Option<f32>,
 }
 
 pub struct OverviewView<'a> {
@@ -486,10 +491,11 @@ impl Renderer {
         let meter_ubuf = buf("meter u", 160, uni);
         let sg_ubuf = buf("spectrogram u", 80, uni);
         let ov_ubuf = buf("overview u", 48, uni);
-        let card_ubuf = buf("card u", 32, uni);
-        let rmap_ubuf = buf("return map labels u", 32, uni);
-        let ov_text_ubuf = buf("band lane labels u", 32, uni);
-        let scope_text_ubuf = buf("scope readout u", 32, uni);
+        // (48 bytes: rect, rule, tape; only the card sets the last two.)
+        let card_ubuf = buf("card u", 48, uni);
+        let rmap_ubuf = buf("return map labels u", 48, uni);
+        let ov_text_ubuf = buf("band lane labels u", 48, uni);
+        let scope_text_ubuf = buf("scope readout u", 48, uni);
         let metro_ubuf = buf("metronome u", 48, uni);
         let metro_sbuf = buf("metronome data", (64 * 16) as u64, wgpu::BufferUsages::STORAGE);
         let bars_ubuf = buf("bars u", 64, uni);
@@ -1121,14 +1127,14 @@ impl Renderer {
 
     /// Re-rasterize the file card when its content changes.
     fn update_card(&mut self, c: &CardView, scale: f32) {
-        let key = format!("{}{:?}{scale}", c.title, c.fields);
+        let key = format!("{}{}{:?}{scale}", c.title, c.more, c.fields);
         if key == self.card_key && self.card_text.is_some() {
             return;
         }
         self.card_key = key;
         self.card_scale = scale;
         let unit = self.canvas_size.1 as f32 / 2160.0 * scale;
-        let card = crate::card::build(c.title, c.fields, unit);
+        let card = crate::card::build(c.title, c.more, c.fields, unit);
         self.card_geom = ([card.image.width as f32, card.image.height as f32], card.rule);
         let old = self.card_text.take();
         self.card_text = Some(self.upload_text(old, &card.image, &self.card_ubuf));
@@ -1282,7 +1288,7 @@ impl Renderer {
             self.queue.write_buffer(
                 &self.card_ubuf,
                 0,
-                bytes(&[rect, [rect[0] + rule[0], rect[1] + rule[1], rule[2], line_px]]),
+                bytes(&[rect, [rect[0] + rule[0], rect[1] + rule[1], rule[2], line_px], [c.tape.unwrap_or(0.0), 0.0, 0.0, 0.0]]),
             );
             Some(rect)
         });
