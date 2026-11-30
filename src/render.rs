@@ -35,6 +35,13 @@ pub const MAX_WAVE_LANES: usize = 3;
 /// Overview waveform: dot columns across the panel width.
 pub const OVERVIEW_COLS: usize = 256;
 /// Band overview: columns across the panel width.
+/// Smallest the file card's values may appear (logical px); in smaller
+/// windows the card is drawn larger to keep them there.
+const CARD_MIN_PX: f32 = 13.0;
+/// Room the card leaves at the left of the bottom margin, for the metronome
+/// (4K px).
+const CARD_CLEAR: f32 = 700.0;
+
 pub const BAND_COLS: usize = 1024;
 /// Waveform scope: full scale as a fraction of each lane's half-height.
 pub const WAVE_HEADROOM: f32 = 0.88;
@@ -316,6 +323,9 @@ pub struct Renderer {
     ov_text_key: String,
     card_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
     card_key: String,
+    /// The card's scale (1 = its 4K design size), raised in small windows.
+    card_scale: f32,
+    window: Arc<Window>,
     /// Card image size and rule (x, y, width) in image px.
     card_geom: ([f32; 2], [f32; 3]),
     /// Help overlay bind group and image size, when shown.
@@ -659,6 +669,8 @@ impl Renderer {
             ov_text_key: String::new(),
             card_text: None,
             card_key: String::new(),
+            card_scale: 1.0,
+            window: window.clone(),
             card_geom: ([0.0; 2], [0.0; 3]),
             overlay: None,
             tex_bgl,
@@ -1063,13 +1075,14 @@ impl Renderer {
     }
 
     /// Re-rasterize the file card when its content changes.
-    fn update_card(&mut self, c: &CardView) {
-        let key = format!("{}{:?}", c.title, c.fields);
+    fn update_card(&mut self, c: &CardView, scale: f32) {
+        let key = format!("{}{:?}{scale}", c.title, c.fields);
         if key == self.card_key && self.card_text.is_some() {
             return;
         }
         self.card_key = key;
-        let unit = self.canvas_size.1 as f32 / 2160.0;
+        self.card_scale = scale;
+        let unit = self.canvas_size.1 as f32 / 2160.0 * scale;
         let card = crate::card::build(c.title, c.fields, unit);
         self.card_geom = ([card.image.width as f32, card.image.height as f32], card.rule);
         let old = self.card_text.take();
@@ -1158,8 +1171,10 @@ impl Renderer {
             Some(rect)
         });
         // File card: centered in the bottom margin, flush with the right margin.
+        // In a small window it's drawn larger than its design size, so its
+        // values stay at least CARD_MIN_PX tall on screen, as far as the
+        // margin's height and the room beside the metronome allow.
         let card_rect = p.card.as_ref().and_then(|c| {
-            self.update_card(c);
             let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
             let unit = ch / 2160.0;
             let bottom = [gonio_rect, Some(bar_rect), spec_rect, strip_rect]
@@ -1167,11 +1182,24 @@ impl Renderer {
                 .flatten()
                 .map(|r| r[1] + r[3])
                 .fold(0.0, f32::max);
+            let m = 0.06 * ch;
+            // Logical screen px per canvas px.
+            let shown = (self.config.width as f32 / cw).min(self.config.height as f32 / ch)
+                / self.window.scale_factor() as f32;
+            let step = |s: f32| ((s * 20.0).floor() / 20.0).max(1.0);
+            let want = CARD_MIN_PX / (crate::card::VALUE_PX * unit * shown);
+            let room = (ch - bottom - 24.0 * unit) / (crate::card::HEIGHT * unit);
+            let mut scale = step(want.min(room));
+            self.update_card(c, scale);
+            let max_w = cw - 2.0 * m - CARD_CLEAR * unit;
+            if self.card_geom.0[0] > max_w && scale > 1.0 {
+                scale = step(scale * max_w / self.card_geom.0[0]);
+                self.update_card(c, scale);
+            }
             let ([w, h], rule) = self.card_geom;
             if ch - bottom < h + 24.0 * unit {
                 return None;
             }
-            let m = 0.06 * ch;
             let rect = [(cw - m - w).round(), (bottom + (ch - bottom - h) / 2.0).round(), w, h];
             self.queue.write_buffer(
                 &self.card_ubuf,

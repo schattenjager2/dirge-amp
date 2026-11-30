@@ -16,7 +16,9 @@ pub struct CardImage {
 
 const TITLE_PX: f32 = 30.0;
 const CAPTION_PX: f32 = 17.0;
-const VALUE_PX: f32 = 26.0;
+pub const VALUE_PX: f32 = 26.0;
+/// Card height (4K px at scale 1).
+pub const HEIGHT: f32 = 122.0;
 const COLUMN_GAP: f32 = 56.0;
 /// Extra space between caption letters (4K px).
 const TRACKING: f32 = 3.5;
@@ -46,7 +48,7 @@ pub fn build(title: &str, fields: &[(String, String)], unit: f32) -> CardImage {
     let title_w = m.width_of(&title, TITLE_PX * u);
     let pad = 4.0 * u;
     let w = cols_w.max(title_w);
-    let (iw, ih) = ((w + 2.0 * pad).ceil() as u32, (122.0 * u).ceil() as u32);
+    let (iw, ih) = ((w + 2.0 * pad).ceil() as u32, (HEIGHT * u).ceil() as u32);
     let right = iw as f32 - pad;
 
     let mut t = TextCanvas::new(iw, ih);

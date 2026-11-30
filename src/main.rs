@@ -1774,9 +1774,14 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
+        // DIRGE_SIZE=WxH: starting window size (logical px).
+        let size = std::env::var("DIRGE_SIZE")
+            .ok()
+            .and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
+            .unwrap_or((1600.0, 900.0));
         let attrs = Window::default_attributes()
             .with_title("dirge-viz")
-            .with_inner_size(LogicalSize::new(1600.0, 900.0))
+            .with_inner_size(LogicalSize::new(size.0, size.1))
             // DIRGE_ON_TOP=1: keep the window above others (screenshot tests).
             .with_window_level(if std::env::var_os("DIRGE_ON_TOP").is_some() {
                 WindowLevel::AlwaysOnTop

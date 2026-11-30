@@ -138,6 +138,10 @@ clock:
 
 It's hidden when the bottom margin is too small for it.
 
+In a small window the card is drawn larger than its design size, so its
+values stay at least 13 px tall on screen (as far as the margin allows);
+everything else scales with the window as usual.
+
 ## Hand on the record
 
 The one mouse control: press on the overview strip and you've put a hand on
@@ -414,5 +418,6 @@ error is reported in the terminal and the last working version stays on screen.
 - `DIRGE_SCRATCH_LOG=1` prints hand vs record position while a hand is on it
 - `DIRGE_NO_SETTINGS=1` starts from defaults and never saves
 - `DIRGE_ON_TOP=1` keeps the window above others (screenshot tests)
+- `DIRGE_SIZE=WxH` sets the starting window size (default 1600x900)
 - `DIRGE_SHORTLIST_DIR=path` keeps shortlists there instead of ~/Music/Shortlists
 - `DIRGE_MUTE=1` plays silently (the clock still runs), useful for testing
