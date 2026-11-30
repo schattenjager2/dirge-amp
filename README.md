@@ -159,6 +159,14 @@ where and how it was; **f** goes fullscreen from either. The view itself is
 the same, only smaller (the file card is drawn larger to stay readable);
 **tab** down to one panel for a quieter corner.
 
+The dot displays keep their dot size, as a physical panel would: in any small
+window the overview and the metronome keep their dots at least 5 and 4 px
+apart, so the overview shows fewer, coarser columns over the same span (each
+covers a longer slice of the track) instead of shrinking into a shimmer, and
+grows within the margin to keep a few rows; the metronome keeps all its dots
+and draws them larger. Band lanes do the same at 2 px per column. Full-size
+windows are unchanged.
+
 ## Hand on the record
 
 The one mouse control: press on the overview strip and you've put a hand on

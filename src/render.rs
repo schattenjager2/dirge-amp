@@ -38,9 +38,17 @@ pub const OVERVIEW_COLS: usize = 256;
 /// Smallest the file card's values may appear (logical px); in smaller
 /// windows the card is drawn larger to keep them there.
 const CARD_MIN_PX: f32 = 13.0;
-/// Room the card leaves at the left of the bottom margin, for the metronome
-/// (4K px).
-const CARD_CLEAR: f32 = 700.0;
+/// Gap the card keeps from the metronome (4K px).
+const CARD_CLEAR: f32 = 80.0;
+/// Dot displays have a physical dot size: in a small window the overview and
+/// metronome keep their dots at least this far apart on screen (logical px),
+/// so a smaller window gets fewer dots, not smaller ones. The overview's
+/// columns then each cover a longer slice of the same span.
+const OVERVIEW_MIN_PITCH: f32 = 5.0;
+const BAND_MIN_PITCH: f32 = 2.0;
+const METRO_MIN_PITCH: f32 = 4.0;
+/// Thinnest overview stroke on screen (logical px).
+const OVERVIEW_MIN_LINE: f32 = 1.0;
 
 pub const BAND_COLS: usize = 1024;
 /// Waveform scope: full scale as a fraction of each lane's half-height.
@@ -147,8 +155,10 @@ pub struct CardView<'a> {
 
 pub struct OverviewView<'a> {
     /// N + 3 columns starting at (current - N / 2 - 1), where N is
-    /// OVERVIEW_COLS (dots) or BAND_COLS (bands).
+    /// Renderer::overview_cols.
     pub cols: &'a [[f32; 4]],
+    /// N: visible columns.
+    pub n: usize,
     /// How far "now" is into the current column (0-1).
     pub frac: f32,
     /// Three-band lanes (cols: low, mid, high, has audio) instead of dots.
@@ -888,6 +898,23 @@ impl Renderer {
         Some([(x - vx) * k, (y - vy) * k])
     }
 
+    /// Logical screen px per canvas px.
+    fn shown(&self) -> f32 {
+        let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
+        (self.config.width as f32 / cw).min(self.config.height as f32 / ch) / self.window.scale_factor() as f32
+    }
+
+    /// Visible overview columns at the current window size: the design count
+    /// (OVERVIEW_COLS / BAND_COLS), or fewer when the window is too small to
+    /// show them at their minimum pitch.
+    pub fn overview_cols(&self, bands: bool) -> usize {
+        let ch = self.canvas_size.1 as f32;
+        let w = self.canvas_size.0 as f32 - 0.12 * ch;
+        let (most, min) = if bands { (BAND_COLS, BAND_MIN_PITCH) } else { (OVERVIEW_COLS, OVERVIEW_MIN_PITCH) };
+        let fit = (w * self.shown() / min).floor() as usize;
+        fit.clamp(16, most)
+    }
+
     /// The overview strip on the canvas (x, y, w, h), when it was drawn last frame.
     pub fn overview_rect(&self) -> Option<[f32; 4]> {
         self.ov_rect
@@ -1144,19 +1171,26 @@ impl Renderer {
             );
         }
         // Overview: centered in the top margin, across the full panel width.
+        // In a small window the dots keep their on-screen size (fewer
+        // columns, see overview_cols) and the strip grows within the margin
+        // to keep a few rows.
+        let shown = self.shown();
+        let ov_line = line_px.max(OVERVIEW_MIN_LINE / shown);
         let ov_rect = p.overview.as_ref().and_then(|ov| {
             let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
             let unit = ch / 2160.0;
             let top = [gonio_rect, spec_rect, strip_rect].iter().flatten().map(|r| r[1]).fold(ch, f32::min);
+            let m = 0.06 * ch;
+            let w = cw - 2.0 * m;
+            let cols = ov.n.min(if ov.bands { BAND_COLS } else { OVERVIEW_COLS });
+            let pitch = w / cols as f32;
             // Band lanes get more height than the dot matrix.
-            let h = if ov.bands { 228.0 } else { 150.0 } * unit;
-            if top < h + 32.0 * unit {
+            let room = top - 32.0 * unit;
+            let h = if ov.bands { 228.0 * unit } else { (150.0 * unit).max(5.0 * pitch).min(room) };
+            if room < h {
                 return None;
             }
-            let m = 0.06 * ch;
-            let rect = [m, ((top - h) / 2.0).round(), cw - 2.0 * m, h];
-            let cols = if ov.bands { BAND_COLS } else { OVERVIEW_COLS };
-            let pitch = rect[2] / cols as f32;
+            let rect = [m, ((top - h) / 2.0).round(), w, h];
             let mut rows = (h / pitch).floor() as i32;
             if rows % 2 == 0 {
                 rows -= 1;
@@ -1171,7 +1205,7 @@ impl Renderer {
                 bytes(&[
                     rect,
                     [cols as f32, ov.frac, pitch, if ov.bands { gap } else { rows.max(1) as f32 }],
-                    [line_px, p.grid as u32 as f32, 0.35, ov.bands as u32 as f32],
+                    [ov_line, p.grid as u32 as f32, 0.35, ov.bands as u32 as f32],
                 ]),
             );
             if ov.bands {
@@ -1188,6 +1222,34 @@ impl Renderer {
             }
             Some(rect)
         });
+        // Metronome: bottom margin, flush with the left margin, centered on
+        // the same line as the card.
+        let metro_rect = p.metro.and_then(|cols| {
+            let ch = self.canvas_size.1 as f32;
+            let unit = ch / 2160.0;
+            let bottom = [gonio_rect, Some(bar_rect), spec_rect, strip_rect]
+                .iter()
+                .flatten()
+                .map(|r| r[1] + r[3])
+                .fold(0.0, f32::max);
+            let n = cols.len().min(64);
+            // Its dots keep their on-screen size in a small window.
+            let pitch = (15.0 * unit).max(METRO_MIN_PITCH / shown).round();
+            let rows = 1.0;
+            let (w, h) = (pitch * n as f32, pitch * rows);
+            if ch - bottom < h + 24.0 * unit {
+                return None;
+            }
+            let m = 0.06 * ch;
+            let rect = [m.round(), (bottom + (ch - bottom - h) / 2.0).round(), w, h];
+            self.queue.write_buffer(&self.metro_sbuf, 0, bytes(&cols[..n]));
+            self.queue.write_buffer(
+                &self.metro_ubuf,
+                0,
+                bytes(&[rect, [n as f32, 0.0, pitch, rows], [line_px, p.grid as u32 as f32, 0.0, 2.0]]),
+            );
+            Some(rect)
+        });
         // File card: centered in the bottom margin, flush with the right margin.
         // In a small window it's drawn larger than its design size, so its
         // values stay at least CARD_MIN_PX tall on screen, as far as the
@@ -1201,15 +1263,13 @@ impl Renderer {
                 .map(|r| r[1] + r[3])
                 .fold(0.0, f32::max);
             let m = 0.06 * ch;
-            // Logical screen px per canvas px.
-            let shown = (self.config.width as f32 / cw).min(self.config.height as f32 / ch)
-                / self.window.scale_factor() as f32;
             let step = |s: f32| ((s * 20.0).floor() / 20.0).max(1.0);
             let want = CARD_MIN_PX / (crate::card::VALUE_PX * unit * shown);
             let room = (ch - bottom - 24.0 * unit) / (crate::card::HEIGHT * unit);
             let mut scale = step(want.min(room));
             self.update_card(c, scale);
-            let max_w = cw - 2.0 * m - CARD_CLEAR * unit;
+            let metro_w = metro_rect.map_or(0.0, |r| r[2] + CARD_CLEAR * unit);
+            let max_w = cw - 2.0 * m - metro_w;
             if self.card_geom.0[0] > max_w && scale > 1.0 {
                 scale = step(scale * max_w / self.card_geom.0[0]);
                 self.update_card(c, scale);
@@ -1223,34 +1283,6 @@ impl Renderer {
                 &self.card_ubuf,
                 0,
                 bytes(&[rect, [rect[0] + rule[0], rect[1] + rule[1], rule[2], line_px]]),
-            );
-            Some(rect)
-        });
-        // Metronome: bottom margin, flush with the left margin, centered on
-        // the same line as the card.
-        let metro_rect = p.metro.and_then(|cols| {
-            let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
-            let _ = cw;
-            let unit = ch / 2160.0;
-            let bottom = [gonio_rect, Some(bar_rect), spec_rect, strip_rect]
-                .iter()
-                .flatten()
-                .map(|r| r[1] + r[3])
-                .fold(0.0, f32::max);
-            let n = cols.len().min(64);
-            let pitch = 15.0 * unit;
-            let rows = 1.0;
-            let (w, h) = (pitch * n as f32, pitch * rows);
-            if ch - bottom < h + 24.0 * unit {
-                return None;
-            }
-            let m = 0.06 * ch;
-            let rect = [m.round(), (bottom + (ch - bottom - h) / 2.0).round(), w, h];
-            self.queue.write_buffer(&self.metro_sbuf, 0, bytes(&cols[..n]));
-            self.queue.write_buffer(
-                &self.metro_ubuf,
-                0,
-                bytes(&[rect, [n as f32, 0.0, pitch, rows], [line_px, p.grid as u32 as f32, 0.0, 2.0]]),
             );
             Some(rect)
         });

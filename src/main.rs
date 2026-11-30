@@ -1493,6 +1493,7 @@ impl App {
         let mut sg_pos: Option<(f64, f64)> = None;
         let mut ov_frac: Option<f32> = None;
         let mut ov_bands = false;
+        let mut ov_n = 0;
         let mut metro_on = false;
         let mut bars_on = false;
         let mut hist_on = false;
@@ -1550,7 +1551,8 @@ impl App {
             if let (true, Some(file)) = (self.k.overview != OverviewMode::Off, self.loudness.as_deref()) {
                 // Columns anchored to track time; "now" sits mid-panel.
                 let bands = self.k.overview == OverviewMode::Bands && file.has_bands();
-                let n = if bands { render::BAND_COLS } else { render::OVERVIEW_COLS };
+                // Fewer, longer columns in a small window (same span).
+                let n = self.renderer.as_ref().map_or(if bands { render::BAND_COLS } else { render::OVERVIEW_COLS }, |r| r.overview_cols(bands));
                 let dt = OVERVIEW_S[self.k.overview_span] / n as f64;
                 let t = real / sr;
                 let k_now = (t / dt).floor();
@@ -1562,6 +1564,7 @@ impl App {
                 }
                 ov_frac = Some((t / dt - k_now) as f32);
                 ov_bands = bands;
+                ov_n = n;
             }
             if self.k.metronome {
                 let beat = self.tempo.as_ref().and_then(|t| t.1.as_ref()).map(|m| (m.beat_at(real / sr), m.focus_at(real / sr)));
@@ -1683,7 +1686,7 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes == Lanes::MidSide,
             theme: self.k.theme,
-            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, frac, bands: ov_bands }),
+            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands }),
             metro: metro_on.then_some(&self.metro.cols[..]),
             hist: hist_on.then(|| render::HistView {
                 scale: self.k.hist_scale,
