@@ -594,6 +594,16 @@ const POP_OUT_EDGE: f64 = 8.0;
 /// and to fade (s).
 const DRAG_GLOW_IN_S: f32 = 0.04;
 const DRAG_GLOW_OUT_S: f32 = 0.12;
+/// A drop's acknowledgement: the card's border latches, snapping bright and
+/// falling with LATCH_S (gone in about 150 ms). It delays nothing.
+const LATCH_S: f32 = 0.05;
+
+/// The latch's level, 0-1, `t` s after a drop.
+fn latch_at(t: f32) -> f32 {
+    let v = (-t / LATCH_S).exp();
+    if v < 0.01 { 0.0 } else { v }
+}
+
 /// How long the overview takes to come up when its data arrives (s), like
 /// a display's filaments warming.
 const OV_WARM_S: f32 = 0.35;
@@ -661,6 +671,10 @@ struct App {
     /// (0-1) following it: quick to come, slower to go.
     drag_over: bool,
     drag_glow: f32,
+    /// When the last drop landed, for its acknowledgement (latch_at).
+    dropped_at: Option<Instant>,
+    /// DIRGE_KEYS "dropmark_hold": keep the drop's first moment (testing).
+    drop_hold: bool,
     /// The overview's warm-up: when its data arrived after it stood cold
     /// (None: not warming), and whether it stood cold last frame.
     ov_warm: Option<Instant>,
@@ -764,6 +778,8 @@ impl App {
             ov_was_cold: true,
             drag_over: false,
             drag_glow: 0.0,
+            dropped_at: None,
+            drop_hold: false,
             edge: None,
             shortlist: shortlist::Shortlist::open(),
             kept: false,
@@ -1425,6 +1441,10 @@ impl App {
             "scratch" => self.scratch_pending = true,
             // A file held over the window, for DIRGE_KEYS testing.
             "hover" => self.drag_over = true,
+            // A drop's acknowledgement (the latch), for testing.
+            "dropmark" => self.dropped_at = Some(Instant::now()),
+            // ...held at its first moment, for screenshots.
+            "dropmark_hold" => self.drop_hold = true,
             "pause" => {
                 if let Some(p) = &self.player {
                     p.toggle_pause();
@@ -1898,6 +1918,14 @@ impl App {
             self.ov_warm = Some(now);
         }
         self.ov_was_cold = ov_waiting;
+        if self.drop_hold {
+            self.dropped_at = Some(now);
+        }
+        let latch = self.dropped_at.map_or(0.0, |t| latch_at(now.duration_since(t).as_secs_f32()));
+        if latch == 0.0 {
+            self.dropped_at = None;
+        }
+
         let tau = if self.drag_over { DRAG_GLOW_IN_S } else { DRAG_GLOW_OUT_S };
         self.drag_glow += (self.drag_over as u32 as f32 - self.drag_glow) * (1.0 - (-dt / tau).exp());
         let x = self.ov_warm.map_or(1.0, |t| (now.duration_since(t).as_secs_f32() / OV_WARM_S).min(1.0));
@@ -1992,7 +2020,7 @@ impl App {
             bars: bars_on.then(|| BarsView { res: self.k.bars_res, bands: &self.rta_cols }),
             scope_text: (self.k.right == RightPanel::Scope && !self.k.compact).then(|| self.scope_readout()),
             card: self.k.card
-                .then(|| CardView { title: &self.card_title, fold: self.k.compact, more: self.card_more, fields: &self.card_fields, tape: self.card_tape, drag: self.drag_glow }),
+                .then(|| CardView { title: &self.card_title, fold: self.k.compact, more: self.card_more, fields: &self.card_fields, tape: self.card_tape, drag: self.drag_glow, latch }),
             spectrogram: sg_pos.map(|(pos, sr)| {
                 let (head, frac) = self.sg.head(pos);
                 SpectrogramView {
@@ -2316,9 +2344,11 @@ impl ApplicationHandler for App {
             WindowEvent::DroppedFile(path) => {
                 self.drops.push(path);
                 self.drop_at = Instant::now();
-                // The tape's in: straight to LOADING, no fade.
+                // The tape's in: the hover border gives way to the latch
+                // (latch_at).
                 self.drag_over = false;
                 self.drag_glow = 0.0;
+                self.dropped_at = Some(Instant::now());
             }
             // A file held over the window: the card (the tape's label, about
             // to be replaced) lights its border.

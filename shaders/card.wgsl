@@ -8,7 +8,7 @@
 struct CardU {
     rect: vec4<f32>, // image placement on the canvas (x, y, w, h)
     rule: vec4<f32>, // x, y, width in canvas px; w: line width (0 = no rule)
-    tape: vec4<f32>, // x: how much of the tape has played (0-1; < 0: unknown)
+    tape: vec4<f32>, // x: tape played (0-1); y: drag glow; z: its pad (px); w: drop latch
 };
 @group(0) @binding(0) var<uniform> u: CardU;
 @group(0) @binding(1) var text: texture_2d<f32>;
@@ -34,7 +34,9 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     // border lights a pad (tape.z px) outside its text: a hairline frame
     // and the faintest wash, the tape's label ready to be replaced.
     let g = u.tape.y;
-    let pad = select(0.0, u.tape.z, g > 0.002);
+    // A drop's latch (tape.w): the frame snaps bright, then falls.
+    let latch = u.tape.w;
+    let pad = select(0.0, u.tape.z, g > 0.002 || latch > 0.002);
     let e = vec4<f32>(r.x - pad, r.y - pad, r.z + 2.0 * pad, r.w + 2.0 * pad);
     if (px.x < e.x || px.y < e.y || px.x >= e.x + e.z || px.y >= e.y + e.w) {
         return vec4<f32>(0.0);
@@ -43,9 +45,10 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     if (pad > 0.0) {
         let lw = max(u.rule.w, 1.0);
         let d = min(min(px.x - e.x, e.x + e.z - px.x), min(px.y - e.y, e.y + e.w - px.y));
-        acc = over(acc, theme.trace.rgb, 0.035 * g);
+        acc = over(acc, theme.trace.rgb, 0.035 * g + 0.02 * latch);
         let frame = clamp(lw * 0.5 + 0.5 - abs(d - lw * 0.5), 0.0, 1.0);
-        acc = over(acc, theme.grid.rgb, frame * 0.7 * g);
+        let ink = mix(theme.grid.rgb, theme.trace.rgb, latch);
+        acc = over(acc, ink, frame * max(0.7 * g, latch));
     }
 
     let rl = u.rule;

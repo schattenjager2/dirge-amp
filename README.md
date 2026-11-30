@@ -273,7 +273,9 @@ about the file.
 
 While you hold files over the window, the file card (the tape's label, about
 to be replaced) lights its border: a hairline frame and a faint wash, quick
-to come, gentle to go if you drag away.
+to come, gentle to go if you drag away. When you let go, the frame latches:
+it snaps bright and is gone in about 150 ms. It delays nothing; the music
+starts as soon as it's decoded.
 
 Drop several files (or a folder) and they load like a tape: track 1 starts,
 and nothing about the rest is shown. Tracks play through in order and join

@@ -50,8 +50,9 @@ const METRO_MIN_PITCH: f32 = 4.0;
 /// Thinnest overview stroke on screen (logical px).
 const OVERVIEW_MIN_LINE: f32 = 1.0;
 /// How far outside the card's text its drag border sits (4K px, scaled with
-/// the card).
-const DRAG_PAD: f32 = 22.0;
+/// the card; less where the card fills its margin, so the frame never meets
+/// the panels).
+const DRAG_PAD: f32 = 15.0;
 /// Bars: smallest segment pitch on screen (logical px).
 const BARS_MIN_SEGMENT_PX: f32 = 5.0;
 /// Full layout with the overview on: where the panels' band starts, and the
@@ -190,6 +191,8 @@ pub struct CardView<'a> {
     pub tape: Option<f32>,
     /// A file is being dragged over the window: the card's border glow (0-1).
     pub drag: f32,
+    /// A drop just landed: the border's latch (snaps to 1, falls fast).
+    pub latch: f32,
 }
 
 pub struct OverviewView<'a> {
@@ -1361,7 +1364,7 @@ impl Renderer {
                 self.queue.write_buffer(
                     &self.card_ubuf,
                     0,
-                    bytes(&[rect, [rect[0] + rule[0], rect[1] + rule[1], rule[2], line_px], [c.tape.unwrap_or(0.0), c.drag, DRAG_PAD * unit * self.card_scale, 0.0]]),
+                    bytes(&[rect, [rect[0] + rule[0], rect[1] + rule[1], rule[2], line_px], [c.tape.unwrap_or(0.0), c.drag, (DRAG_PAD * unit * self.card_scale).min(0.03 * self.canvas_size.1 as f32), c.latch]]),
                 );
                 return Some(rect);
             }
@@ -1395,7 +1398,7 @@ impl Renderer {
             self.queue.write_buffer(
                 &self.card_ubuf,
                 0,
-                bytes(&[rect, [rect[0] + rule[0], rect[1] + rule[1], rule[2], line_px], [c.tape.unwrap_or(0.0), c.drag, DRAG_PAD * unit * self.card_scale, 0.0]]),
+                bytes(&[rect, [rect[0] + rule[0], rect[1] + rule[1], rule[2], line_px], [c.tape.unwrap_or(0.0), c.drag, (DRAG_PAD * unit * self.card_scale).min((ch - bottom - h) / 2.0 - 2.0).max(0.0), c.latch]]),
             );
             Some(rect)
         });
