@@ -1075,6 +1075,11 @@ impl App {
             "release" => self.space_up(),
             // Synthetic scratch on the overview, for DIRGE_KEYS testing.
             "scratch" => self.scratch_pending = true,
+            "pause" => {
+                if let Some(p) = &self.player {
+                    p.toggle_pause();
+                }
+            }
             "f" => {
                 if let Some(w) = &self.window {
                     let fs = w.fullscreen().is_some();

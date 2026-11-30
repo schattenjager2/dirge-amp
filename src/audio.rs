@@ -321,13 +321,35 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// A tape from dropped paths: folders contribute their audio files (not
-/// recursively). Ordered by disc and track-number tags when every file has
-/// a track number, else by file name with numbers compared as numbers. The
-/// order things were selected or dragged in plays no part.
+/// A tape from dropped paths: playlists (.m3u / .m3u8) contribute their
+/// entries in the playlist's own order, first; folders contribute their
+/// audio files (not recursively). The files and folders are ordered by disc
+/// and track-number tags when every file has a track number, else by file
+/// name with numbers compared as numbers. The order things were selected or
+/// dragged in plays no part.
 pub fn tape_from(paths: &[PathBuf]) -> Vec<TapeEntry> {
+    // Dropped playlists play in their own order, ahead of any loose files
+    // (sorted as below). Several playlists go in name order. Playlists
+    // inside a dropped folder are ignored: albums often carry one that
+    // just repeats their files.
+    let mut lists: Vec<&PathBuf> = paths.iter().filter(|p| p.is_file() && crate::shortlist::is_playlist(p)).collect();
+    lists.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+    let mut listed = Vec::new();
+    for l in lists {
+        match crate::shortlist::playlist_paths(l) {
+            Ok(ps) => {
+                let n = ps.len();
+                let found: Vec<TapeEntry> = ps.iter().filter_map(|p| probe_entry(p)).collect();
+                if found.len() < n {
+                    eprintln!("{}: {} of {n} entries not found or not playable", l.display(), n - found.len());
+                }
+                listed.extend(found);
+            }
+            Err(e) => eprintln!("{}: {e}", l.display()),
+        }
+    }
     let mut files = Vec::new();
-    for p in paths {
+    for p in paths.iter().filter(|p| !crate::shortlist::is_playlist(p)) {
         if p.is_dir() {
             if let Ok(rd) = std::fs::read_dir(p) {
                 files.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_file()));
@@ -345,7 +367,8 @@ pub fn tape_from(paths: &[PathBuf]) -> Vec<TapeEntry> {
     } else {
         tape.sort_by(|a, b| natural_cmp(&name(a), &name(b)));
     }
-    tape
+    listed.extend(tape);
+    listed
 }
 
 /// Snapshot published by the audio callback each time it runs.
@@ -385,8 +408,9 @@ struct Shared {
 /// Audio buffer size requested from the device (frames): about 12 ms.
 const BUFFER_FRAMES: u32 = 512;
 
-/// Turntable feel: the motor brings the platter back to speed over this
-/// long (s) after the hand lets go, like a high-torque direct-drive deck.
+/// Turntable feel: after the hand lets go, the motor changes the platter's
+/// speed by 1x over this long (s), toward 1x when playing or a stop when
+/// paused, like a high-torque direct-drive deck.
 const SPIN_UP_S: f64 = 0.15;
 /// The platter follows the hand through this much smoothing (s), so speed
 /// changes at the screen's frame rate don't step audibly.
@@ -516,8 +540,8 @@ impl Player {
     }
 
     /// Put a hand on the record (true) or lift it (false). While it's on,
-    /// the platter turns at the speed given to `set_hand_speed`; lifting it
-    /// lets the motor bring the record back up to speed (if playing).
+    /// the platter follows the hand; lifting it lets the motor bring the
+    /// record from the hand's speed back to 1x (playing) or to a stop (paused).
     pub fn set_grab(&self, on: bool) {
         if on {
             self.set_hand(self.engine_pos(), 0.0);
@@ -611,15 +635,17 @@ fn build(
                 let file_sr = track.sample_rate as f64;
                 let now = Instant::now();
                 let motor = shared.playing.load(Ordering::Relaxed) && pos < total;
+                // Letting go hands the platter, at whatever speed the hand
+                // left it, to the motor: it pulls it to 1x when playing and
+                // to a stop when paused, at the same torque either way, so a
+                // throw carries the same weight whether or not it's playing.
                 if was_grabbed && !grab {
-                    spinning_up = motor;
+                    spinning_up = true;
                 }
                 was_grabbed = grab;
-                if !grab && !motor {
-                    speed = 0.0;
-                    spinning_up = false;
-                } else if !grab && !spinning_up {
-                    speed = 1.0;
+                let goal = if motor { 1.0 } else { 0.0 };
+                if !grab && !spinning_up {
+                    speed = goal;
                 }
                 let ts = info.timestamp();
                 let latency = ts
@@ -641,10 +667,10 @@ fn build(
                         let want = (hand_vel + (target - pos) / HAND_CATCH_S) / file_sr;
                         speed += (want.clamp(-MAX_SPEED, MAX_SPEED) - speed) * hand_k;
                     } else if spinning_up {
-                        speed += (1.0 - speed).clamp(-torque, torque);
-                        if speed == 1.0 {
+                        speed += (goal - speed).clamp(-torque, torque);
+                        if speed == goal {
                             spinning_up = false;
-                            if step == 1.0 {
+                            if speed == 1.0 && step == 1.0 {
                                 // Back on the sample grid: bit-exact again.
                                 pos = pos.round();
                             }

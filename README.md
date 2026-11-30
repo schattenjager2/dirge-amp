@@ -25,7 +25,7 @@ is supersampled and the look doesn't change with window size.
 | space | play / pause (tap); hold for the tape: ↑ ↓ cue, release to drop the needle, esc cancels |
 | left / right | seek 5 s (shift: 30 s) |
 | home | back to start |
-| mouse | hold the overview strip: hand on the record (drag to scratch / scrub; let go to spin back up) |
+| mouse | hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts, playing or paused) |
 | tab | layout: both / left / right |
 | l | left panel: goniometer / polar / phase portrait / sample histogram / cycle return map |
 | d | phase portrait delay: 0.5 / 1 / 2 / 5 / 10 ms; histogram window: 0.5 / 2 / 10 s / whole file |
@@ -144,9 +144,12 @@ The one mouse control: press on the overview strip and you've put a hand on
 the record. It stops under your hand; dragging moves it, left to play forward
 and right to pull it back (backwards), at whatever speed your hand moves, so
 you can scratch, scrub, or rock a beat back and forth. Holding still is
-silence, as with a held record. Let go and the motor brings it back up to
-speed over 0.15 s, like a high-torque direct-drive deck. While paused,
-dragging still sounds (cueing by hand) and letting go leaves it paused.
+silence, as with a held record. Let go and the record keeps the speed your
+hand gave it while the motor pulls it back to normal, 1x per 0.15 s, like a
+high-torque direct-drive deck: a throw carries on, then settles. While
+paused, dragging still sounds (cueing by hand), and a throw has the same
+weight: the record coasts and the motor brings it to a stop at the same
+rate, leaving it paused.
 
 - The hand moves the record 0.6 s per 100 px, whatever the overview's span,
   about how far a hand moves vinyl; the waveform shows where the record
@@ -175,6 +178,13 @@ single file is a tape of one.
 Order comes from the files, not from how they were selected or dragged: disc
 and track-number tags when every file has a track number, else file names
 with numbers compared as numbers (2 before 10).
+
+A playlist (.m3u / .m3u8, such as a shortlist, or one exported from Mixxx,
+VLC or foobar2000) drops the same way and plays in its own order. Relative
+paths resolve from the playlist's folder, `file://` entries are decoded,
+streams are skipped, and entries that are missing or unplayable are left out
+(the count is printed). Playlists inside a dropped folder are ignored, since
+albums often carry one that only repeats their files.
 
 To change tracks, hold **space**: the track list appears (titles and lengths;
 the artist only when it differs between tracks), ▸ on the cue and • on the
