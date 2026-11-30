@@ -175,6 +175,34 @@ pub fn build_return_map(rect: [f32; 4], unit: f32) -> TextImage {
 
 /// Band overview lane captions, right-aligned in the left margin `rect`
 /// (lanes top to bottom: HIGH, MID, LOW; `gap` px between lanes).
+/// How far the scope's text layer reaches left of the panel (4K px): room
+/// for the trigger marks just outside the frame.
+pub const SCOPE_LEFT: f32 = 40.0;
+
+/// The waveform scope's readout, like a scope's on-screen readout: each
+/// lane's name in its top-left headroom, the settings line in the bottom
+/// headroom (right-aligned), and a ▸ just outside the frame at the zero line
+/// of each lane the trigger watches (it locks at the left edge, rising
+/// through zero). `rect` is the panel; the image starts SCOPE_LEFT to its
+/// left. G channel (caption color) throughout.
+pub fn build_scope(rect: [f32; 4], unit: f32, headroom: f32, lanes: &[String], readout: &str, trig: &[usize]) -> TextImage {
+    let left = SCOPE_LEFT * unit;
+    let (w, h) = ((rect[2] + left).ceil().max(1.0) as u32, rect[3].ceil().max(1.0) as u32);
+    let mut t = TextCanvas::new(w, h);
+    let n = lanes.len().max(1) as f32;
+    let lane_h = rect[3] / n;
+    let head = lane_h * 0.5 * (1.0 - headroom);
+    let pad = 12.0 * unit;
+    for (k, name) in lanes.iter().enumerate() {
+        t.draw(name, left + pad, k as f32 * lane_h + head * 0.5, 17.0 * unit, Align::Left, 1);
+    }
+    t.draw(readout, left + rect[2] - pad, rect[3] - head * 0.5, 19.0 * unit, Align::Right, 1);
+    for &k in trig {
+        t.draw("▸", left - 4.0 * unit, (k as f32 + 0.5) * lane_h, 22.0 * unit, Align::Right, 1);
+    }
+    t.image
+}
+
 pub fn build_band_lanes(rect: [f32; 4], gap: f32, unit: f32) -> TextImage {
     let (w, h) = (rect[2].ceil().max(1.0) as u32, rect[3].ceil().max(1.0) as u32);
     let mut t = TextCanvas::new(w, h);

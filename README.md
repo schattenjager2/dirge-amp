@@ -362,6 +362,13 @@ error is reported in the terminal and the last working version stays on screen.
 - Waveform scope: lane centers are zero, outer lines full scale, inner -6 dBFS.
   Triggered mode locks to the steepest rising zero crossing of the low-passed
   mid signal within the previous 30 ms.
+- The scope reads out its settings like a real one: each lane's name (L / R,
+  M / S, or HIGH / MID / LOW), and along the bottom the time per division,
+  vertical gain, band, acquisition and trigger mode (`2 ms/div · ×1 · trig`).
+  A ▸ just outside the frame marks the zero line of each lane the trigger
+  watches; the sweep starts there, rising through zero. The graticule has two
+  weights: frame, zero and full-scale lines at full weight, the divisions and
+  -6 dBFS lines quieter, so the trace leads. Both hide with the grid (g).
 - Acquisition modes follow digital storage scopes. Average is a cumulative
   mean for the first N sweeps, then a running mean over N; it only resolves
   structure when sweeps are trigger-locked (in free-run it smears, as on real

@@ -67,10 +67,13 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     if (u.p.z > 0.5) {
         var g = 0.0;
         let lx = px.x - r.x;
+        // Graticule in two weights, so the trace leads: structure (frame,
+        // zero lines, full scale) at full grid weight; the divisions and
+        // -6 dBFS lines, there to count by, about a third quieter.
         // 10 time divisions, center one brighter.
         let div = r.z / 10.0;
         let dn = round(lx / div);
-        g = max(g, select(0.07, 0.14, dn == 5.0) * cov(lx - dn * div, lw * 0.5));
+        g = max(g, select(0.045, 0.09, dn == 5.0) * cov(lx - dn * div, lw * 0.5));
         // Zero line with fine ticks every 1/5 division.
         g = max(g, 0.22 * cov(px.y - yc, lw * 0.5));
         let tick = div / 5.0;
@@ -80,7 +83,7 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
         }
         // Full scale (doubles as the lane boundary) and -6 dBFS.
         g = max(g, 0.20 * cov(abs(px.y - yc) - fs_px, lw * 0.5));
-        g = max(g, 0.07 * cov(abs(px.y - yc) - fs_px * 0.5, lw * 0.5));
+        g = max(g, 0.045 * cov(abs(px.y - yc) - fs_px * 0.5, lw * 0.5));
         // Side frame.
         g = max(g, 0.20 * (cov(px.x - r.x, lw * 0.5) + cov(px.x - r.x - r.z, lw * 0.5)));
         col = wash(col, g, theme.grid.rgb);

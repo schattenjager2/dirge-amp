@@ -987,6 +987,44 @@ impl App {
         }
     }
 
+    /// The scope's on-screen readout: lane names, its settings in scope
+    /// terms (time per division, vertical gain, trigger, acquisition, band),
+    /// and which lanes the trigger watches.
+    fn scope_readout(&self) -> render::ScopeText {
+        let k = &self.k;
+        let hz = |f: f32| if f >= 1000.0 { format!("{} kHz", strip::num(f as f64 / 1000.0, 1)) } else { format!("{f:.0} Hz") };
+        let xo = k.crossover();
+        let lanes: Vec<String> = match (k.band, k.lanes) {
+            (Band::Stack, _) => vec!["HIGH".into(), "MID".into(), "LOW".into()],
+            (_, Lanes::MidSide) => vec!["M".into(), "S".into()],
+            (_, Lanes::LeftRight) => vec!["L".into(), "R".into()],
+        };
+        let div = TIMEBASE_MS[k.timebase] / 10.0;
+        let mut parts = vec![
+            format!("{} ms/div", strip::num(div, if div < 1.0 { 1 } else { 0 })),
+            format!("×{}", ZOOM[k.zoom]),
+        ];
+        match k.band {
+            Band::Low => parts.push(format!("< {}", hz(xo.low_hz))),
+            Band::Mid => parts.push(format!("{} – {}", hz(xo.low_hz), hz(xo.high_hz))),
+            Band::High => parts.push(format!("> {}", hz(xo.high_hz))),
+            Band::Full | Band::Stack => {}
+        }
+        match k.acquisition {
+            Acquisition::Sample => {}
+            Acquisition::Average => parts.push(format!("avg {}", DEPTH[k.depth])),
+            Acquisition::Envelope => parts.push(format!("env {}", DEPTH[k.depth])),
+        }
+        parts.push(if k.trigger { "trig".into() } else { "free run".into() });
+        let trig = match (k.trigger, k.band, k.lanes) {
+            (false, ..) => vec![],
+            (true, Band::Stack, _) => vec![2],
+            (true, _, Lanes::MidSide) => vec![0],
+            (true, _, Lanes::LeftRight) => vec![0, 1],
+        };
+        render::ScopeText { lanes, readout: parts.join("   ·   "), trig }
+    }
+
     /// `F`: pop out to a small borderless window in the screen's
     /// bottom-right corner, kept above other windows; again to go back.
     fn toggle_pop_out(&mut self) {
@@ -1612,6 +1650,7 @@ impl App {
                 caption: &self.hist_caption,
             }),
             bars: bars_on.then(|| BarsView { res: self.k.bars_res, bands: &self.rta_cols }),
+            scope_text: (self.k.right == RightPanel::Scope).then(|| self.scope_readout()),
             card: (self.k.card && self.player.is_some())
                 .then(|| CardView { title: &self.card_title, fields: &self.card_fields }),
             spectrogram: sg_pos.map(|(pos, sr)| {

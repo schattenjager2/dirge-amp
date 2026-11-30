@@ -129,6 +129,15 @@ pub struct BarsView<'a> {
     pub bands: &'a [[f32; 4]],
 }
 
+/// The waveform scope's on-screen readout (see labels::build_scope).
+#[derive(Debug)]
+pub struct ScopeText {
+    pub lanes: Vec<String>,
+    pub readout: String,
+    /// Lanes the trigger watches (marked ▸ at their zero line).
+    pub trig: Vec<usize>,
+}
+
 /// The file card's content (see card.rs).
 pub struct CardView<'a> {
     pub title: &'a str,
@@ -208,6 +217,8 @@ pub struct FrameParams<'a> {
     /// Metronome columns (see main.rs Metro), drawn in the bottom-left margin.
     pub metro: Option<&'a [[f32; 4]]>,
     pub card: Option<CardView<'a>>,
+    /// The waveform scope's readout (lane names, settings, trigger lanes).
+    pub scope_text: Option<ScopeText>,
     pub bars: Option<BarsView<'a>>,
     pub hist: Option<HistView<'a>>,
 }
@@ -321,6 +332,9 @@ pub struct Renderer {
     metro_bg: wgpu::BindGroup,
     ov_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
     ov_text_key: String,
+    scope_text_ubuf: wgpu::Buffer,
+    scope_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    scope_text_key: String,
     card_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
     card_key: String,
     /// The card's scale (1 = its 4K design size), raised in small windows.
@@ -465,6 +479,7 @@ impl Renderer {
         let card_ubuf = buf("card u", 32, uni);
         let rmap_ubuf = buf("return map labels u", 32, uni);
         let ov_text_ubuf = buf("band lane labels u", 32, uni);
+        let scope_text_ubuf = buf("scope readout u", 32, uni);
         let metro_ubuf = buf("metronome u", 48, uni);
         let metro_sbuf = buf("metronome data", (64 * 16) as u64, wgpu::BufferUsages::STORAGE);
         let bars_ubuf = buf("bars u", 64, uni);
@@ -667,6 +682,9 @@ impl Renderer {
             metro_bg,
             ov_text: None,
             ov_text_key: String::new(),
+            scope_text_ubuf,
+            scope_text: None,
+            scope_text_key: String::new(),
             card_text: None,
             card_key: String::new(),
             card_scale: 1.0,
@@ -1293,6 +1311,23 @@ impl Renderer {
         if let (Some(axis), Some(rect)) = (axis, spec_rect) {
             self.update_labels(axis, rect, p);
         }
+        let scope_labels = match (&p.scope_text, spec_rect) {
+            (Some(st), Some(rect)) if p.right == RightPanel::Scope && p.grid => {
+                let key = format!("{st:?}{rect:?}");
+                if key != self.scope_text_key || self.scope_text.is_none() {
+                    self.scope_text_key = key;
+                    let unit = self.canvas_size.1 as f32 / 2160.0;
+                    let img = crate::labels::build_scope(rect, unit, WAVE_HEADROOM, &st.lanes, &st.readout, &st.trig);
+                    let old = self.scope_text.take();
+                    self.scope_text = Some(self.upload_text(old, &img, &self.scope_text_ubuf));
+                }
+                let left = crate::labels::SCOPE_LEFT * self.canvas_size.1 as f32 / 2160.0;
+                let trect = [rect[0] - left, rect[1], rect[2] + left, rect[3]];
+                self.queue.write_buffer(&self.scope_text_ubuf, 0, bytes(&[trect, [0.0; 4]]));
+                true
+            }
+            _ => false,
+        };
         if let (Some(sg), Some(rect)) = (&p.spectrogram, spec_rect) {
             use crate::spectrogram::{COLS, ROWS, SILENT_DB};
             let row = |slot: usize| wgpu::TexelCopyTextureInfo {
@@ -1547,6 +1582,11 @@ impl Renderer {
             if let (Some(pipe), true) = (&self.pipes.overview, metro_rect.is_some()) {
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, &self.metro_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            if let (Some(pipe), Some((_, bg)), true) = (&self.pipes.card, &self.scope_text, scope_labels) {
+                rp.set_pipeline(pipe);
+                rp.set_bind_group(0, bg, &[]);
                 rp.draw(0..3, 0..1);
             }
             let band_labels = ov_rect.is_some() && p.overview.as_ref().is_some_and(|o| o.bands);
