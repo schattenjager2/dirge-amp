@@ -1614,6 +1614,17 @@ impl App {
                 ("TEMPO".into(), self.tempo.as_ref().map_or("\u{00b7}\u{00b7}\u{00b7}".into(), |r| r.0.text())),
                 ("TIME".into(), card::counter(pos, t.duration_secs())),
             ];
+        } else if self.k.card {
+            // No tape in the deck: the card says so, and what it takes. While
+            // a drop is being read, it says that instead.
+            let reading = !self.drops.is_empty() || self.tape_rx.is_some() || self.loading.is_some();
+            if reading {
+                self.card_title = "LOADING".into();
+                self.card_fields = vec![("TAPE".into(), "reading\u{2026}".into())];
+            } else {
+                self.card_title = "NO TAPE".into();
+                self.card_fields = vec![("LOAD".into(), "drop audio, a folder or a playlist".into())];
+            }
         }
         self.sync_help();
         let sig = (self.k.layout, self.k.lanes, self.k.band, self.k.zoom, self.k.timebase, self.k.phosphor);
@@ -1651,7 +1662,7 @@ impl App {
             }),
             bars: bars_on.then(|| BarsView { res: self.k.bars_res, bands: &self.rta_cols }),
             scope_text: (self.k.right == RightPanel::Scope).then(|| self.scope_readout()),
-            card: (self.k.card && self.player.is_some())
+            card: self.k.card
                 .then(|| CardView { title: &self.card_title, fields: &self.card_fields }),
             spectrogram: sg_pos.map(|(pos, sr)| {
                 let (head, frac) = self.sg.head(pos);

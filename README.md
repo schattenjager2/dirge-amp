@@ -139,6 +139,11 @@ clock:
 
 It's hidden when the bottom margin is too small for it.
 
+With nothing loaded, the card reads **NO TAPE** and what it takes (drop
+audio, a folder or a playlist); while a drop is being read it reads
+**LOADING**. The instruments stay on, idle, like a deck waiting for a
+cassette.
+
 In a small window the card is drawn larger than its design size, so its
 values stay at least 13 px tall on screen (as far as the margin allows);
 everything else scales with the window as usual.
