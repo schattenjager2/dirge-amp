@@ -406,13 +406,17 @@ impl Prep {
                     eprintln!("tempo analysis: {:.1} s, {}", t.elapsed().as_secs_f32(), result.0.text());
                     let _ = ttx.send(result);
                 });
+                // In stages, each sent as it's done, so the overview's dots
+                // don't wait for the band split or the histograms.
                 let t = Instant::now();
                 let mut loud = FileLoudness::analyze(&track);
+                let _ = ltx.send(loud.clone());
+                loud.compute_bands(&track, xo);
+                let _ = ltx.send(loud.clone());
                 loud.hist = Some([
                     hist::Histogram::of_track(&track, hist::Scale::Linear),
                     hist::Histogram::of_track(&track, hist::Scale::Log),
                 ]);
-                loud.compute_bands(&track, xo);
                 eprintln!("loudness analysis: {:.1} s", t.elapsed().as_secs_f32());
                 let _ = ltx.send(loud);
             }
@@ -434,8 +438,9 @@ impl Prep {
                 Err(_) => {}
             }
         }
-        if self.loud.is_none() {
-            self.loud = self.loud_rx.try_recv().ok();
+        // The latest stage of the analysis (see FileLoudness::complete).
+        while let Ok(l) = self.loud_rx.try_recv() {
+            self.loud = Some(l);
         }
         if self.tempo.is_none() {
             self.tempo = self.tempo_rx.try_recv().ok();
@@ -585,6 +590,9 @@ const CURSOR_HIDE: Duration = Duration::from_secs(2);
 const POP_OUT: (f64, f64) = (640.0, 360.0);
 const POP_OUT_GAP: f64 = 48.0;
 const POP_OUT_EDGE: f64 = 8.0;
+/// How long the overview takes to come up when its data arrives (s), like
+/// a display's filaments warming.
+const OV_WARM_S: f32 = 0.35;
 /// The window size `C` shrinks to (logical px), and the starting size.
 const COMPACT_SIZE: (f64, f64) = (640.0, 360.0);
 const START_SIZE: (f64, f64) = (1600.0, 900.0);
@@ -645,6 +653,10 @@ struct App {
     /// Popped out (`F`): a small borderless window kept on top. Holds what
     /// to restore: the window's size and position before.
     popped: Option<(PhysicalSize<u32>, Option<PhysicalPosition<i32>>)>,
+    /// The overview's warm-up: when its data arrived after it stood cold
+    /// (None: not warming), and whether it stood cold last frame.
+    ov_warm: Option<Instant>,
+    ov_was_cold: bool,
     /// In compact mode (`C`): the window's size before, and whether it was
     /// maximized, to go back to.
     big: Option<(PhysicalSize<u32>, bool)>,
@@ -740,6 +752,8 @@ impl App {
             cursor_shown_at: None,
             popped: None,
             big: None,
+            ov_warm: None,
+            ov_was_cold: true,
             edge: None,
             shortlist: shortlist::Shortlist::open(),
             kept: false,
@@ -843,9 +857,14 @@ impl App {
         // finish in the same frame the track arrives.
         if self.loading.is_none() {
             if let Some(rx) = &self.loudness_rx {
-                if let Ok(l) = rx.try_recv() {
+                // Each stage as it comes; the last one closes the channel.
+                while let Ok(l) = rx.try_recv() {
+                    let done = l.complete();
                     self.loudness = Some(Arc::new(l));
-                    self.loudness_rx = None;
+                    if done {
+                        self.loudness_rx = None;
+                        break;
+                    }
                 }
             }
             if let Some(rx) = &self.tempo_rx {
@@ -888,7 +907,7 @@ impl App {
 
         // Decode the next track once the current one's analysis is done.
         let want = self.tape_pos + 1;
-        if want < self.tape.len() && self.next.is_none() && self.loudness.is_some() {
+        if want < self.tape.len() && self.next.is_none() && self.loudness.as_ref().is_some_and(|l| l.complete()) {
             self.next = Some(Prep::spawn(want, &self.tape[want].path, self.k.crossover()));
         }
         if let (Some(n), Some(p)) = (&mut self.next, &self.player) {
@@ -917,7 +936,7 @@ impl App {
         self.tape_pos = prep.index;
         self.kept = self.tape.get(self.tape_pos).is_some_and(|e| self.shortlist.contains(&e.path));
         self.loudness = prep.loud.map(Arc::new);
-        self.loudness_rx = self.loudness.is_none().then_some(prep.loud_rx);
+        self.loudness_rx = (!self.loudness.as_ref().is_some_and(|l| l.complete())).then_some(prep.loud_rx);
         self.tempo = prep.tempo;
         self.tempo_rx = self.tempo.is_none().then_some(prep.tempo_rx);
         self.reset_views();
@@ -1760,9 +1779,13 @@ impl App {
             self.spectrum.update(&heard, pos, dt);
             corr = analysis::correlation(src, pos, corr_len);
             self.meters.update(&heard, pos, dt);
-            if let (true, Some(file)) = (self.k.overview != OverviewMode::Off, self.loudness.as_deref()) {
+            // The overview's data: the envelope (dots), or the band split
+            // (lanes), each as soon as its stage of the analysis is in.
+            let mode = self.k.overview;
+            let ready = self.loudness.as_deref().filter(|f| mode == OverviewMode::Dots || (mode == OverviewMode::Bands && f.has_bands()));
+            if let Some(file) = ready {
                 // Columns anchored to track time; "now" sits mid-panel.
-                let bands = self.k.overview == OverviewMode::Bands && file.has_bands();
+                let bands = mode == OverviewMode::Bands;
                 // Fewer, longer columns in a small window (same span).
                 let n = self.renderer.as_ref().map_or(if bands { render::BAND_COLS } else { render::OVERVIEW_COLS }, |r| r.overview_cols(bands));
                 // (Whole seconds, so column edges are exact; see column_blocks.)
@@ -1844,7 +1867,8 @@ impl App {
             self.rta_cols.resize(rta::bands(self.k.bars_res).len(), [rta::SILENT_DB, rta::SILENT_DB, 0.0, 0.0]);
             bars_on = true;
         }
-        if ov_frac.is_none() && self.k.overview != OverviewMode::Off {
+        let ov_waiting = ov_frac.is_none();
+        if ov_waiting && self.k.overview != OverviewMode::Off {
             let bands = self.k.overview == OverviewMode::Bands;
             let n = self.renderer.as_ref().map_or(if bands { render::BAND_COLS } else { render::OVERVIEW_COLS }, |r| r.overview_cols(bands));
             self.ov_cols.clear();
@@ -1853,6 +1877,17 @@ impl App {
             ov_bands = bands;
             ov_n = n;
         }
+        // The overview warms up (OV_WARM_S) when its data arrives after it
+        // stood cold; data already in hand (a gapless next track, a mode
+        // switch) shows at once.
+        if ov_waiting {
+            self.ov_warm = None;
+        } else if self.ov_was_cold {
+            self.ov_warm = Some(now);
+        }
+        self.ov_was_cold = ov_waiting;
+        let x = self.ov_warm.map_or(1.0, |t| (now.duration_since(t).as_secs_f32() / OV_WARM_S).min(1.0));
+        let ov_warm = x * x * (3.0 - 2.0 * x);
         for (c, (cur, pk)) in
             self.spec_cols.iter_mut().zip(self.spectrum.current.iter().zip(&self.spectrum.peak))
         {
@@ -1933,7 +1968,7 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes != Lanes::LeftRight,
             theme: self.k.theme,
-            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands }),
+            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm }),
             metro: metro_on.then_some(&self.metro.cols[..]),
             hist: hist_on.then(|| render::HistView {
                 scale: self.k.hist_scale,

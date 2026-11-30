@@ -19,6 +19,7 @@ struct OvU {
     rect: vec4<f32>,
     p: vec4<f32>, // x: visible columns, y: fraction past the current column, z: dot pitch, w: rows (odd)
     q: vec4<f32>, // x: line width, y: grid on, z: upcoming intensity, w: bands mode
+    r: vec4<f32>, // x: warm-up 0-1 (the display coming up when its data arrives)
 };
 @group(0) @binding(0) var<uniform> u: OvU;
 // Columns from (current - visible/2 - 1): (RMS, peak, stereo position, has audio).
@@ -88,7 +89,7 @@ fn band_lanes(px: vec2<f32>) -> vec4<f32> {
         let v = mix(band_at(i32(i0), b), band_at(i32(i0) + 1, b), x - i0);
         if (v > 0.0) {
             let top = base - v * lane;
-            let inten = select(u.q.z, 1.0, px.x < xc);
+            let inten = select(u.q.z, 1.0, px.x < xc) * u.r.x;
             let fill = clamp(px.y - top + 0.5, 0.0, 1.0);
             col = wash(col, fill * 0.30 * inten, tint);
             col = stroke(col, cov(px.y - top, lw * 0.5) * inten, tint);
@@ -197,7 +198,7 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
                     if (stereo_hue()) {
                         tint = pan_color(v.z);
                     }
-                    col = stroke(col, c * lit * select(u.q.z, 1.0, played), tint);
+                    col = stroke(col, c * lit * select(u.q.z, 1.0, played) * u.r.x, tint);
                     drawn = true;
                 }
             }

@@ -160,7 +160,10 @@ With nothing loaded, the card reads **NO TAPE** and what it takes (drop
 audio, a folder or a playlist); while a drop is being read it reads
 **LOADING**. The instruments stay on, idle, like a deck waiting for a
 cassette: the bars stand dark and the overview shows its unlit dots, cold
-hardware until a signal brings them up.
+hardware until a signal brings them up. When a tape goes in it plays at
+once, and the overview comes up as soon as its envelope is measured (about
+half a second; the band lanes wait for the band split), warming up over a
+third of a second rather than popping in.
 
 In a small window the card is drawn larger than its design size, so its
 values stay at least 13 px tall on screen (as far as the margin allows);

@@ -169,7 +169,10 @@ impl TruePeak {
     }
 }
 
-/// Whole-file loudness figures and the per-block energies the live meters use.
+/// Whole-file loudness figures, the overview's envelopes and the whole-file
+/// histograms. The loader sends it in stages as they're done (envelope,
+/// then bands, then histograms: see `complete`).
+#[derive(Clone)]
 pub struct FileLoudness {
     block_len: usize,
     pub integrated: Option<f64>,
@@ -333,6 +336,11 @@ impl FileLoudness {
             }
             out.push([level(m[0]), level(m[1]), level(m[2]), 1.0]);
         }
+    }
+
+    /// Every stage is in (the histograms come last).
+    pub fn complete(&self) -> bool {
+        self.hist.is_some()
     }
 
     pub fn has_bands(&self) -> bool {

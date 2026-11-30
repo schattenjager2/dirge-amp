@@ -197,6 +197,9 @@ pub struct OverviewView<'a> {
     pub frac: f32,
     /// Three-band lanes (cols: low, mid, high, has audio) instead of dots.
     pub bands: bool,
+    /// Warm-up, 0-1: the lit dots come up over a moment when the overview's
+    /// data first arrives (1 once it's running).
+    pub warm: f32,
 }
 
 /// Spectrogram state for this frame (see spectrogram.rs).
@@ -521,13 +524,14 @@ impl Renderer {
         let theme_ubuf = buf("theme u", 224, uni);
         let meter_ubuf = buf("meter u", 160, uni);
         let sg_ubuf = buf("spectrogram u", 80, uni);
-        let ov_ubuf = buf("overview u", 48, uni);
+        // (64 bytes: rect, p, q, r; the metronome shares the shader.)
+        let ov_ubuf = buf("overview u", 64, uni);
         // (48 bytes: rect, rule, tape; only the card sets the last two.)
         let card_ubuf = buf("card u", 48, uni);
         let rmap_ubuf = buf("return map labels u", 48, uni);
         let ov_text_ubuf = buf("band lane labels u", 48, uni);
         let scope_text_ubuf = buf("scope readout u", 48, uni);
-        let metro_ubuf = buf("metronome u", 48, uni);
+        let metro_ubuf = buf("metronome u", 64, uni);
         let metro_sbuf = buf("metronome data", (64 * 16) as u64, wgpu::BufferUsages::STORAGE);
         let bars_ubuf = buf("bars u", 64, uni);
         let bars_sbuf = buf("bars data", 64 * 16, wgpu::BufferUsages::STORAGE);
@@ -1290,6 +1294,7 @@ impl Renderer {
                     rect,
                     [cols as f32, ov.frac, pitch, if ov.bands { gap } else { rows.max(1) as f32 }],
                     [ov_line, p.grid as u32 as f32, 0.35, ov.bands as u32 as f32],
+                    [ov.warm, 0.0, 0.0, 0.0],
                 ]),
             );
             if ov.bands {
