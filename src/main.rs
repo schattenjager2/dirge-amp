@@ -1836,6 +1836,23 @@ impl App {
                 }
             }
         }
+        // Nothing playing yet (no tape, or one still being read): the bars and
+        // the overview stand cold, as hardware does before a signal, rather
+        // than leaving their panels empty: dark segments, unlit dots.
+        if !bars_on && self.k.right == RightPanel::Bars && self.k.layout != LayoutMode::Gonio {
+            self.rta_cols.clear();
+            self.rta_cols.resize(rta::bands(self.k.bars_res).len(), [rta::SILENT_DB, rta::SILENT_DB, 0.0, 0.0]);
+            bars_on = true;
+        }
+        if ov_frac.is_none() && self.k.overview != OverviewMode::Off {
+            let bands = self.k.overview == OverviewMode::Bands;
+            let n = self.renderer.as_ref().map_or(if bands { render::BAND_COLS } else { render::OVERVIEW_COLS }, |r| r.overview_cols(bands));
+            self.ov_cols.clear();
+            self.ov_cols.resize(n + 3, [0.0; 4]);
+            ov_frac = Some(0.0);
+            ov_bands = bands;
+            ov_n = n;
+        }
         for (c, (cur, pk)) in
             self.spec_cols.iter_mut().zip(self.spectrum.current.iter().zip(&self.spectrum.peak))
         {
