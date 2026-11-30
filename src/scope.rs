@@ -32,6 +32,8 @@ pub enum Lanes {
     /// Upper lane mid (L+R)/2, lower lane side (L-R)/2. Mono content leaves
     /// the side lane flat; stereo width shows up as its own waveform.
     MidSide,
+    /// One lane: mid (L+R)/2, the whole panel's height (compact mode).
+    Mono,
 }
 
 /// Which part of the spectrum the scope shows (see analysis::split_bands).
@@ -132,7 +134,7 @@ impl Scope {
     }
 
     fn acquire<A: Audio + ?Sized>(&mut self, track: &A, pos: f64, p: &ScopeParams, key: Key, fresh: bool) {
-        self.lanes = p.band.lanes();
+        self.lanes = if p.lanes == Lanes::Mono && p.band != Band::Stack { 1 } else { p.band.lanes() };
         self.raw.clear();
         let sr = track.rate();
         let step = p.span / (p.points - 1) as f64;
@@ -194,13 +196,14 @@ impl Scope {
         }
     }
 
-    /// Two lanes from a stereo source: L/R or mid/side.
+    /// Two lanes from a stereo source (L/R or mid/side), or mid alone.
     fn sweep_stereo<S: Frames + ?Sized>(&mut self, src: &S, start: f64, step: f64, p: &ScopeParams) {
         for i in 0..p.points {
             let (l, r) = analysis::sample_at(src, start + i as f64 * step);
             match p.lanes {
                 Lanes::LeftRight => self.raw.extend_from_slice(&[l, r]),
                 Lanes::MidSide => self.raw.extend_from_slice(&[(l + r) * 0.5, (l - r) * 0.5]),
+                Lanes::Mono => self.raw.push((l + r) * 0.5),
             }
         }
     }
@@ -246,5 +249,31 @@ mod tests {
         let ((fu, fd), (bu, bd)) = (slopes(&fwd), slopes(&back));
         println!("forwards: {fu} up / {fd} down; backwards: {bu} up / {bd} down");
         assert!(fu > 10 * fd && bd > 10 * bu);
+    }
+
+    /// Mono: one lane, the mid signal.
+    #[test]
+    fn mono_is_one_mid_lane() {
+        let sr = 48000u32;
+        let samples = (0..sr as usize).flat_map(|i| { let v = (i as f32 * 0.01).sin() * 0.5; [v, -v * 0.5] }).collect();
+        let t = Track { name: "t".into(), sample_rate: sr, samples, info: Default::default() };
+        let heard = Heard { track: &t, end: i64::MAX, rate: sr as f64, limit: f64::INFINITY };
+        let p = ScopeParams {
+            span: 960.0,
+            points: 256,
+            trigger: false,
+            lanes: Lanes::Mono,
+            band: Band::Full,
+            crossover: Crossover { low_hz: 246.0, high_hz: 2484.0 },
+            acquisition: Acquisition::Sample,
+            depth: 1,
+        };
+        let mut s = Scope::default();
+        s.update(&heard, 24000.0, &p);
+        assert_eq!(s.lanes(), 1);
+        assert_eq!(s.out.len(), 256);
+        // The last point is the frame at 24000: mid = (v - v/2) / 2 = v / 4.
+        let v = (24000.0f32 * 0.01).sin() * 0.5;
+        assert!((s.out[255][0] - v / 4.0).abs() < 1e-3, "{} vs {}", s.out[255][0], v / 4.0);
     }
 }

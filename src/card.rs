@@ -33,10 +33,15 @@ const MAX_TITLE_CHARS: usize = 64;
 /// The mark after the title when the tape goes on past this track.
 const MORE: &str = "[+]";
 
+/// Height of each further row of fields when the card is folded (4K px).
+pub const ROW_HEIGHT: f32 = 66.0;
+
 /// `fields` are (caption, value) columns, left to right; `more`: the tape
-/// goes on after this track; `unit` is canvas px per 4K px.
-pub fn build(title: &str, more: bool, fields: &[(String, String)], unit: f32) -> CardImage {
+/// goes on after this track; `rows`: 1, or 2 to fold the fields into two
+/// rows (compact mode: a narrower card); `unit` is canvas px per 4K px.
+pub fn build(title: &str, more: bool, fields: &[(String, String)], rows: usize, unit: f32) -> CardImage {
     let u = unit;
+    let rows = rows.max(1);
     let title: String = if title.chars().count() > MAX_TITLE_CHARS {
         title.chars().take(MAX_TITLE_CHARS - 1).collect::<String>() + "…"
     } else {
@@ -48,17 +53,22 @@ pub fn build(title: &str, more: bool, fields: &[(String, String)], unit: f32) ->
         let n = s.chars().count();
         m.width_of(s, px) + TRACKING * u * n.saturating_sub(1) as f32
     };
-    let cols: Vec<f32> = fields
-        .iter()
-        .map(|(c, v)| tracked(c, CAPTION_PX * u).max(m.width_of(v, VALUE_PX * u)))
-        .collect();
+    // Fields fill rows left to right; a column is as wide as its widest
+    // field in any row.
+    let per_row = fields.len().div_ceil(rows).max(1);
+    let mut cols = vec![0.0f32; per_row];
+    for (i, (c, v)) in fields.iter().enumerate() {
+        let w = tracked(c, CAPTION_PX * u).max(m.width_of(v, VALUE_PX * u));
+        cols[i % per_row] = cols[i % per_row].max(w);
+    }
     let cols_w = cols.iter().sum::<f32>() + COLUMN_GAP * u * cols.len().saturating_sub(1) as f32;
     // The mark is added after shortening, so it's never cut off.
     let more_w = if more { m.width_of(&format!(" {MORE}"), TITLE_PX * u) } else { 0.0 };
     let title_w = m.width_of(&title, TITLE_PX * u) + more_w;
     let pad = 4.0 * u;
     let w = cols_w.max(title_w);
-    let (iw, ih) = ((w + 2.0 * pad).ceil() as u32, (HEIGHT * u).ceil() as u32);
+    let height = HEIGHT + ROW_HEIGHT * (rows - 1) as f32;
+    let (iw, ih) = ((w + 2.0 * pad).ceil() as u32, (height * u).ceil() as u32);
     let right = iw as f32 - pad;
 
     let mut t = TextCanvas::new(iw, ih);
@@ -70,16 +80,18 @@ pub fn build(title: &str, more: bool, fields: &[(String, String)], unit: f32) ->
     if more {
         t.draw(MORE, right, title_y, TITLE_PX * u, Align::Right, 1);
     }
-    let mut x = right - cols_w;
-    for ((caption, value), cw) in fields.iter().zip(&cols) {
+    let left = right - cols_w;
+    for (i, (caption, value)) in fields.iter().enumerate() {
+        let (r, c) = (i / per_row, i % per_row);
+        let x = left + cols[..c].iter().sum::<f32>() + COLUMN_GAP * u * c as f32;
+        let dy = ROW_HEIGHT * u * r as f32;
         let mut cx = x;
         for ch in caption.chars() {
             let s = ch.to_string();
-            t.draw(&s, cx, caption_y, CAPTION_PX * u, Align::Left, 1);
+            t.draw(&s, cx, caption_y + dy, CAPTION_PX * u, Align::Left, 1);
             cx += t.width_of(&s, CAPTION_PX * u) + TRACKING * u;
         }
-        t.draw(value, x, value_y, VALUE_PX * u, Align::Left, 0);
-        x += cw + COLUMN_GAP * u;
+        t.draw(value, x, value_y + dy, VALUE_PX * u, Align::Left, 0);
     }
     CardImage { image: t.image, rule: [right - w, rule_y, w] }
 }

@@ -56,6 +56,7 @@ is supersampled and the look doesn't change with window size.
 | g | grid and axis labels on/off |
 | f | fullscreen |
 | F | pop out: a small window kept on top in the screen's corner; again to return |
+| C | compact mode: overview, one instrument (w: bars / waveform), the card folded |
 | [ / ] | visual sync -/+ 5 ms |
 | i | show / hide on-screen help (with current settings) |
 | esc | quit |
@@ -95,7 +96,8 @@ noise, flicker, chromatic aberration).
 
 ## Overview waveform
 
-A dot-matrix amplitude envelope across the top margin, scrolling past a fixed
+A tall dot-matrix amplitude envelope across the top (the panels sit below
+it, the card and metronome beneath them), scrolling past a fixed
 center playhead like a DJ deck's waveform: played audio to the left at full
 brightness, upcoming audio to the right, dimmer. Each column covers a fixed
 slice of track time; dots grow from the center line, dim out to the slice's
@@ -177,10 +179,29 @@ the same, only smaller (the file card is drawn larger to stay readable);
 The dot displays keep their dot size, as a physical panel would: in any small
 window the overview and the metronome keep their dots at least 5 and 4 px
 apart, so the overview shows fewer, coarser columns over the same span (each
-covers a longer slice of the track) instead of shrinking into a shimmer, and
-grows within the margin to keep a few rows; the metronome keeps all its dots
-and draws them larger. Band lanes do the same at 2 px per column. Full-size
+covers a longer slice of the track) instead of shrinking into a shimmer; the
+metronome keeps all its dots
+and draws them larger. Band lanes do the same at 2 px per column, and the bars'
+segments at 5 px: a small window gets 3 or 6 dB segments instead of 1.5. Full-size
 windows are unchanged.
+
+## Compact
+
+**C** turns the deck into its daily driver, for a small window: the overview
+across the top at a working size (the platter you touch: hold it to scratch,
+double-click to drop the needle), one instrument, and the file card folded
+into two rows, flush right beneath. **w** picks the instrument, one of two:
+
+- **bars**: the same bars as the full layout (**b** and **r** set their bands
+  and response for both), like an old receiver's display.
+- **waveform**: one lane, the mid signal (L+R)/2, triggered, 20 ms across.
+
+The overview is never off in compact mode (**n** still picks dots or bands).
+The meter strip, metronome and left panel stay with the full layout, and
+none of its settings change: **C** again brings it back as it was. Compact
+mode is independent of **F**, so a popped-out window can be either. The
+card's values and the instrument's labels are drawn larger as the window
+shrinks, within a share of the height that leaves the instrument most of it.
 
 ## Hand on the record
 

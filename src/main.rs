@@ -72,6 +72,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   o            smoothing off / 1/24 / 1/12 / 1/6 octave
   g            grid on/off           f            fullscreen
   F            pop out: small window on top in the corner (drag to move, edges to resize); again to return
+  C            compact: overview, one instrument (w: bars / waveform) and the folded card, for a small window
   [ / ]        visual sync -/+ 5 ms  esc          quit
   i            show / hide on-screen help
 ";
@@ -148,6 +149,7 @@ const TILT: [f32; 3] = [0.0, 3.0, 4.5];
 const SMOOTHING: [f32; 4] = [0.0, 1.0 / 24.0, 1.0 / 12.0, 1.0 / 6.0];
 const SMOOTHING_NAME: [&str; 4] = ["off", "1/24", "1/12", "1/6"];
 
+#[derive(Clone)]
 struct Knobs {
     exposure: f32,
     persistence: usize,
@@ -185,6 +187,11 @@ struct Knobs {
     hist_scale: hist::Scale,
     sync_ms: f64,
     help: bool,
+    /// Compact mode (`C`): the overview, one instrument and the folded card,
+    /// for a small window; the instrument is bars or, with `compact_wave`,
+    /// the waveform.
+    compact: bool,
+    compact_wave: bool,
 }
 
 fn pick<T: Copy + std::fmt::Debug>(all: &[T], name: &str) -> Option<T> {
@@ -197,6 +204,36 @@ fn index_of<T: Copy + Into<f64>>(list: &[T], v: &str) -> Option<usize> {
 }
 
 impl Knobs {
+    /// The settings as the frame uses them. In compact mode a small deck:
+    /// overview (never off), one instrument (the bars, as set for the full
+    /// layout, or a triggered one-lane waveform at 20 ms), the card; no
+    /// meter strip, metronome or left panel. Nothing here is saved: the full
+    /// layout's settings stay as they were.
+    fn view(&self) -> Self {
+        let mut k = self.clone();
+        if k.compact {
+            k.layout = LayoutMode::Right;
+            k.meters = false;
+            k.metronome = false;
+            k.card = true;
+            if k.overview == OverviewMode::Off {
+                k.overview = OverviewMode::Dots;
+            }
+            if k.compact_wave {
+                k.right = RightPanel::Scope;
+                k.timebase = 2;
+                k.trigger = true;
+                k.band = Band::Full;
+                k.acquisition = Acquisition::Sample;
+                k.lanes = Lanes::Mono;
+                k.zoom = 0;
+            } else {
+                k.right = RightPanel::Bars;
+            }
+        }
+        k
+    }
+
     fn crossover(&self) -> analysis::Crossover {
         analysis::Crossover {
             low_hz: self.band_low_hz.min(self.band_high_hz),
@@ -242,6 +279,8 @@ impl Knobs {
             ),
             format!("hist_scale {:?}", self.hist_scale),
             format!("sync_ms {}", self.sync_ms),
+            format!("compact {}", on(self.compact)),
+            format!("compact_instrument {}", if self.compact_wave { "waveform" } else { "bars" }),
         ]
         .join("\n")
             + "\n"
@@ -316,6 +355,8 @@ impl Knobs {
             "bars_response" => self.bars_response = pick(&Response::ALL, v).unwrap_or(self.bars_response),
             "overview_span_s" => self.overview_span = index_of(&OVERVIEW_S, v).unwrap_or(self.overview_span),
             "sync_ms" => self.sync_ms = v.parse().unwrap_or(self.sync_ms),
+            "compact" => self.compact = flag(v),
+            "compact_instrument" => self.compact_wave = v == "waveform",
             _ => {}
         }
     }
@@ -770,6 +811,8 @@ impl App {
                 hist_scale: hist::Scale::Linear,
                 sync_ms: 0.0,
                 help: false,
+                compact: false,
+                compact_wave: false,
             },
         }
     }
@@ -1071,6 +1114,7 @@ impl App {
         let lanes: Vec<String> = match (k.band, k.lanes) {
             (Band::Stack, _) => vec!["HIGH".into(), "MID".into(), "LOW".into()],
             (_, Lanes::MidSide) => vec!["M".into(), "S".into()],
+            (_, Lanes::Mono) => vec!["M".into()],
             (_, Lanes::LeftRight) => vec!["L".into(), "R".into()],
         };
         let div = TIMEBASE_MS[k.timebase] / 10.0;
@@ -1093,7 +1137,7 @@ impl App {
         let trig = match (k.trigger, k.band, k.lanes) {
             (false, ..) => vec![],
             (true, Band::Stack, _) => vec![2],
-            (true, _, Lanes::MidSide) => vec![0],
+            (true, _, Lanes::MidSide | Lanes::Mono) => vec![0],
             (true, _, Lanes::LeftRight) => vec![0, 1],
         };
         render::ScopeText { lanes, readout: parts.join("   ·   "), trig }
@@ -1339,6 +1383,9 @@ impl App {
                 self.k.tilt = (self.k.tilt + 1) % TILT.len();
                 self.spectrum.reset();
             }
+            // Compact mode, and its two instruments on w.
+            "C" => self.k.compact = !self.k.compact,
+            "w" if self.k.compact => self.k.compact_wave = !self.k.compact_wave,
             "w" => self.k.right = self.k.right.next(),
             "b" => {
                 if self.k.right == RightPanel::Bars {
@@ -1367,7 +1414,7 @@ impl App {
             "m" => {
                 self.k.lanes = match self.k.lanes {
                     Lanes::LeftRight => Lanes::MidSide,
-                    Lanes::MidSide => Lanes::LeftRight,
+                    Lanes::MidSide | Lanes::Mono => Lanes::LeftRight,
                 }
             }
             "c" => self.k.phosphor = !self.k.phosphor,
@@ -1551,11 +1598,23 @@ impl App {
         true
     }
 
+    /// One frame, seen through the effective settings (Knobs::view: compact
+    /// mode's fixed deck), then the real ones put back and saved. Nothing in
+    /// frame_inner may change settings (they'd be dropped with the view).
     fn frame(&mut self) {
+        // (Loading can run DIRGE_KEYS, which change the real settings.)
+        self.poll_loading();
+        let view = self.k.view();
+        let real = std::mem::replace(&mut self.k, view);
+        self.frame_inner();
+        self.k = real;
+        self.autosave(Instant::now(), false);
+    }
+
+    fn frame_inner(&mut self) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
-        self.poll_loading();
         if let Some(t) = self.cursor_shown_at {
             if self.grab.is_some() {
                 self.cursor_shown_at = Some(now);
@@ -1807,6 +1866,7 @@ impl App {
             f_range: (analysis::F_MIN, analysis::F_MAX),
             grid: self.k.grid,
             layout: self.k.layout,
+            compact: self.k.compact,
             left: self.k.left,
             right: self.k.right,
             wave: &self.scope.out,
@@ -1815,7 +1875,7 @@ impl App {
             envelope: self.k.acquisition == Acquisition::Envelope,
             phosphor: self.k.phosphor,
             clear_scope,
-            mid_side: self.k.lanes == Lanes::MidSide,
+            mid_side: self.k.lanes != Lanes::LeftRight,
             theme: self.k.theme,
             overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands }),
             metro: metro_on.then_some(&self.metro.cols[..]),
@@ -1825,9 +1885,9 @@ impl App {
                 caption: &self.hist_caption,
             }),
             bars: bars_on.then(|| BarsView { res: self.k.bars_res, bands: &self.rta_cols }),
-            scope_text: (self.k.right == RightPanel::Scope).then(|| self.scope_readout()),
+            scope_text: (self.k.right == RightPanel::Scope && !self.k.compact).then(|| self.scope_readout()),
             card: self.k.card
-                .then(|| CardView { title: &self.card_title, more: self.card_more, fields: &self.card_fields, tape: self.card_tape }),
+                .then(|| CardView { title: &self.card_title, fold: self.k.compact, more: self.card_more, fields: &self.card_fields, tape: self.card_tape }),
             spectrogram: sg_pos.map(|(pos, sr)| {
                 let (head, frac) = self.sg.head(pos);
                 SpectrogramView {
@@ -1875,8 +1935,6 @@ impl App {
                 (*n, *a, *worst) = (0, 0.0, 0.0);
             }
         }
-
-        self.autosave(now, false);
 
         if now.duration_since(self.last_title) > Duration::from_millis(250) {
             self.last_title = now;
@@ -1932,6 +1990,11 @@ impl App {
             ("mouse", "hold the overview: hand on the record".into()),
             ("", "double-click it: drop the needle there".into()),
             (", .", format!("speed         {} {:+.1}%  (< > ±1%, / reverse, ; reset)", if self.reverse { "◀" } else { "▶" }, (self.speed - 1.0) * 100.0)),
+            ("C", format!("compact       {}", match (k.compact, k.compact_wave) {
+                (false, _) => "off",
+                (true, false) => "on: bars  (w: waveform)",
+                (true, true) => "on: waveform  (w: bars)",
+            })),
             ("tab", format!("layout        {}", match k.layout {
                 LayoutMode::Both => "both",
                 LayoutMode::Gonio => "left only",
@@ -1989,6 +2052,7 @@ impl App {
             ("m", format!("lanes         {}", match k.lanes {
                 Lanes::LeftRight => "L / R",
                 Lanes::MidSide => "mid / side",
+                Lanes::Mono => "mid",
             })),
             ("e", format!("band          {}", match k.band {
                 Band::Full => "full range".to_string(),

@@ -49,6 +49,33 @@ const BAND_MIN_PITCH: f32 = 2.0;
 const METRO_MIN_PITCH: f32 = 4.0;
 /// Thinnest overview stroke on screen (logical px).
 const OVERVIEW_MIN_LINE: f32 = 1.0;
+/// Bars: smallest segment pitch on screen (logical px).
+const BARS_MIN_SEGMENT_PX: f32 = 5.0;
+/// Full layout with the overview on: where the panels' band starts, and the
+/// band left below it (card and metronome), as fractions of the height. The
+/// overview fills the top, OVERVIEW_TOP down to OVERVIEW_GAP above the panels.
+const OVERVIEW_BAND: f32 = 0.205;
+const BOTTOM_BAND: f32 = 0.13;
+const OVERVIEW_TOP: f32 = 0.035;
+const OVERVIEW_GAP: f32 = 0.03;
+/// Compact mode: smallest the instrument's labels and the card's values may
+/// appear (logical px), and the share of the height the overview and (at
+/// most) the card take; the instrument has the rest.
+const COMPACT_LABEL_PX: f32 = 10.0;
+const COMPACT_CARD_PX: f32 = 11.0;
+const COMPACT_OVERVIEW: f32 = 0.26;
+const COMPACT_CARD: f32 = 0.28;
+
+/// Compact mode's layout: the overview across the top (the platter you
+/// touch, at a working size), one instrument, the folded card flush right at
+/// the bottom (as large as legibility needs). Canvas px.
+struct Compact {
+    overview: [f32; 4],
+    instrument: [f32; 4],
+    card: Option<[f32; 4]>,
+    /// Scale for the instrument's labels, so they stay legible small.
+    text: f32,
+}
 
 pub const BAND_COLS: usize = 1024;
 /// Waveform scope: full scale as a fraction of each lane's half-height.
@@ -149,6 +176,8 @@ pub struct ScopeText {
 /// The file card's content (see card.rs).
 pub struct CardView<'a> {
     pub title: &'a str,
+    /// Fields folded into two rows (compact mode).
+    pub fold: bool,
     /// The tape goes on after this track ("[+]").
     pub more: bool,
     /// (caption, value) columns.
@@ -195,6 +224,8 @@ impl LayoutMode {
 }
 
 pub struct FrameParams<'a> {
+    /// Compact mode: overview, one instrument, the folded card.
+    pub compact: bool,
     /// New beam segments, in goniometer texture pixels.
     pub segments: &'a [Segment],
     /// Multiply factor for the accumulation texture; None leaves it untouched
@@ -980,11 +1011,17 @@ impl Renderer {
         // Right edge of the panel area: the strip (and a gap) take the rest.
         let right_edge = if meters { cw - m - strip_w - 0.6 * m } else { cw - m };
         let strip = |y: f32, h: f32| meters.then_some([cw - m - strip_w, y, strip_w, h]);
+        // With the overview on, the panels sit in a band from OVERVIEW_BAND
+        // down to BOTTOM_BAND above the bottom (room for the card and the
+        // metronome), and the overview fills the top; without it, they're
+        // centered.
+        let (band_top, band_h) = if overview { (OVERVIEW_BAND * ch, (1.0 - OVERVIEW_BAND - BOTTOM_BAND) * ch) } else { (0.0, ch) };
+        let fit = |s: f32| s.min(band_h - gap - bar_h);
         match mode {
             LayoutMode::Both => {
-                let s = if meters { 0.62 } else { 0.66 } * ch;
+                let s = fit(if meters { 0.62 } else { 0.66 } * ch);
                 let total = s + gap + bar_h;
-                let y = (ch - total) / 2.0;
+                let y = band_top + (band_h - total) / 2.0;
                 let sx = m + s + m;
                 (
                     Some([m, y, s, s]),
@@ -994,27 +1031,57 @@ impl Renderer {
                 )
             }
             LayoutMode::Gonio => {
-                // Leave the overview waveform room in the top margin.
-                let s = if overview { 0.72 } else { 0.78 } * ch;
+                let s = fit(0.78 * ch);
                 let total = s + gap + bar_h;
-                let (x, y) = ((m + right_edge) / 2.0 - s / 2.0, (ch - total) / 2.0);
+                let (x, y) = ((m + right_edge) / 2.0 - s / 2.0, band_top + (band_h - total) / 2.0);
                 (Some([x, y, s, s]), [x, y + s + gap, s, bar_h], None, strip(y, total))
             }
             LayoutMode::Right => {
-                let (y, h) = (0.15 * ch, 0.7 * ch);
+                let (y, h) = if overview { (band_top, band_h) } else { (0.15 * ch, 0.7 * ch) };
                 (None, [0.0; 4], Some([m, y, right_edge - m, h]), strip(y, h))
             }
         }
     }
 
+    /// Compact mode's layout (see Compact), drawing the folded card at its
+    /// size on the way: values at least COMPACT_CARD_PX on screen, as far as
+    /// COMPACT_CARD of the height and the width allow.
+    fn compact_layout(&mut self, p: &FrameParams, shown: f32) -> Compact {
+        let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
+        let unit = ch / 2160.0;
+        let m = 0.05 * ch;
+        let gap = 0.035 * ch;
+        let card = p.card.as_ref().map(|c| {
+            let step = |s: f32| ((s * 20.0).floor() / 20.0).max(1.0);
+            let want = COMPACT_CARD_PX / (crate::card::VALUE_PX * unit * shown);
+            let room = COMPACT_CARD * ch / ((crate::card::HEIGHT + crate::card::ROW_HEIGHT) * unit);
+            let mut scale = step(want.min(room));
+            self.update_card(c, scale);
+            let max_w = cw - 2.0 * m;
+            if self.card_geom.0[0] > max_w && scale > 1.0 {
+                scale = step(scale * max_w / self.card_geom.0[0]);
+                self.update_card(c, scale);
+            }
+            let [w, h] = self.card_geom.0;
+            [(cw - m - w).round(), (ch - m - h).round(), w, h]
+        });
+        let card_top = card.map_or(ch - m, |r| r[1]);
+        let overview = [m, m, cw - 2.0 * m, (COMPACT_OVERVIEW * ch).round()];
+        let y = overview[1] + overview[3] + gap;
+        let instrument = [m, y, cw - 2.0 * m, (card_top - gap - y).max(0.08 * ch)];
+        // Labels at least COMPACT_LABEL_PX on screen, but the bars keep at
+        // least half their panel (their label margins are 120 units tall).
+        let text = (COMPACT_LABEL_PX / (22.0 * unit * shown)).min(0.5 * instrument[3] / (120.0 * unit)).max(1.0);
+        Compact { overview, instrument, card, text }
+    }
+
     /// Re-rasterize the right panel's axis labels when the panel or its mode changes.
-    fn update_labels(&mut self, axis: crate::labels::Axis, rect: [f32; 4], p: &FrameParams) {
-        let key = format!("{axis:?}{rect:?}{:?}{:?}", p.f_range, p.db_range);
+    fn update_labels(&mut self, axis: crate::labels::Axis, rect: [f32; 4], unit: f32, p: &FrameParams) {
+        let key = format!("{axis:?}{rect:?}{unit}{:?}{:?}", p.f_range, p.db_range);
         if key == self.labels_key && self.labels.is_some() {
             return;
         }
         self.labels_key = key;
-        let unit = self.canvas_size.1 as f32 / 2160.0;
         let img = crate::labels::build(axis, rect, unit, p.f_range, p.db_range);
         let old = self.labels.take();
         self.labels = Some(self.label_texture(old, &img));
@@ -1127,14 +1194,14 @@ impl Renderer {
 
     /// Re-rasterize the file card when its content changes.
     fn update_card(&mut self, c: &CardView, scale: f32) {
-        let key = format!("{}{}{:?}{scale}", c.title, c.more, c.fields);
+        let key = format!("{}{}{}{:?}{scale}", c.title, c.more, c.fold, c.fields);
         if key == self.card_key && self.card_text.is_some() {
             return;
         }
         self.card_key = key;
         self.card_scale = scale;
         let unit = self.canvas_size.1 as f32 / 2160.0 * scale;
-        let card = crate::card::build(c.title, c.more, c.fields, unit);
+        let card = crate::card::build(c.title, c.more, c.fields, if c.fold { 2 } else { 1 }, unit);
         self.card_geom = ([card.image.width as f32, card.image.height as f32], card.rule);
         let old = self.card_text.take();
         self.card_text = Some(self.upload_text(old, &card.image, &self.card_ubuf));
@@ -1153,7 +1220,12 @@ impl Renderer {
             }
         };
         let target = frame.texture.create_view(&Default::default());
-        let (gonio_rect, bar_rect, spec_rect, strip_rect) = self.layout(p.layout, p.meters.is_some(), p.overview.is_some());
+        let shown = self.shown();
+        let compact = p.compact.then(|| self.compact_layout(p, shown));
+        let (gonio_rect, bar_rect, spec_rect, strip_rect) = match &compact {
+            Some(c) => (None, [0.0; 4], Some(c.instrument), None),
+            None => self.layout(p.layout, p.meters.is_some(), p.overview.is_some()),
+        };
         let line_px = self.canvas_size.1 as f32 / 1080.0;
         if let (Some(mv), Some(rect)) = (&p.meters, strip_rect) {
             let geom = strip::geometry(rect, self.canvas_size.1 as f32);
@@ -1179,8 +1251,7 @@ impl Renderer {
         // Overview: centered in the top margin, across the full panel width.
         // In a small window the dots keep their on-screen size (fewer
         // columns, see overview_cols) and the strip grows within the margin
-        // to keep a few rows.
-        let shown = self.shown();
+        // to keep a few rows. In compact mode it has the top of the canvas.
         let ov_line = line_px.max(OVERVIEW_MIN_LINE / shown);
         let ov_rect = p.overview.as_ref().and_then(|ov| {
             let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
@@ -1191,12 +1262,19 @@ impl Renderer {
             let cols = ov.n.min(if ov.bands { BAND_COLS } else { OVERVIEW_COLS });
             let pitch = w / cols as f32;
             // Band lanes get more height than the dot matrix.
-            let room = top - 32.0 * unit;
-            let h = if ov.bands { 228.0 * unit } else { (150.0 * unit).max(5.0 * pitch).min(room) };
-            if room < h {
-                return None;
-            }
-            let rect = [m, ((top - h) / 2.0).round(), w, h];
+            let rect = if let Some(c) = &compact {
+                c.overview
+            } else {
+                // The space above the panels, as a tall field of dots (or
+                // tall band lanes), like compact mode's.
+                let y = (OVERVIEW_TOP * ch).round();
+                let h = (top - OVERVIEW_GAP * ch - y).round();
+                if h < 5.0 * pitch.max(4.0 * unit) {
+                    return None;
+                }
+                [m, y, w, h]
+            };
+            let h = rect[3];
             let mut rows = (h / pitch).floor() as i32;
             if rows % 2 == 0 {
                 rows -= 1;
@@ -1261,6 +1339,17 @@ impl Renderer {
         // values stay at least CARD_MIN_PX tall on screen, as far as the
         // margin's height and the room beside the metronome allow.
         let card_rect = p.card.as_ref().and_then(|c| {
+            if let Some(cp) = &compact {
+                // Placed (and drawn at its size) by compact_layout.
+                let rect = cp.card?;
+                let rule = self.card_geom.1;
+                self.queue.write_buffer(
+                    &self.card_ubuf,
+                    0,
+                    bytes(&[rect, [rect[0] + rule[0], rect[1] + rule[1], rule[2], line_px], [c.tape.unwrap_or(0.0), 0.0, 0.0, 0.0]]),
+                );
+                return Some(rect);
+            }
             let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
             let unit = ch / 2160.0;
             let bottom = [gonio_rect, Some(bar_rect), spec_rect, strip_rect]
@@ -1271,7 +1360,10 @@ impl Renderer {
             let m = 0.06 * ch;
             let step = |s: f32| ((s * 20.0).floor() / 20.0).max(1.0);
             let want = CARD_MIN_PX / (crate::card::VALUE_PX * unit * shown);
-            let room = (ch - bottom - 24.0 * unit) / (crate::card::HEIGHT * unit);
+            // (2 px of slack: the card's image is rounded up to whole px, and
+            // a card sized to fit exactly would then miss by a fraction and
+            // be hidden.)
+            let room = (ch - bottom - 24.0 * unit - 2.0) / (crate::card::HEIGHT * unit);
             let mut scale = step(want.min(room));
             self.update_card(c, scale);
             let metro_w = metro_rect.map_or(0.0, |r| r[2] + CARD_CLEAR * unit);
@@ -1330,24 +1422,36 @@ impl Renderer {
                 ]),
             );
         }
+        // The instrument's labels (and the room the bars leave for them):
+        // larger in compact mode, so they stay legible small.
+        let text_unit = self.canvas_size.1 as f32 / 2160.0 * compact.as_ref().map_or(1.0, |c| c.text);
         if let (Some(b), Some(rect)) = (&p.bars, spec_rect) {
             use crate::rta::{DB_BOTTOM, DB_STEP, DB_TOP};
-            let unit = self.canvas_size.1 as f32 / 2160.0;
+            let unit = text_unit;
             let n = b.bands.len().min(64);
             self.queue.write_buffer(&self.bars_sbuf, 0, bytes(&b.bands[..n]));
+            // Segments keep a physical size, as the dots do: in a small
+            // window, fewer and taller ones (3 or 6 dB each, still lit in
+            // proportion) rather than dashes too thin to hold still.
+            let field = crate::rta::field(rect, unit);
+            let seg_px = |db: f32| field[3] * db / (DB_TOP - DB_BOTTOM) * shown;
+            let step = [DB_STEP, 2.0 * DB_STEP, 4.0 * DB_STEP]
+                .into_iter()
+                .find(|&db| seg_px(db) >= BARS_MIN_SEGMENT_PX)
+                .unwrap_or(4.0 * DB_STEP);
             self.queue.write_buffer(
                 &self.bars_ubuf,
                 0,
                 bytes(&[
                     rect,
-                    crate::rta::field(rect, unit),
-                    [n as f32, DB_TOP, DB_BOTTOM, DB_STEP],
+                    field,
+                    [n as f32, DB_TOP, DB_BOTTOM, step],
                     [p.grid as u32 as f32, line_px, 0.0, 0.0],
                 ]),
             );
         }
         if let (Some(axis), Some(rect)) = (axis, spec_rect) {
-            self.update_labels(axis, rect, p);
+            self.update_labels(axis, rect, text_unit, p);
         }
         let scope_labels = match (&p.scope_text, spec_rect) {
             (Some(st), Some(rect)) if p.right == RightPanel::Scope && p.grid => {
