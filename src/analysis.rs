@@ -26,6 +26,46 @@ impl Frames for Track {
     }
 }
 
+/// Audio with a sample rate: what the analyzers take.
+pub trait Audio: Frames {
+    fn rate(&self) -> u32;
+    /// Frame from which this source is silence (infinite for a track).
+    fn heard_end(&self) -> f64 {
+        f64::INFINITY
+    }
+}
+
+impl Audio for Track {
+    fn rate(&self) -> u32 {
+        self.sample_rate
+    }
+}
+
+/// The track as the speakers gave it: its audio up to frame `end`, silence
+/// from there on. While the output is silent (paused, or a hand holding
+/// the record still), the analyzers are fed this on a clock that keeps
+/// running, so they settle the way they would after the music stops in a
+/// file: meters fall, filters ring down, the beam collapses.
+pub struct Heard<'a> {
+    pub track: &'a Track,
+    pub end: i64,
+}
+
+impl Frames for Heard<'_> {
+    fn frame(&self, i: i64) -> (f32, f32) {
+        if i >= self.end { (0.0, 0.0) } else { self.track.frame(i) }
+    }
+}
+
+impl Audio for Heard<'_> {
+    fn rate(&self) -> u32 {
+        self.track.sample_rate
+    }
+    fn heard_end(&self) -> f64 {
+        self.end as f64
+    }
+}
+
 /// A stretch of (possibly processed) audio, addressed by absolute track index.
 pub struct Excerpt {
     pub start: i64,
@@ -150,9 +190,9 @@ pub struct Crossover {
 /// full signal; -6 dB at each crossover). Mid is the remainder, so the three
 /// bands always sum back to the original exactly. Callers pass a range padded
 /// beyond what they display so the filters have settled.
-pub fn split_bands(track: &Track, from: i64, to: i64, xo: Crossover) -> [Excerpt; 3] {
+pub fn split_bands<A: Audio + ?Sized>(track: &A, from: i64, to: i64, xo: Crossover) -> [Excerpt; 3] {
     let n = (to - from).max(0) as usize;
-    let sr = track.sample_rate as f64;
+    let sr = track.rate() as f64;
     let mut low = Excerpt { start: from, data: Vec::with_capacity(n) };
     let mut mid = Excerpt { start: from, data: Vec::with_capacity(n) };
     let mut high = Excerpt { start: from, data: Vec::with_capacity(n) };
@@ -305,8 +345,8 @@ impl Spectrum {
 
     /// Analyze the window centered on `pos` and update display columns.
     /// `dt` is the time since the last update (seconds), for ballistics.
-    pub fn update(&mut self, track: &Track, pos: f64, dt: f32) {
-        self.sample_rate = track.sample_rate;
+    pub fn update<A: Audio + ?Sized>(&mut self, track: &A, pos: f64, dt: f32) {
+        self.sample_rate = track.rate();
         let start = pos as i64 - self.window_len as i64 / 2;
         for (i, w) in self.window.iter().enumerate() {
             let (l, r) = track.frame(start + i as i64);

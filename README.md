@@ -364,6 +364,16 @@ error is reported in the terminal and the last working version stays on screen.
 - Band focus also filters the left panel and the correlation meter (stack
   shows full range there): the low-band goniometer and correlation are a
   direct "is the bass mono?" check.
+- The instruments hear what the speakers do. When the output goes silent
+  (paused, stopped at the end, or a hand holding the record still), they're
+  fed silence on a clock that keeps running, so each settles the way it
+  would after the music stops in a file: meters fall at their own rate and
+  momentary / short-term loudness wind down to "—", the spectrum and bars
+  release, the scope flattens to its zero lines, the beam collapses to the
+  center and phosphor fades at its persistence. What describes the file or
+  what's been played holds: integrated loudness, LRA, true-peak max, the
+  overview, the card, the spectrogram's history, the metronome. When sound
+  returns they carry on from there, at the record's real position.
 - Waveform scope: lane centers are zero, outer lines full scale, inner -6 dBFS.
   Triggered mode locks to the steepest rising zero crossing of the low-passed
   mid signal within the previous 30 ms.

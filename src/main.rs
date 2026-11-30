@@ -611,6 +611,9 @@ struct App {
     segments: Vec<Segment>,
     cycles: Cycles,
     last_pos: f64,
+    /// While the output is silent: the frame where sound stopped, and the
+    /// running clock (frames) the analyzers are fed silence on.
+    quiet: Option<(f64, f64)>,
     last_pt: Option<[f32; 2]>,
     clear_gonio: bool,
     last_frame: Instant,
@@ -680,6 +683,7 @@ impl App {
             segments: Vec::with_capacity(render::MAX_SEGMENTS),
             cycles: Cycles::default(),
             last_pos: 0.0,
+            quiet: None,
             last_pt: None,
             clear_gonio: true,
             last_frame: Instant::now(),
@@ -1310,6 +1314,16 @@ impl App {
     /// Build this frame's beam path for the left panel: every sub-sample from
     /// where the last frame stopped up to the current position, so no audio is
     /// skipped. `src` is the full track or a band-filtered excerpt of it.
+    /// Sound is back after a silent stretch: the analyzers' running state
+    /// (filters, ballistics, the beam) carries on from where the silence
+    /// left it, at the record's real position, rather than seeing a seek.
+    fn rebase(&mut self, real: f64) {
+        self.last_pos = real;
+        self.meters.rebase(real);
+        self.rta.rebase(real);
+        self.scope.rebase(real);
+    }
+
     fn trace_beam(&mut self, src: &dyn Frames, sr: f64, pos: f64) -> bool {
         self.segments.clear();
         let delta = pos - self.last_pos;
@@ -1487,7 +1501,23 @@ impl App {
         if let Some(player) = &self.player {
             let track = player.track.clone();
             let sr = track.sample_rate as f64;
-            let pos = (player.audible_pos() - self.k.sync_ms / 1000.0 * sr).max(0.0);
+            let real = (player.audible_pos() - self.k.sync_ms / 1000.0 * sr).max(0.0);
+            // The instruments hear what the speakers do. When the output goes
+            // silent (paused, or a hand holding the record still), feed them
+            // silence on a clock that keeps running, so they settle as after
+            // the music stops in a file; when sound returns, pick up from
+            // the record's real position without treating it as a seek.
+            let (pos, heard_end) = if player.output_silent() {
+                let q = self.quiet.get_or_insert((real, real));
+                q.1 += dt as f64 * sr;
+                (q.1, q.0.floor() as i64)
+            } else {
+                if self.quiet.take().is_some() {
+                    self.rebase(real);
+                }
+                (real, i64::MAX)
+            };
+            let heard = analysis::Heard { track: &track, end: heard_end };
             // Band focus applies to the left panel and correlation meter too
             // (the stack has no single stereo image, so it shows full range).
             let band = match self.k.band {
@@ -1504,25 +1534,25 @@ impl App {
                 let pad = (0.05 * sr).max(6.0 * sr / xo.low_hz as f64);
                 let from = (pos - back - pad).floor() as i64 - 8;
                 let to = (pos + pad).ceil() as i64 + 8;
-                let [lo, mid, hi] = analysis::split_bands(&track, from, to, xo);
+                let [lo, mid, hi] = analysis::split_bands(&heard, from, to, xo);
                 [lo, mid, hi].into_iter().nth(b).unwrap()
             });
             let src: &dyn Frames = match &excerpt {
                 Some(e) => e,
-                None => &*track,
+                None => &heard,
             };
             advanced = self.trace_beam(src, sr, pos);
             self.spectrum.tilt = TILT[self.k.tilt];
             self.spectrum.smoothing = SMOOTHING[self.k.smoothing];
-            self.spectrum.update(&track, pos, dt);
+            self.spectrum.update(&heard, pos, dt);
             corr = analysis::correlation(src, pos, corr_len);
-            self.meters.update(&track, self.loudness.as_deref(), pos, dt);
+            self.meters.update(&heard, self.loudness.as_deref(), pos, dt);
             if let (true, Some(file)) = (self.k.overview != OverviewMode::Off, self.loudness.as_deref()) {
                 // Columns anchored to track time; "now" sits mid-panel.
                 let bands = self.k.overview == OverviewMode::Bands && file.has_bands();
                 let n = if bands { render::BAND_COLS } else { render::OVERVIEW_COLS };
                 let dt = OVERVIEW_S[self.k.overview_span] / n as f64;
-                let t = pos / sr;
+                let t = real / sr;
                 let k_now = (t / dt).floor();
                 let first = k_now - (n / 2) as f64 - 1.0;
                 if bands {
@@ -1534,18 +1564,18 @@ impl App {
                 ov_bands = bands;
             }
             if self.k.metronome {
-                let beat = self.tempo.as_ref().and_then(|t| t.1.as_ref()).map(|m| (m.beat_at(pos / sr), m.focus_at(pos / sr)));
+                let beat = self.tempo.as_ref().and_then(|t| t.1.as_ref()).map(|m| (m.beat_at(real / sr), m.focus_at(real / sr)));
                 self.metro.update(beat, dt);
                 metro_on = true;
             }
             if self.k.right == RightPanel::Spectrogram && self.k.layout != LayoutMode::Gonio {
-                self.sg.update(&track, pos, SPAN_S[self.k.span], TILT[self.k.tilt]);
-                sg_pos = Some((pos, sr));
+                self.sg.update(&track, real, SPAN_S[self.k.span], TILT[self.k.tilt]);
+                sg_pos = Some((real, sr));
             }
             if self.k.left == LeftPanel::Histogram && self.k.layout != LayoutMode::Right {
                 let scale = self.k.hist_scale;
                 if let Some(w) = HIST_WINDOW_S.get(self.k.hist_window) {
-                    self.hist_roll.update(&track, pos, *w, scale);
+                    self.hist_roll.update(&track, real, *w, scale);
                     self.hist_roll.hist.densities(&mut self.hist_rows);
                     self.hist_caption = format!("last {w} s");
                     hist_on = true;
@@ -1556,7 +1586,7 @@ impl App {
                 }
             }
             if self.k.right == RightPanel::Bars && self.k.layout != LayoutMode::Gonio {
-                self.rta.update(&track, pos, dt, self.k.bars_res, self.k.bars_response);
+                self.rta.update(&heard, pos, dt, self.k.bars_res, self.k.bars_response);
                 self.rta_cols.clear();
                 for i in 0..self.rta.level.len() {
                     self.rta_cols.push([self.rta.level[i], self.rta.peak[i], self.rta.pan[i], 0.0]);
@@ -1576,7 +1606,7 @@ impl App {
                     acquisition: self.k.acquisition,
                     depth: DEPTH[self.k.depth],
                 };
-                self.scope.update(&track, pos, &params);
+                self.scope.update(&heard, pos, &params);
             }
         }
         for (c, (cur, pk)) in

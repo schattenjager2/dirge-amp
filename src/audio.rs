@@ -425,7 +425,7 @@ const HAND_AHEAD_S: f64 = 0.05;
 pub const MAX_SPEED: f64 = 8.0;
 /// Below this speed the output fades out: a record held still (or barely
 /// moving) is silent, not a frozen sample value.
-const QUIET_SPEED: f64 = 0.06;
+pub const QUIET_SPEED: f64 = 0.06;
 /// Anti-aliasing kernels for these speeds; the kernel for the next faster
 /// speed is used.
 const SPEED_STEPS: [f64; 7] = [1.0, 1.5, 2.0, 3.0, 4.0, 6.0, MAX_SPEED];
@@ -561,6 +561,13 @@ impl Player {
     pub fn engine_pos(&self) -> f64 {
         let snap = *self.shared.clock.lock().unwrap();
         snap.pos + self.elapsed(&snap) * self.track.sample_rate as f64 * snap.speed
+    }
+
+    /// Whether the speakers are getting silence: paused, stopped at the
+    /// end, or the record held (or barely moving) under a hand. The output
+    /// fades out below QUIET_SPEED, so that's the line.
+    pub fn output_silent(&self) -> bool {
+        self.shared.clock.lock().unwrap().speed.abs() < QUIET_SPEED
     }
 
     pub fn toggle_pause(&self) {

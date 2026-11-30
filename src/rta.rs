@@ -21,7 +21,7 @@
 
 use realfft::num_complex::Complex64;
 
-use crate::audio::Track;
+use crate::analysis::Audio;
 
 pub const PEAK_HOLD_S: f32 = 1.5;
 pub const PEAK_FALL_DB_S: f32 = 20.0;
@@ -237,10 +237,17 @@ impl Rta {
         self.next = None;
     }
 
+    /// Continue from `pos` with the filters as they are, not as a seek.
+    pub fn rebase(&mut self, pos: f64) {
+        if self.next.is_some() {
+            self.next = Some(pos.floor() as i64);
+        }
+    }
+
     /// Process audio up to track frame `pos`; `dt` is the frame time (for
     /// peak hold).
-    pub fn update(&mut self, track: &Track, pos: f64, dt: f32, res: Resolution, response: Response) {
-        let sr = track.sample_rate;
+    pub fn update<A: Audio + ?Sized>(&mut self, track: &A, pos: f64, dt: f32, res: Resolution, response: Response) {
+        let sr = track.rate();
         if self.config != Some((sr, res)) {
             self.build(sr, res);
         }
@@ -315,6 +322,7 @@ impl Rta {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::Track;
     use std::f64::consts::PI;
 
     fn tone(freq: f64, sr: u32, left: f32, right: f32) -> Track {

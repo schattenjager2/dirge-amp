@@ -1,8 +1,7 @@
 //! Waveform scope acquisition: turns successive sweeps into what the panel
 //! draws, the way a digital storage scope's acquisition modes do.
 
-use crate::analysis::{self, Crossover, Frames};
-use crate::audio::Track;
+use crate::analysis::{self, Audio, Crossover, Frames};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Acquisition {
@@ -99,7 +98,12 @@ impl Scope {
         self.lanes.max(1)
     }
 
-    pub fn update(&mut self, track: &Track, pos: f64, p: &ScopeParams) {
+    /// Continue from `pos` without treating the step as a seek.
+    pub fn rebase(&mut self, pos: f64) {
+        self.last_pos = pos;
+    }
+
+    pub fn update<A: Audio + ?Sized>(&mut self, track: &A, pos: f64, p: &ScopeParams) {
         let key: Key = (
             p.points,
             p.lanes,
@@ -108,7 +112,7 @@ impl Scope {
             p.crossover.low_hz.to_bits(),
             p.crossover.high_hz.to_bits(),
         );
-        let jumped = pos < self.last_pos || pos - self.last_pos > 0.25 * track.sample_rate as f64;
+        let jumped = pos < self.last_pos || pos - self.last_pos > 0.25 * track.rate() as f64;
         let fresh = self.key != Some(key) || jumped;
         let advanced = pos != self.last_pos;
         self.last_pos = pos;
@@ -127,10 +131,10 @@ impl Scope {
         }
     }
 
-    fn acquire(&mut self, track: &Track, pos: f64, p: &ScopeParams, key: Key, fresh: bool) {
+    fn acquire<A: Audio + ?Sized>(&mut self, track: &A, pos: f64, p: &ScopeParams, key: Key, fresh: bool) {
         self.lanes = p.band.lanes();
         self.raw.clear();
-        let sr = track.sample_rate;
+        let sr = track.rate();
         let step = p.span / (p.points - 1) as f64;
 
         if p.band == Band::Full {
@@ -191,7 +195,7 @@ impl Scope {
     }
 
     /// Two lanes from a stereo source: L/R or mid/side.
-    fn sweep_stereo<S: Frames>(&mut self, src: &S, start: f64, step: f64, p: &ScopeParams) {
+    fn sweep_stereo<S: Frames + ?Sized>(&mut self, src: &S, start: f64, step: f64, p: &ScopeParams) {
         for i in 0..p.points {
             let (l, r) = analysis::sample_at(src, start + i as f64 * step);
             match p.lanes {

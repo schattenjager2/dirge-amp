@@ -10,7 +10,7 @@
 
 use std::f64::consts::PI;
 
-use crate::analysis::Frames;
+use crate::analysis::{Audio, Frames};
 use crate::audio::Track;
 
 /// Block size for stored K-weighted energies (10 ms resolution).
@@ -288,11 +288,21 @@ impl FileLoudness {
     }
 
     /// Mean K-weighted energy over the `secs` ending at frame `pos`. Time
-    /// outside the file counts as silence, as in a meter's sliding window.
-    fn window(&self, pos: f64, secs: f64) -> Option<f64> {
+    /// outside the file counts as silence, as in a meter's sliding window,
+    /// and so does everything from frame `heard` on (the output went quiet
+    /// there; see analysis::Heard).
+    fn window(&self, pos: f64, secs: f64, heard: f64) -> Option<f64> {
         let n = (secs / BLOCK_SECS).round() as i64;
         let end = (pos / self.block_len as f64).floor() as i64;
+        let heard = (heard / self.block_len as f64).floor().min(i64::MAX as f64) as i64;
         let (a, b) = ((end - n).max(0), end.min(self.energy.len() as i64));
+        if b <= a {
+            return None;
+        }
+        let b = b.min(heard);
+        if b <= a {
+            return Some(0.0);
+        }
         if b <= a {
             return None;
         }
@@ -300,12 +310,12 @@ impl FileLoudness {
         Some(sum / n as f64)
     }
 
-    pub fn momentary(&self, pos: f64) -> Option<f64> {
-        self.window(pos, 0.4).map(lufs)
+    pub fn momentary(&self, pos: f64, heard: f64) -> Option<f64> {
+        self.window(pos, 0.4, heard).map(lufs)
     }
 
-    pub fn short_term(&self, pos: f64) -> Option<f64> {
-        self.window(pos, 3.0).map(lufs)
+    pub fn short_term(&self, pos: f64, heard: f64) -> Option<f64> {
+        self.window(pos, 3.0, heard).map(lufs)
     }
 }
 
@@ -393,8 +403,13 @@ impl Meters {
         *self = Self { tp: TruePeak::new(), ..Self::new() };
     }
 
-    pub fn update(&mut self, track: &Track, file: Option<&FileLoudness>, pos: f64, dt: f32) {
-        let sr = track.sample_rate as f64;
+    /// Continue from `pos` without treating the step as a seek.
+    pub fn rebase(&mut self, pos: f64) {
+        self.last_pos = pos;
+    }
+
+    pub fn update<A: Audio + ?Sized>(&mut self, track: &A, file: Option<&FileLoudness>, pos: f64, dt: f32) {
+        let sr = track.rate() as f64;
         let delta = pos - self.last_pos;
         // (Small steps back are the record moving backwards, not a seek.)
         let jumped = delta.abs() > 0.25 * sr;
@@ -442,8 +457,9 @@ impl Meters {
             self.over[c] = if pk > 0.0 { OVER_SECS } else { (self.over[c] - dt).max(0.0) };
         }
 
-        self.momentary = file.and_then(|f| f.momentary(pos)).filter(|&l| l > ABS_GATE_LUFS);
-        self.short_term = file.and_then(|f| f.short_term(pos)).filter(|&l| l > ABS_GATE_LUFS);
+        let heard = track.heard_end();
+        self.momentary = file.and_then(|f| f.momentary(pos, heard)).filter(|&l| l > ABS_GATE_LUFS);
+        self.short_term = file.and_then(|f| f.short_term(pos, heard)).filter(|&l| l > ABS_GATE_LUFS);
         if let Some(m) = self.momentary {
             self.momentary_max = Some(self.momentary_max.map_or(m, |x| x.max(m)));
         }
@@ -485,12 +501,43 @@ mod tests {
             let f = FileLoudness::analyze(&t);
             let i = f.integrated.unwrap();
             let pos = 10.0 * sr as f64;
-            println!("{sr} Hz: I {i:.2}, M {:.2}, S {:.2}, LRA {:.2}", f.momentary(pos).unwrap(), f.short_term(pos).unwrap(), f.lra.unwrap());
+            println!("{sr} Hz: I {i:.2}, M {:.2}, S {:.2}, LRA {:.2}", f.momentary(pos, f64::INFINITY).unwrap(), f.short_term(pos, f64::INFINITY).unwrap(), f.lra.unwrap());
             assert!((i + 23.0).abs() < 0.1, "integrated {i}");
-            assert!((f.momentary(pos).unwrap() + 23.0).abs() < 0.1);
-            assert!((f.short_term(pos).unwrap() + 23.0).abs() < 0.1);
+            assert!((f.momentary(pos, f64::INFINITY).unwrap() + 23.0).abs() < 0.1);
+            assert!((f.short_term(pos, f64::INFINITY).unwrap() + 23.0).abs() < 0.1);
             assert!(f.lra.unwrap() < 0.1);
         }
+    }
+
+    /// Paused at 10 s: the meters hear silence from there. Momentary
+    /// (400 ms) has fallen ~3 dB by 200 ms and is gone by 450 ms; short-term
+    /// (3 s) is still reading then; the peak bar falls rather than dropping.
+    #[test]
+    fn pause_winds_down() {
+        let sr = 48000;
+        let amp = 10f64.powf(-23.0 / 20.0);
+        let t = tone(1000.0, amp, sr, 20.0, true);
+        let f = FileLoudness::analyze(&t);
+        let p = 10.0 * sr as f64;
+        let at = |s: f64| p + s * sr as f64;
+        let m = |s: f64| f.momentary(at(s), p);
+        assert!((m(0.2).unwrap() + 26.0).abs() < 0.2, "momentary after 200 ms: {:?}", m(0.2));
+        assert!(f.momentary(at(0.45), p).filter(|&l| l > ABS_GATE_LUFS).is_none());
+        assert!(f.short_term(at(0.45), p).is_some_and(|l| l > -25.0));
+
+        let heard = crate::analysis::Heard { track: &t, end: p as i64 };
+        let mut mt = Meters::new();
+        let mut pos = p - 0.1 * sr as f64;
+        let mut peaks = Vec::new();
+        for _ in 0..60 {
+            pos += sr as f64 / 60.0;
+            mt.update(&heard, Some(&f), pos, 1.0 / 60.0);
+            peaks.push(mt.peak[0]);
+        }
+        // Full level just before the pause, then a steady fall, not a drop.
+        assert!((peaks[4] + 23.0).abs() < 0.5, "{:?}", &peaks[..8]);
+        assert!(peaks[10] > -30.0 && peaks[10] < peaks[4], "{:?}", &peaks[..12]);
+        assert!(mt.momentary.is_none());
     }
 
     /// A sine whose samples straddle its peaks: the sample peak reads low,
