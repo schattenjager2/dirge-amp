@@ -590,6 +590,10 @@ const CURSOR_HIDE: Duration = Duration::from_secs(2);
 const POP_OUT: (f64, f64) = (640.0, 360.0);
 const POP_OUT_GAP: f64 = 48.0;
 const POP_OUT_EDGE: f64 = 8.0;
+/// The card's border while a file is dragged over: time constants to light
+/// and to fade (s).
+const DRAG_GLOW_IN_S: f32 = 0.04;
+const DRAG_GLOW_OUT_S: f32 = 0.12;
 /// How long the overview takes to come up when its data arrives (s), like
 /// a display's filaments warming.
 const OV_WARM_S: f32 = 0.35;
@@ -653,6 +657,10 @@ struct App {
     /// Popped out (`F`): a small borderless window kept on top. Holds what
     /// to restore: the window's size and position before.
     popped: Option<(PhysicalSize<u32>, Option<PhysicalPosition<i32>>)>,
+    /// A file is being dragged over the window, and the card border's glow
+    /// (0-1) following it: quick to come, slower to go.
+    drag_over: bool,
+    drag_glow: f32,
     /// The overview's warm-up: when its data arrived after it stood cold
     /// (None: not warming), and whether it stood cold last frame.
     ov_warm: Option<Instant>,
@@ -754,6 +762,8 @@ impl App {
             big: None,
             ov_warm: None,
             ov_was_cold: true,
+            drag_over: false,
+            drag_glow: 0.0,
             edge: None,
             shortlist: shortlist::Shortlist::open(),
             kept: false,
@@ -1413,6 +1423,8 @@ impl App {
             "release" => self.space_up(),
             // Synthetic scratch on the overview, for DIRGE_KEYS testing.
             "scratch" => self.scratch_pending = true,
+            // A file held over the window, for DIRGE_KEYS testing.
+            "hover" => self.drag_over = true,
             "pause" => {
                 if let Some(p) = &self.player {
                     p.toggle_pause();
@@ -1886,6 +1898,8 @@ impl App {
             self.ov_warm = Some(now);
         }
         self.ov_was_cold = ov_waiting;
+        let tau = if self.drag_over { DRAG_GLOW_IN_S } else { DRAG_GLOW_OUT_S };
+        self.drag_glow += (self.drag_over as u32 as f32 - self.drag_glow) * (1.0 - (-dt / tau).exp());
         let x = self.ov_warm.map_or(1.0, |t| (now.duration_since(t).as_secs_f32() / OV_WARM_S).min(1.0));
         let ov_warm = x * x * (3.0 - 2.0 * x);
         for (c, (cur, pk)) in
@@ -1978,7 +1992,7 @@ impl App {
             bars: bars_on.then(|| BarsView { res: self.k.bars_res, bands: &self.rta_cols }),
             scope_text: (self.k.right == RightPanel::Scope && !self.k.compact).then(|| self.scope_readout()),
             card: self.k.card
-                .then(|| CardView { title: &self.card_title, fold: self.k.compact, more: self.card_more, fields: &self.card_fields, tape: self.card_tape }),
+                .then(|| CardView { title: &self.card_title, fold: self.k.compact, more: self.card_more, fields: &self.card_fields, tape: self.card_tape, drag: self.drag_glow }),
             spectrogram: sg_pos.map(|(pos, sr)| {
                 let (head, frac) = self.sg.head(pos);
                 SpectrogramView {
@@ -2302,7 +2316,14 @@ impl ApplicationHandler for App {
             WindowEvent::DroppedFile(path) => {
                 self.drops.push(path);
                 self.drop_at = Instant::now();
+                // The tape's in: straight to LOADING, no fade.
+                self.drag_over = false;
+                self.drag_glow = 0.0;
             }
+            // A file held over the window: the card (the tape's label, about
+            // to be replaced) lights its border.
+            WindowEvent::HoveredFile(_) => self.drag_over = true,
+            WindowEvent::HoveredFileCancelled => self.drag_over = false,
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Released && event.logical_key == Key::Named(NamedKey::Space) =>
             {

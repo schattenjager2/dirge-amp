@@ -271,6 +271,10 @@ about the file.
 
 ## Tape
 
+While you hold files over the window, the file card (the tape's label, about
+to be replaced) lights its border: a hairline frame and a faint wash, quick
+to come, gentle to go if you drag away.
+
 Drop several files (or a folder) and they load like a tape: track 1 starts,
 and nothing about the rest is shown. Tracks play through in order and join
 without a gap when they share a sample rate (the next track is decoded ahead

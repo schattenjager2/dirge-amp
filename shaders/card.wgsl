@@ -30,10 +30,23 @@ fn over(acc: vec4<f32>, color: vec3<f32>, a: f32) -> vec4<f32> {
 fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     let px = fp.xy;
     let r = u.rect;
-    if (px.x < r.x || px.y < r.y || px.x >= r.x + r.z || px.y >= r.y + r.w) {
+    // While a file is dragged over the window (tape.y: 0-1), the card's
+    // border lights a pad (tape.z px) outside its text: a hairline frame
+    // and the faintest wash, the tape's label ready to be replaced.
+    let g = u.tape.y;
+    let pad = select(0.0, u.tape.z, g > 0.002);
+    let e = vec4<f32>(r.x - pad, r.y - pad, r.z + 2.0 * pad, r.w + 2.0 * pad);
+    if (px.x < e.x || px.y < e.y || px.x >= e.x + e.z || px.y >= e.y + e.w) {
         return vec4<f32>(0.0);
     }
     var acc = vec4<f32>(0.0);
+    if (pad > 0.0) {
+        let lw = max(u.rule.w, 1.0);
+        let d = min(min(px.x - e.x, e.x + e.z - px.x), min(px.y - e.y, e.y + e.w - px.y));
+        acc = over(acc, theme.trace.rgb, 0.035 * g);
+        let frame = clamp(lw * 0.5 + 0.5 - abs(d - lw * 0.5), 0.0, 1.0);
+        acc = over(acc, theme.grid.rgb, frame * 0.7 * g);
+    }
 
     let rl = u.rule;
     if (rl.w > 0.0) {
