@@ -26,6 +26,10 @@ is supersampled and the look doesn't change with window size.
 | left / right | seek 5 s (shift: 30 s) |
 | home | back to start |
 | mouse | hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts, playing or paused) |
+| double-click | on the overview: drop the needle there |
+| , . < > | varispeed −/+0.1%, −/+1% (±8% range) |
+| / | reverse |
+| ; | back to 1x |
 | tab | layout: both / left / right |
 | l | left panel: goniometer / polar / phase portrait / sample histogram / cycle return map |
 | d | phase portrait delay: 0.5 / 1 / 2 / 5 / 10 ms; histogram window: 0.5 / 2 / 10 s / whole file |
@@ -187,13 +191,43 @@ rate, leaving it paused.
   (hand velocity plus a 20 ms catch-up toward where the hand holds it,
   through 8 ms of smoothing), so speed changes don't step or crackle. The
   record keeps within about 25 ms of the hand, less than 40 ms at a reversal.
-- Reading at varying speed uses the same windowed-sinc interpolation as the
-  resampler, with the cutoff lowered as the record spins faster (up to 8x),
-  so fast spins don't alias. Once the record is back at speed it snaps back
-  onto the sample grid: bit-exact playback again.
+- Reading at varying speed uses band-limited interpolation whose cutoff
+  follows the speed exactly (see Varispeed), so fast spins don't alias.
+  Once the record is back at speed it snaps back onto the sample grid:
+  bit-exact playback again.
 - Audio runs in small buffers (512 frames requested) so the record answers
   the hand quickly; the displays follow the record, backwards included (the
   goniometer beam retraces its path, the RTA hears the reversed audio).
+
+## Varispeed
+
+Under the hood, from the keyboard only: `,` `.` move the speed 0.1% (`<` `>`
+1%) within ±8%, the range of a Technics pitch fader; `/` reverses; `;` is 1x.
+The motor takes the platter to the new speed at the same torque as play /
+pause (1x per 0.15 s), so a reverse passes through a stop. Pitch and tempo
+move together, as on tape or vinyl: there's no time-stretching. The speed
+carries on into the next track and isn't saved between runs. The `i` pane
+shows it, and the card's OUTPUT says so (`44.1 kHz · varispeed +4.0%`,
+`· reverse`): off 1x, playback is no longer bit-exact. TEMPO stays a fact
+about the file.
+
+- Playback interpolation (J. O. Smith's bandlimited interpolation: one
+  finely tabulated Kaiser-windowed sinc, stretched to cut off exactly at the
+  output's Nyquist frequency at every speed) is exact to -146 dB or better
+  at every speed, flat to 20 kHz, with aliasing below -140 dB.
+  `dirge-viz --resample-test` measures it against linear interpolation
+  (what Mixxx plays through with keylock off). 1x and -1x are bit-exact.
+- The instruments hear the speed: playing at speed s is the file stretched
+  in time, so each measures the file as if its rate were rate x s, which is
+  exactly what measuring the speakers' output would give. Spectrum, bars,
+  scope, meters and the rest show what's heard; overview, metronome and the
+  spectrogram's scroll stay in tape time. Loudness (momentary, short-term)
+  is measured live, as heard. The bars and K-weighting are state-variable
+  filters, so they follow speed changes smoothly instead of ringing.
+- `dirge-viz --varispeed-test [FILE]` plays a tone chord (and FILE) through
+  the real deck at ±4%, ±8% and in reverse, records what the speakers get,
+  and compares each instrument with itself on the recording: tone peaks
+  within 0.05 dB, bars 0.5 dB, loudness 0.012 dB.
 
 ## Tape
 

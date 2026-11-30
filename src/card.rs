@@ -76,16 +76,30 @@ pub fn rate(sr: u32) -> String {
     if sr.is_multiple_of(1000) { format!("{} kHz", sr / 1000) } else { format!("{:.1} kHz", sr as f64 / 1000.0) }
 }
 
-/// The rate the sound hardware is actually running at, and whether that is
-/// the file's own rate: "44.1 kHz · native", "48 kHz · resampled". With
-/// several running streams, the one at the file's rate (if any) is ours.
-pub fn output(hw: &[crate::audio::HwStream], file_rate: u32, app_resampled: bool) -> String {
+/// The rate the sound hardware is actually running at, whether that is the
+/// file's own rate, and whether the file plays at its own speed: "44.1 kHz ·
+/// native", "48 kHz · resampled", "44.1 kHz · varispeed +4.0%", "44.1 kHz ·
+/// reverse" (bit-exact, backwards), "44.1 kHz · reverse −4.0%". `speed` is
+/// the set speed (1 ± a few %), `reverse` its direction. With several
+/// running streams, the one at the file's rate (if any) is ours.
+pub fn output(hw: &[crate::audio::HwStream], file_rate: u32, app_resampled: bool, speed: f64, reverse: bool) -> String {
     let hit = hw.iter().find(|h| h.rate == file_rate).or(hw.first());
-    match hit {
-        None => "\u{2014}".into(),
-        Some(h) if h.rate == file_rate && !app_resampled => format!("{} \u{00b7} native", rate(h.rate)),
-        Some(h) => format!("{} \u{00b7} resampled", rate(h.rate)),
+    let Some(h) = hit else { return "\u{2014}".into() };
+    let mut out = rate(h.rate);
+    let native = h.rate == file_rate && !app_resampled;
+    let pct = ((speed - 1.0) * 1000.0).round() / 10.0;
+    let off = if pct == 0.0 { String::new() } else { format!(" {}{:.1}%", if pct > 0.0 { "+" } else { "\u{2212}" }, pct.abs()) };
+    if !native {
+        out += " \u{00b7} resampled";
     }
+    if reverse {
+        out += &format!(" \u{00b7} reverse{off}");
+    } else if !off.is_empty() {
+        out += &format!(" \u{00b7} varispeed{off}");
+    } else if native {
+        out += " \u{00b7} native";
+    }
+    out
 }
 
 /// Elapsed / total, both in the total's format so digits don't shift:
@@ -124,5 +138,19 @@ mod tests {
         assert_eq!(vbr.encoding(), "VBR 245 kbps");
         let flac = FileInfo { codec: "flac".into(), bits: Some(16), kbps: Some((900.0, true)), ..Default::default() };
         assert_eq!(flac.encoding(), "16-bit");
+    }
+
+    #[test]
+    fn output_says_how_it_plays() {
+        use crate::audio::HwStream;
+        let hw = |r| vec![HwStream { card: "c".into(), rate: r, format: "S24_LE".into() }];
+        assert_eq!(output(&hw(44100), 44100, false, 1.0, false), "44.1 kHz \u{00b7} native");
+        assert_eq!(output(&hw(48000), 44100, true, 1.0, false), "48 kHz \u{00b7} resampled");
+        assert_eq!(output(&hw(44100), 44100, false, 1.04, false), "44.1 kHz \u{00b7} varispeed +4.0%");
+        assert_eq!(output(&hw(44100), 44100, false, 0.999, false), "44.1 kHz \u{00b7} varispeed \u{2212}0.1%");
+        assert_eq!(output(&hw(44100), 44100, false, 1.0, true), "44.1 kHz \u{00b7} reverse");
+        assert_eq!(output(&hw(44100), 44100, false, 0.96, true), "44.1 kHz \u{00b7} reverse \u{2212}4.0%");
+        assert_eq!(output(&hw(48000), 44100, true, 1.08, false), "48 kHz \u{00b7} resampled \u{00b7} varispeed +8.0%");
+        assert_eq!(output(&[], 44100, false, 1.04, false), "\u{2014}");
     }
 }

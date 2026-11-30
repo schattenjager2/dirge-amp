@@ -63,6 +63,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   n / N        overview: dot matrix / frequency bands / off; N: span 30 s / 1 min / 2 min
   mouse        hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts)
                double-click the overview: drop the needle there
+  , . < > / ;  varispeed -/+0.1%, -/+1% (within ±8%); / reverse; ; back to 1x
   j            file card on/off (format, rate, channels, output, tempo, time)
   x            metronome: a ball meeting a wall on every measured beat; blurs where the beat is unclear (on/off)
   k            keep: add / remove the track on today's shortlist (~/Music/Shortlists/DATE.m3u8)
@@ -1273,8 +1274,7 @@ impl App {
     /// Single-character controls (also used by DIRGE_KEYS for testing).
     fn command(&mut self, c: &str) {
         match c {
-            // Varispeed (temporary keys until the overview's transport
-            // controls): ±0.1%, ±1%, reverse, back to 1x.
+            // Varispeed, keyboard only: ±0.1%, ±1%, reverse, back to 1x.
             "," => self.nudge_speed(-0.001, false),
             "." => self.nudge_speed(0.001, false),
             "<" => self.nudge_speed(-0.01, false),
@@ -1749,7 +1749,7 @@ impl App {
                 ("FORMAT".into(), format!("{} \u{00b7} {}", i.container, i.encoding())),
                 ("RATE".into(), card::rate(t.sample_rate)),
                 ("CHANNELS".into(), i.channel_name()),
-                ("OUTPUT".into(), card::output(&self.hw, t.sample_rate, p.resampled)),
+                ("OUTPUT".into(), card::output(&self.hw, t.sample_rate, p.resampled, self.speed, self.reverse)),
                 ("TEMPO".into(), self.tempo.as_ref().map_or("\u{00b7}\u{00b7}\u{00b7}".into(), |r| r.0.text())),
                 ("TIME".into(), card::counter(pos, t.duration_secs())),
             ];
