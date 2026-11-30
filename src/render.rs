@@ -1295,10 +1295,14 @@ impl Renderer {
             if ov.bands {
                 // Lane captions in the left margin (card shader text layer).
                 let lrect = [0.0, rect[1], rect[0], rect[3]];
-                let key = format!("{lrect:?}");
+                // Compact: H / M / L, at least COMPACT_LABEL_PX on screen
+                // (within a lane's height).
+                let lane = (rect[3] - 2.0 * gap) / 3.0;
+                let short = compact.as_ref().map(|_| (COMPACT_LABEL_PX / shown).max(17.0 * unit).min(0.8 * lane));
+                let key = format!("{lrect:?}{short:?}");
                 if key != self.ov_text_key || self.ov_text.is_none() {
                     self.ov_text_key = key;
-                    let img = crate::labels::build_band_lanes(lrect, gap, unit);
+                    let img = crate::labels::build_band_lanes(lrect, gap, unit, short);
                     let old = self.ov_text.take();
                     self.ov_text = Some(self.upload_text(old, &img, &self.ov_text_ubuf));
                 }

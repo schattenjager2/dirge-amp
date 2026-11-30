@@ -203,13 +203,19 @@ pub fn build_scope(rect: [f32; 4], unit: f32, headroom: f32, lanes: &[String], r
     t.image
 }
 
-pub fn build_band_lanes(rect: [f32; 4], gap: f32, unit: f32) -> TextImage {
+/// `short`: H / M / L, drawn at `px` (compact mode, where the margin is
+/// narrow and the window small); otherwise HIGH / MID / LOW.
+pub fn build_band_lanes(rect: [f32; 4], gap: f32, unit: f32, short: Option<f32>) -> TextImage {
     let (w, h) = (rect[2].ceil().max(1.0) as u32, rect[3].ceil().max(1.0) as u32);
     let mut t = TextCanvas::new(w, h);
     let lane = (rect[3] - 2.0 * gap) / 3.0;
-    for (k, name) in ["HIGH", "MID", "LOW"].into_iter().enumerate() {
+    let (names, px) = match short {
+        Some(px) => (["H", "M", "L"], px),
+        None => (["HIGH", "MID", "LOW"], 17.0 * unit),
+    };
+    for (k, name) in names.into_iter().enumerate() {
         let y = k as f32 * (lane + gap) + lane * 0.5;
-        t.draw(name, rect[2] - 18.0 * unit, y, 17.0 * unit, Align::Right, 1);
+        t.draw(name, rect[2] - 18.0 * unit, y, px, Align::Right, 1);
     }
     t.image
 }

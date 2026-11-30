@@ -196,7 +196,11 @@ into two rows, flush right beneath. **w** picks the instrument, one of two:
   and response for both), like an old receiver's display.
 - **waveform**: one lane, the mid signal (L+R)/2, triggered, 20 ms across.
 
-The overview is never off in compact mode (**n** still picks dots or bands).
+**C** also shrinks the window to 640×360 where it is, and **C** again puts
+back its size before (maximized, if it was); fullscreen or popped out (**F**),
+only the layout changes. Started in compact mode, the window opens small.
+The overview is never off in compact mode (**n** still picks dots or bands;
+the band lanes are captioned H / M / L there, to stay legible).
 The meter strip, metronome and left panel stay with the full layout, and
 none of its settings change: **C** again brings it back as it was. Compact
 mode is independent of **F**, so a popped-out window can be either. The

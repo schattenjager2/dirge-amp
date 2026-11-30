@@ -585,6 +585,9 @@ const CURSOR_HIDE: Duration = Duration::from_secs(2);
 const POP_OUT: (f64, f64) = (640.0, 360.0);
 const POP_OUT_GAP: f64 = 48.0;
 const POP_OUT_EDGE: f64 = 8.0;
+/// The window size `C` shrinks to (logical px), and the starting size.
+const COMPACT_SIZE: (f64, f64) = (640.0, 360.0);
+const START_SIZE: (f64, f64) = (1600.0, 900.0);
 /// How far the record moves per (logical) px of hand movement, whatever the
 /// overview's span: 100 px is 0.6 s, about how far a hand moves vinyl.
 const SCRATCH_S_PER_PX: f64 = 0.006;
@@ -642,6 +645,9 @@ struct App {
     /// Popped out (`F`): a small borderless window kept on top. Holds what
     /// to restore: the window's size and position before.
     popped: Option<(PhysicalSize<u32>, Option<PhysicalPosition<i32>>)>,
+    /// In compact mode (`C`): the window's size before, and whether it was
+    /// maximized, to go back to.
+    big: Option<(PhysicalSize<u32>, bool)>,
     /// The resize edge under the cursor in the popped-out window.
     edge: Option<ResizeDirection>,
     /// Tracks kept this session (`k`), saved as an M3U8 playlist.
@@ -733,6 +739,7 @@ impl App {
             mirror: None,
             cursor_shown_at: None,
             popped: None,
+            big: None,
             edge: None,
             shortlist: shortlist::Shortlist::open(),
             kept: false,
@@ -1145,6 +1152,38 @@ impl App {
 
     /// `F`: pop out to a small borderless window in the screen's
     /// bottom-right corner, kept above other windows; again to go back.
+    /// `C`: compact mode. The window shrinks to COMPACT_SIZE (where it is)
+    /// and goes back to its size before, maximized if it was, on the way
+    /// out. Fullscreen or popped out, only the layout changes: the window is
+    /// already the size you chose.
+    fn toggle_compact(&mut self) {
+        self.k.compact = !self.k.compact;
+        let Some(w) = self.window.clone() else { return };
+        if self.popped.is_some() || w.fullscreen().is_some() {
+            return;
+        }
+        if self.k.compact {
+            self.big = Some((w.inner_size(), w.is_maximized()));
+            if w.is_maximized() {
+                w.set_maximized(false);
+            }
+            let _ = w.request_inner_size(LogicalSize::new(COMPACT_SIZE.0, COMPACT_SIZE.1));
+        } else {
+            match self.big.take() {
+                Some((size, max)) => {
+                    let _ = w.request_inner_size(size);
+                    if max {
+                        w.set_maximized(true);
+                    }
+                }
+                // Started in compact mode: the starting size.
+                None => {
+                    let _ = w.request_inner_size(LogicalSize::new(START_SIZE.0, START_SIZE.1));
+                }
+            }
+        }
+    }
+
     fn toggle_pop_out(&mut self) {
         let Some(w) = self.window.clone() else { return };
         if let Some((size, pos)) = self.popped.take() {
@@ -1384,7 +1423,7 @@ impl App {
                 self.spectrum.reset();
             }
             // Compact mode, and its two instruments on w.
-            "C" => self.k.compact = !self.k.compact,
+            "C" => self.toggle_compact(),
             "w" if self.k.compact => self.k.compact_wave = !self.k.compact_wave,
             "w" => self.k.right = self.k.right.next(),
             "b" => {
@@ -2163,7 +2202,8 @@ impl ApplicationHandler for App {
         let size = std::env::var("DIRGE_SIZE")
             .ok()
             .and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
-            .unwrap_or((1600.0, 900.0));
+            // Compact mode (saved from last time) starts small.
+            .unwrap_or(if self.k.compact { COMPACT_SIZE } else { START_SIZE });
         let attrs = Window::default_attributes()
             .with_title("dirge-viz")
             .with_inner_size(LogicalSize::new(size.0, size.1))
