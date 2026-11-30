@@ -59,6 +59,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   v            meter strip on/off
   n / N        overview: dot matrix / frequency bands / off; N: span 30 s / 1 min / 2 min
   mouse        hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts)
+               double-click the overview: drop the needle there
   j            file card on/off (format, rate, channels, output, tempo, time)
   x            metronome: a ball meeting a wall on every measured beat; blurs where the beat is unclear (on/off)
   k            keep: add / remove the track on today's shortlist (~/Music/Shortlists/DATE.m3u8)
@@ -527,6 +528,10 @@ const POP_OUT_EDGE: f64 = 8.0;
 /// How far the record moves per (logical) px of hand movement, whatever the
 /// overview's span: 100 px is 0.6 s, about how far a hand moves vinyl.
 const SCRATCH_S_PER_PX: f64 = 0.006;
+/// Two presses on the overview this close in time and space (logical px)
+/// are a double-click: drop the needle where the second one landed.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+const DOUBLE_CLICK_PX: f32 = 8.0;
 
 /// How long space must be held before the tape pane appears (shorter is a
 /// tap: play / pause).
@@ -561,6 +566,9 @@ struct App {
     grab: Option<Grab>,
     /// DIRGE_KEYS "scratch" waiting for the overview strip to be drawn.
     scratch_pending: bool,
+    /// The last press on the overview (when, window px): a second one soon
+    /// after, nearby, drops the needle there.
+    last_press: Option<(Instant, [f32; 2])>,
     /// Fullscreen hides the cursor; moving the mouse shows it until it's
     /// been still for CURSOR_HIDE (never while a hand is on the record).
     cursor_shown_at: Option<Instant>,
@@ -649,6 +657,7 @@ impl App {
             cursor: [0.0; 2],
             grab: None,
             scratch_pending: false,
+            last_press: None,
             cursor_shown_at: None,
             popped: None,
             edge: None,
@@ -909,6 +918,33 @@ impl App {
         self.grab = Some(Grab { x0: x, pos0, frames_per_px: fpp, x, synthetic: None, prev: pos0, at: Instant::now(), vel: 0.0 });
     }
 
+    /// A press on the overview strip: the second of a double-click lifts the
+    /// needle and drops it at the track time under the cursor (the strip
+    /// spans the overview span with now at its center), and returns true.
+    /// Otherwise remembers the press and returns false.
+    fn needle_drop(&mut self) -> bool {
+        let (Some(r), Some(p)) = (&self.renderer, &self.player) else { return false };
+        let (Some([x, y]), Some(rect)) = (r.window_to_canvas(self.cursor[0], self.cursor[1]), r.overview_rect()) else {
+            return false;
+        };
+        if x < rect[0] || x > rect[0] + rect[2] || y < rect[1] || y > rect[1] + rect[3] {
+            self.last_press = None;
+            return false;
+        }
+        let now = Instant::now();
+        let near = self.window.as_ref().map_or(1.0, |w| w.scale_factor()) as f32 * DOUBLE_CLICK_PX;
+        let double = self.last_press.take().is_some_and(|(at, [px, py])| {
+            now.duration_since(at) <= DOUBLE_CLICK && (self.cursor[0] - px).hypot(self.cursor[1] - py) <= near
+        });
+        if !double {
+            self.last_press = Some((now, self.cursor));
+            return false;
+        }
+        let off = ((x - (rect[0] + rect[2] / 2.0)) / rect[2]) as f64 * OVERVIEW_S[self.k.overview_span];
+        p.seek_to(p.audible_pos() + off * p.track.sample_rate as f64);
+        true
+    }
+
     fn frames_per_px(&self, sample_rate: u32) -> f64 {
         let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
         SCRATCH_S_PER_PX * sample_rate as f64 / scale
@@ -1105,6 +1141,9 @@ impl App {
                 let _ = w.drag_resize_window(d);
                 return;
             }
+        }
+        if self.needle_drop() {
+            return;
         }
         self.hand_down();
         if self.grab.is_none() && self.popped.is_some() {
@@ -1799,6 +1838,7 @@ impl App {
             ("← →", "seek 5 s  (shift: 30 s)".into()),
             ("home", "back to start".into()),
             ("mouse", "hold the overview: hand on the record".into()),
+            ("", "double-click it: drop the needle there".into()),
             ("tab", format!("layout        {}", match k.layout {
                 LayoutMode::Both => "both",
                 LayoutMode::Gonio => "left only",
