@@ -1,4 +1,5 @@
 mod analysis;
+mod art;
 mod hist;
 mod card;
 mod labels;
@@ -47,7 +48,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   space        play / pause; hold for the tape (↑↓ cue, release to drop the needle, esc cancels)
                left/right   seek 5 s (shift: 30 s)
   home         back to start         tab          layout: both / left / right
-  l            left panel: goniometer / polar / phase portrait / sample histogram / cycle return map
+  l            left panel: goniometer / polar / phase portrait / sample histogram / cycle return map / album art
   d            phase portrait delay 0.5 / 1 / 2 / 5 / 10 ms; histogram window 0.5 / 2 / 10 s / whole file
   s            histogram scale: linear / log (dBFS)
   w            right panel: spectrum / waveform scope / spectrogram / bars (RTA)
@@ -371,9 +372,12 @@ struct Prep {
     track_rx: Receiver<Result<Arc<Track>, String>>,
     loud_rx: Receiver<FileLoudness>,
     tempo_rx: Receiver<TempoResult>,
+    /// Album art, looked for alongside (Some(None): there's none).
+    art_rx: Receiver<Option<Arc<art::Art>>>,
     track: Option<Arc<Track>>,
     loud: Option<FileLoudness>,
     tempo: Option<TempoResult>,
+    art: Option<Option<Arc<art::Art>>>,
     failed: bool,
     /// Whether the player took it for a gapless handoff (None: not offered).
     queued: Option<bool>,
@@ -386,6 +390,12 @@ impl Prep {
         let (tx, track_rx) = channel();
         let (ltx, loud_rx) = channel();
         let (ttx, tempo_rx) = channel();
+        let (atx, art_rx) = channel();
+        // Album art in its own thread: it doesn't wait for the audio.
+        let art_path = path.clone();
+        std::thread::spawn(move || {
+            let _ = atx.send(art::find(&art_path).map(Arc::new));
+        });
         std::thread::spawn(move || match audio::decode(&path) {
             Ok(track) => {
                 let track = Arc::new(track);
@@ -424,7 +434,20 @@ impl Prep {
                 let _ = tx.send(Err(e));
             }
         });
-        Self { index, name, track_rx, loud_rx, tempo_rx, track: None, loud: None, tempo: None, failed: false, queued: None }
+        Self {
+            index,
+            name,
+            track_rx,
+            loud_rx,
+            tempo_rx,
+            art_rx,
+            track: None,
+            loud: None,
+            tempo: None,
+            art: None,
+            failed: false,
+            queued: None,
+        }
     }
 
     fn poll(&mut self) {
@@ -444,6 +467,9 @@ impl Prep {
         }
         if self.tempo.is_none() {
             self.tempo = self.tempo_rx.try_recv().ok();
+        }
+        if self.art.is_none() {
+            self.art = self.art_rx.try_recv().ok();
         }
     }
 }
@@ -694,6 +720,9 @@ struct App {
     /// Whole-file tempo reading, computed in the background after loading.
     tempo: Option<TempoResult>,
     tempo_rx: Option<Receiver<TempoResult>>,
+    /// The track's album art (None: still looking; Some(None): none).
+    art: Option<Option<Arc<art::Art>>>,
+    art_rx: Option<Receiver<Option<Arc<art::Art>>>>,
     /// The metronome: a ball swinging wall to wall on the measured beat grid.
     metro: Metro,
     meters: Meters,
@@ -787,6 +816,8 @@ impl App {
             loudness_rx: None,
             tempo: None,
             tempo_rx: None,
+            art: None,
+            art_rx: None,
             metro: Metro::default(),
             meters: Meters::new(),
             sg: Spectrogram::new(),
@@ -899,6 +930,12 @@ impl App {
                     self.tempo_rx = None;
                 }
             }
+            if let Some(rx) = &self.art_rx {
+                if let Ok(a) = rx.try_recv() {
+                    self.art = Some(a);
+                    self.art_rx = None;
+                }
+            }
         }
     }
 
@@ -965,6 +1002,8 @@ impl App {
         self.loudness_rx = (!self.loudness.as_ref().is_some_and(|l| l.complete())).then_some(prep.loud_rx);
         self.tempo = prep.tempo;
         self.tempo_rx = self.tempo.is_none().then_some(prep.tempo_rx);
+        self.art = prep.art;
+        self.art_rx = self.art.is_none().then_some(prep.art_rx);
         self.reset_views();
     }
 
@@ -1584,7 +1623,7 @@ impl App {
             let p = match mode {
                 // (The histogram doesn't show the beam image; the return map
                 // has its own tracer.)
-                LeftPanel::Goniometer | LeftPanel::Histogram | LeftPanel::ReturnMap => {
+                LeftPanel::Goniometer | LeftPanel::Histogram | LeftPanel::ReturnMap | LeftPanel::Art => {
                     let (x, y) = ((r - l) * 0.5, (l + r) * 0.5);
                     [g * 0.5 + x * unit, g * 0.5 - y * unit]
                 }
@@ -2012,6 +2051,8 @@ impl App {
             theme: self.k.theme,
             overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm }),
             metro: metro_on.then_some(&self.metro.cols[..]),
+            art: (self.k.left == LeftPanel::Art && self.k.layout != LayoutMode::Right && !self.k.compact)
+                .then(|| render::ArtView { art: self.art.as_ref().and_then(|a| a.as_deref()), pending: self.player.is_none() || self.art.is_none() }),
             hist: hist_on.then(|| render::HistView {
                 scale: self.k.hist_scale,
                 rows: &self.hist_rows,
@@ -2139,6 +2180,7 @@ impl App {
                 LeftPanel::Phase => "phase portrait",
                 LeftPanel::Histogram => "sample histogram",
                 LeftPanel::ReturnMap => "cycle return map",
+                LeftPanel::Art => "album art",
             })),
             ("d", if k.left == LeftPanel::Histogram {
                 format!("window        {}", HIST_WINDOW_S.get(k.hist_window).map_or("whole file".to_string(), |w| format!("{w} s")))

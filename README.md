@@ -31,7 +31,7 @@ is supersampled and the look doesn't change with window size.
 | / | reverse |
 | ; | back to 1x |
 | tab | layout: both / left / right |
-| l | left panel: goniometer / polar / phase portrait / sample histogram / cycle return map |
+| l | left panel: goniometer / polar / phase portrait / sample histogram / cycle return map / album art |
 | d | phase portrait delay: 0.5 / 1 / 2 / 5 / 10 ms; histogram window: 0.5 / 2 / 10 s / whole file |
 | s | histogram scale: linear / log (dBFS) |
 | w | right panel: spectrum / waveform scope / spectrogram / bars (RTA) |
@@ -168,6 +168,23 @@ third of a second rather than popping in.
 In a small window the card is drawn larger than its design size, so its
 values stay at least 13 px tall on screen (as far as the margin allows);
 everything else scales with the window as usual.
+
+## Album art
+
+The last left-panel mode (**l**) shows the track's album art, as it is. It
+comes from the file's own tags first (the front cover embedded in an MP3's
+ID3 or a FLAC's picture block, else its first picture), then from an image
+in the track's folder, by name in a fixed order (`cover`, `folder`, `front`,
+`album`, `albumart*`), else the folder's only picture if it has just one.
+Nothing is guessed among several; with none, the pane says **no art**.
+
+It's never stretched, cropped or tinted, in any theme: larger than the
+pane, it's scaled down to fit (Lanczos, in linear light, so fine contrast
+doesn't darken); smaller, it's enlarged by whole multiples of the screen's
+pixels with no smoothing, so a small picture looks small and crisp. The
+caption says what it is, like the card: `1400 × 1400 · JPEG · embedded`,
+`600 × 600 · JPEG · cover.jpg`. JPEG and PNG, with camera rotation flags
+honored.
 
 ## Pop out
 

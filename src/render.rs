@@ -119,11 +119,19 @@ pub enum LeftPanel {
     Histogram,
     /// Each waveform cycle's frequency against the next one's.
     ReturnMap,
+    /// The track's album art, as it is (see art.rs).
+    Art,
 }
 
 impl LeftPanel {
-    pub const ALL: [LeftPanel; 5] =
-        [LeftPanel::Goniometer, LeftPanel::Polar, LeftPanel::Phase, LeftPanel::Histogram, LeftPanel::ReturnMap];
+    pub const ALL: [LeftPanel; 6] = [
+        LeftPanel::Goniometer,
+        LeftPanel::Polar,
+        LeftPanel::Phase,
+        LeftPanel::Histogram,
+        LeftPanel::ReturnMap,
+        LeftPanel::Art,
+    ];
 
     pub fn next(self) -> Self {
         let i = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
@@ -278,6 +286,16 @@ pub struct FrameParams<'a> {
     pub scope_text: Option<ScopeText>,
     pub bars: Option<BarsView<'a>>,
     pub hist: Option<HistView<'a>>,
+    /// Album art pane (left panel): Some when shown; its art, if the track
+    /// has any (see art.rs).
+    pub art: Option<ArtView<'a>>,
+}
+
+pub struct ArtView<'a> {
+    pub art: Option<&'a crate::art::Art>,
+    /// Still being looked for (the pane stays blank rather than saying
+    /// there's none).
+    pub pending: bool,
 }
 
 /// Live meter values for the strip (dB / LUFS; -200 = no reading).
@@ -318,6 +336,7 @@ struct Pipelines {
     card: Option<wgpu::RenderPipeline>,
     bars: Option<wgpu::RenderPipeline>,
     hist: Option<wgpu::RenderPipeline>,
+    art: Option<wgpu::RenderPipeline>,
 }
 
 pub struct Renderer {
@@ -374,6 +393,15 @@ pub struct Renderer {
     hist_bg: wgpu::BindGroup,
     hist_labels: Option<(wgpu::Texture, wgpu::BindGroup)>,
     hist_labels_key: String,
+    /// Album art pane: the picture as drawn (canvas px, sRGB) with its
+    /// uniform, what it was drawn for, and the caption text layer.
+    art_layout: wgpu::PipelineLayout,
+    art_ubuf: wgpu::Buffer,
+    art_tex: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    art_key: (usize, u32, u32),
+    art_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    art_text_ubuf: wgpu::Buffer,
+    art_text_key: String,
     rmap_ubuf: wgpu::Buffer,
     rmap_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
     rmap_text_key: String,
@@ -422,7 +450,7 @@ pub struct Renderer {
 
 /// Index of shaders/common.wgsl, and the shaders it is prepended to.
 const COMMON: usize = 6;
-const PANELS: [usize; 9] = [1, 2, 4, 7, 8, 9, 10, 11, 12];
+const PANELS: [usize; 10] = [1, 2, 4, 7, 8, 9, 10, 11, 12, 13];
 
 fn shader_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shaders")
@@ -544,6 +572,8 @@ impl Renderer {
         let bars_ubuf = buf("bars u", 64, uni);
         let bars_sbuf = buf("bars data", 64 * 16, wgpu::BufferUsages::STORAGE);
         let hist_ubuf = buf("hist u", 64, uni);
+        let art_ubuf = buf("art u", 48, uni);
+        let art_text_ubuf = buf("art caption u", 48, uni);
         let hist_sbuf = buf("hist data", (crate::hist::ROWS * 8) as u64, wgpu::BufferUsages::STORAGE);
         let ov_sbuf = buf("overview data", ((OVERVIEW_COLS.max(BAND_COLS) + 3) * 16) as u64, wgpu::BufferUsages::STORAGE);
         // Spectrogram ring: x = frequency row, y = time column; (dB, pan).
@@ -669,11 +699,12 @@ impl Renderer {
         // uniforms differ in size.
         let bars_layout = pl(&[&spec_bgl, &theme_bgl, &label_bgl]);
         let hist_layout = pl(&[&spec_bgl, &theme_bgl, &label_bgl]);
+        let art_layout = pl(&[&tex_bgl, &theme_bgl]);
         let meters_layout = pl(&[&tex_bgl, &theme_bgl]);
         let card_layout = pl(&[&tex_bgl, &theme_bgl]);
         let present_layout = pl(&[&tex_bgl]);
 
-        let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common", "meters", "spectrogram", "overview", "card", "bars", "hist"]
+        let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common", "meters", "spectrogram", "overview", "card", "bars", "hist", "art"]
             .iter()
             .map(|n| Watched { path: shader_dir().join(format!("{n}.wgsl")), mtime: None })
             .collect();
@@ -730,6 +761,13 @@ impl Renderer {
             hist_bg,
             hist_labels: None,
             hist_labels_key: String::new(),
+            art_layout,
+            art_ubuf,
+            art_tex: None,
+            art_key: (0, 0, 0),
+            art_text: None,
+            art_text_ubuf,
+            art_text_key: String::new(),
             rmap_ubuf,
             rmap_text: None,
             rmap_text_key: String::new(),
@@ -902,6 +940,7 @@ impl Renderer {
             10 => vec![mk(&self.card_layout, "vs_full", "fs", HDR, Some(over), &[])],
             11 => vec![mk(&self.bars_layout, "vs_full", "fs", HDR, Some(over), &[])],
             12 => vec![mk(&self.hist_layout, "vs_full", "fs", HDR, Some(over), &[])],
+            13 => vec![mk(&self.art_layout, "vs_full", "fs", HDR, Some(over), &[])],
             _ => vec![mk(
                 &self.present_layout,
                 "vs_full",
@@ -931,6 +970,7 @@ impl Renderer {
             10 => self.pipes.card = it.next(),
             11 => self.pipes.bars = it.next(),
             12 => self.pipes.hist = it.next(),
+            13 => self.pipes.art = it.next(),
             _ => self.pipes.overlay = it.next(),
         }
         true
@@ -1097,6 +1137,84 @@ impl Renderer {
         let img = crate::labels::build(axis, rect, unit, p.f_range, p.db_range);
         let old = self.labels.take();
         self.labels = Some(self.label_texture(old, &img));
+    }
+
+    /// The album art pane in `rect`: the picture fitted to the pane (see
+    /// art::fit) in screen pixels, drawn into a texture at exactly its size
+    /// on the canvas, centered above a caption saying what it is. Redrawn
+    /// only when the art, its size or the pane changes.
+    fn update_art(&mut self, a: &ArtView, rect: [f32; 4]) {
+        let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
+        let unit = ch / 2160.0;
+        // Screen (physical) px per canvas px.
+        let phys = (self.config.width as f32 / cw).min(self.config.height as f32 / ch);
+        let pad = 36.0 * unit;
+        // The caption at least COMPACT_LABEL_PX on screen.
+        let cap_px = (22.0 * unit).max(COMPACT_LABEL_PX / self.shown());
+        let cap_h = 2.4 * cap_px;
+        let area = [rect[0] + pad, rect[1] + pad, rect[2] - 2.0 * pad, rect[3] - 2.0 * pad - cap_h];
+        let (img, tex_size, enlarge) = match a.art {
+            Some(art) => {
+                let ((sw, sh), enlarge) = crate::art::fit(art.width, art.height, area[2] * phys, area[3] * phys);
+                let (tw, th) = (((sw as f32 / phys).round() as u32).max(1), ((sh as f32 / phys).round() as u32).max(1));
+                let x = (area[0] + (area[2] - tw as f32) / 2.0).round();
+                let y = (area[1] + (area[3] - th as f32) / 2.0).round();
+                ([x, y, tw as f32, th as f32], (tw, th), enlarge)
+            }
+            None => ([0.0; 4], (1, 1), false),
+        };
+        let key = (a.art.map_or(0, |r| r as *const _ as usize), tex_size.0, tex_size.1);
+        if key != self.art_key || self.art_tex.is_none() {
+            self.art_key = key;
+            let pixels = a.art.map_or_else(|| vec![0u8; 4], |art| art.render(tex_size.0, tex_size.1, enlarge));
+            let size = wgpu::Extent3d { width: tex_size.0, height: tex_size.1, depth_or_array_layers: 1 };
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("art"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                // sRGB: sampled as linear light, as the canvas works in.
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.queue.write_texture(
+                tex.as_image_copy(),
+                &pixels,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(tex_size.0 * 4), rows_per_image: None },
+                size,
+            );
+            let view = tex.create_view(&Default::default());
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("art"),
+                layout: &self.tex_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.art_ubuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                ],
+            });
+            self.art_tex = Some((tex, bg));
+        }
+        let line_px = ch / 1080.0;
+        let has = a.art.is_some() as u32 as f32;
+        self.queue.write_buffer(&self.art_ubuf, 0, bytes(&[rect, img, [has, line_px, 0.0, 0.0]]));
+        // The caption: what the picture is, or that there's none.
+        let text = match (a.art, a.pending) {
+            (Some(art), _) => art.caption.clone(),
+            (None, true) => String::new(),
+            (None, false) => "no art".to_string(),
+        };
+        let crect = if a.art.is_some() { [rect[0], rect[1] + rect[3] - pad - cap_h, rect[2], cap_h] } else { rect };
+        let key = format!("{text}{crect:?}");
+        if key != self.art_text_key || self.art_text.is_none() {
+            self.art_text_key = key;
+            let img = crate::labels::build_art_caption(&text, crect, cap_px);
+            let old = self.art_text.take();
+            self.art_text = Some(self.upload_text(old, &img, &self.art_text_ubuf));
+        }
+        self.queue.write_buffer(&self.art_text_ubuf, 0, bytes(&[crect, [0.0; 4], [0.0; 4]]));
     }
 
     /// Re-rasterize the histogram's labels when its scale, caption or panel changes.
@@ -1424,6 +1542,13 @@ impl Renderer {
             }
             _ => false,
         };
+        let art_on = match (&p.art, gonio_rect) {
+            (Some(a), Some(rect)) => {
+                self.update_art(a, rect);
+                true
+            }
+            _ => false,
+        };
         if let (Some(h), Some(rect)) = (&p.hist, gonio_rect) {
             self.update_hist_labels(h, rect);
             let unit = self.canvas_size.1 as f32 / 2160.0;
@@ -1709,6 +1834,16 @@ impl Renderer {
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, bg, &[]);
                 rp.draw(0..3, 0..1);
+            }
+            if let (Some(pipe), Some((_, bg)), true) = (&self.pipes.art, &self.art_tex, art_on) {
+                rp.set_pipeline(pipe);
+                rp.set_bind_group(0, bg, &[]);
+                rp.draw(0..3, 0..1);
+                if let (Some(card), Some((_, tbg))) = (&self.pipes.card, &self.art_text) {
+                    rp.set_pipeline(card);
+                    rp.set_bind_group(0, tbg, &[]);
+                    rp.draw(0..3, 0..1);
+                }
             }
             if let (Some(pipe), Some((_, lbg)), true) =
                 (&self.pipes.hist, &self.hist_labels, p.hist.is_some() && gonio_rect.is_some())

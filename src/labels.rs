@@ -219,3 +219,14 @@ pub fn build_band_lanes(rect: [f32; 4], gap: f32, unit: f32, short: Option<f32>)
     }
     t.image
 }
+
+/// The album art pane's caption, in the captions' ink: what the picture is,
+/// centered in `rect` (a strip below it), or a quiet "no art" in the middle
+/// of the pane.
+/// `px`: the text's size (canvas px).
+pub fn build_art_caption(text: &str, rect: [f32; 4], px: f32) -> TextImage {
+    let (w, h) = (rect[2].ceil().max(1.0) as u32, rect[3].ceil().max(1.0) as u32);
+    let mut t = TextCanvas::new(w, h);
+    t.draw(text, rect[2] * 0.5, rect[3] * 0.5, px, Align::Center, 1);
+    t.image
+}
