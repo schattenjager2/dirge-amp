@@ -112,7 +112,7 @@ impl Scope {
             p.crossover.low_hz.to_bits(),
             p.crossover.high_hz.to_bits(),
         );
-        let jumped = pos < self.last_pos || pos - self.last_pos > 0.25 * track.rate() as f64;
+        let jumped = pos < self.last_pos || pos - self.last_pos > 0.25 * track.rate();
         let fresh = self.key != Some(key) || jumped;
         let advanced = pos != self.last_pos;
         self.last_pos = pos;
@@ -144,7 +144,7 @@ impl Scope {
             // Filter a padded excerpt covering the trigger search and sweep, so
             // the crossover has settled before the visible part.
             let search = analysis::trigger_search(sr, p.span);
-            let pad = (0.05 * sr as f64).max(6.0 * sr as f64 / p.crossover.low_hz as f64);
+            let pad = (0.05 * sr).max(6.0 * sr / p.crossover.low_hz as f64);
             let from = (pos - p.span - search - pad).floor() as i64 - 4;
             let to = (pos + pad).ceil() as i64 + 4;
             let [low, mid, high] = analysis::split_bands(track, from, to, p.crossover);
@@ -203,5 +203,48 @@ impl Scope {
                 Lanes::MidSide => self.raw.extend_from_slice(&[(l + r) * 0.5, (l - r) * 0.5]),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::{Heard, Mirrored};
+    use crate::audio::Track;
+
+    /// A rising sawtooth heard backwards is a falling one: mirrored, the
+    /// scope draws falling ramps (in the order the sound was heard).
+    #[test]
+    fn reverse_is_drawn_as_heard() {
+        let sr = 48000u32;
+        // 100 Hz rising sawtooth, mono.
+        let samples = (0..sr as usize).flat_map(|i| { let v = ((i % 480) as f32 / 480.0 - 0.5) * 0.8; [v, v] }).collect();
+        let t = Track { name: "t".into(), sample_rate: sr, samples, info: Default::default() };
+        let heard = Heard { track: &t, end: i64::MAX, rate: sr as f64 };
+        let p = ScopeParams {
+            span: 960.0,
+            points: 960,
+            trigger: false,
+            lanes: Lanes::MidSide,
+            band: Band::Full,
+            crossover: Crossover { low_hz: 246.0, high_hz: 2484.0 },
+            acquisition: Acquisition::Sample,
+            depth: 1,
+        };
+        // Count rising and falling steps of the mid lane.
+        let slopes = |s: &Scope| {
+            let mid: Vec<f32> = s.out.iter().step_by(2).map(|o| o[0]).collect();
+            let up = mid.windows(2).filter(|w| w[1] > w[0]).count();
+            (up, mid.len() - 1 - up)
+        };
+        let mut fwd = Scope::default();
+        fwd.update(&heard, 24000.0, &p);
+        let pivot = 24000;
+        let m = Mirrored { src: &heard, pivot };
+        let mut back = Scope::default();
+        back.update(&m, 2.0 * pivot as f64 - 24000.0, &p);
+        let ((fu, fd), (bu, bd)) = (slopes(&fwd), slopes(&back));
+        println!("forwards: {fu} up / {fd} down; backwards: {bu} up / {bd} down");
+        assert!(fu > 10 * fd && bd > 10 * bu);
     }
 }

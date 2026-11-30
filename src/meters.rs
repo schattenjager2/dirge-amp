@@ -5,9 +5,12 @@
 //! loudness range (EBU Tech 3342). Peaks are true peaks: 4x oversampled so
 //! peaks between samples (what a DAC actually reconstructs) are caught.
 //!
-//! Whole-file values are computed once when a track loads; the live meters
-//! read from the same per-block energies, so live and file figures agree.
+//! Whole-file values (integrated, LRA, true-peak max) are computed once when
+//! a track loads; they describe the file. Momentary and short-term are live:
+//! the audio K-weighted as it's heard, at the speed it's heard at, so they
+//! describe what the speakers get (at 1x they agree with the file figures).
 
+use std::collections::VecDeque;
 use std::f64::consts::PI;
 
 use crate::analysis::{Audio, Frames};
@@ -56,6 +59,52 @@ impl Biquad {
         let k = (PI * f0 / sr).tan();
         let a0 = 1.0 + k / q + k * k;
         Self { b: [1.0, -2.0, 1.0], a: [2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0] }
+    }
+}
+
+/// K-weighting for the live meters: the same two filters as state-variable
+/// sections (TPT SVF), which give the biquads' exact response at a fixed
+/// rate but keep meaningful state when retuned as the record changes speed
+/// (see rta::Section). Output: c_hp hp + c_bp bp + c_lp lp.
+#[derive(Clone, Copy)]
+struct KSvf {
+    g: f64,
+    r2: f64,
+    c: [f64; 3],
+}
+
+impl KSvf {
+    /// Biquad::k_shelf as an SVF: H = vh hp + vb (1/Q) bp + lp.
+    fn shelf(sr: f64) -> Self {
+        let (f0, gain_db, q) = (1681.974450955533, 3.999843853973347, 0.7071752369554196);
+        let g = (PI * f0 / sr.max(2.0 * f0 / 0.9)).tan();
+        if f0 >= 0.45 * sr {
+            // Heard so slowly that the whole band lies below the shelf: flat
+            // (hp + 2R bp + lp is the input exactly).
+            return Self { g, r2: 1.0 / q, c: [1.0, 1.0 / q, 1.0] };
+        }
+        let vh = 10f64.powf(gain_db / 20.0);
+        let vb = vh.powf(0.4996667741545416);
+        Self { g, r2: 1.0 / q, c: [vh, vb / q, 1.0] }
+    }
+
+    /// Biquad::k_highpass as an SVF (with its HF gain, 1 + k/Q + k^2).
+    fn highpass(sr: f64) -> Self {
+        let (f0, q) = (38.13547087602444, 0.5003270373238773);
+        let g = (PI * f0 / sr).tan();
+        Self { g, r2: 1.0 / q, c: [1.0 + g / q + g * g, 0.0, 0.0] }
+    }
+
+    #[inline]
+    fn run(&self, st: &mut [f64; 2], x: f64) -> f64 {
+        let hp = (x - (self.r2 + self.g) * st[0] - st[1]) / (1.0 + self.g * (self.r2 + self.g));
+        let v1 = self.g * hp;
+        let bp = v1 + st[0];
+        st[0] = bp + v1;
+        let v2 = self.g * bp;
+        let lp = v2 + st[1];
+        st[1] = lp + v2;
+        self.c[0] * hp + self.c[1] * bp + self.c[2] * lp
     }
 }
 
@@ -123,8 +172,6 @@ impl TruePeak {
 /// Whole-file loudness figures and the per-block energies the live meters use.
 pub struct FileLoudness {
     block_len: usize,
-    /// K-weighted mean-square energy per 10 ms block, summed over channels.
-    energy: Vec<f32>,
     pub integrated: Option<f64>,
     pub lra: Option<f64>,
     /// Max true peak of the file (dBTP).
@@ -196,7 +243,7 @@ impl FileLoudness {
         let blocks_per = |secs: f64| ((secs / BLOCK_SECS).round() as usize).max(1);
         let integrated = gated_mean(&window_energies(&energy, blocks_per(0.4), blocks_per(0.1)), -10.0);
         let lra = loudness_range(&window_energies(&energy, blocks_per(3.0), blocks_per(0.1)));
-        Self { block_len, energy, integrated, lra, true_peak_db: db(true_peak), env_peak, env_ms, hist: None, bands: Vec::new() }
+        Self { block_len, integrated, lra, true_peak_db: db(true_peak), env_peak, env_ms, hist: None, bands: Vec::new() }
     }
 
     /// Blocks [a, b) in overview column `k`, where columns of `span_s / per_span`
@@ -291,37 +338,6 @@ impl FileLoudness {
     pub fn has_bands(&self) -> bool {
         !self.bands.is_empty()
     }
-
-    /// Mean K-weighted energy over the `secs` ending at frame `pos`. Time
-    /// outside the file counts as silence, as in a meter's sliding window,
-    /// and so does everything from frame `heard` on (the output went quiet
-    /// there; see analysis::Heard).
-    fn window(&self, pos: f64, secs: f64, heard: f64) -> Option<f64> {
-        let n = (secs / BLOCK_SECS).round() as i64;
-        let end = (pos / self.block_len as f64).floor() as i64;
-        let heard = (heard / self.block_len as f64).floor().min(i64::MAX as f64) as i64;
-        let (a, b) = ((end - n).max(0), end.min(self.energy.len() as i64));
-        if b <= a {
-            return None;
-        }
-        let b = b.min(heard);
-        if b <= a {
-            return Some(0.0);
-        }
-        if b <= a {
-            return None;
-        }
-        let sum: f64 = self.energy[a as usize..b as usize].iter().map(|&e| e as f64).sum();
-        Some(sum / n as f64)
-    }
-
-    pub fn momentary(&self, pos: f64, heard: f64) -> Option<f64> {
-        self.window(pos, 0.4, heard).map(lufs)
-    }
-
-    pub fn short_term(&self, pos: f64, heard: f64) -> Option<f64> {
-        self.window(pos, 3.0, heard).map(lufs)
-    }
 }
 
 /// Energies of `len`-block windows stepped by `hop` blocks.
@@ -364,6 +380,126 @@ fn loudness_range(short_term: &[f64]) -> Option<f64> {
     Some(pct(0.95) - pct(0.10))
 }
 
+/// Momentary (400 ms) and short-term (3 s) loudness of what's heard: the
+/// audio K-weighted live with the filters tuned for the rate it's heard at
+/// (see analysis::Audio::rate), fed in the order it's heard (backwards when
+/// the record goes backwards), averaged over windows of heard time. After a
+/// seek, the 3 s before it are replayed.
+struct Live {
+    fs: f64,
+    shelf: KSvf,
+    hp: KSvf,
+    /// Per channel: shelf and high-pass state.
+    st: [[[f64; 2]; 2]; 2],
+    /// Next track frame to process.
+    next: Option<i64>,
+    /// Heard history, newest last, in blocks of about LIVE_BLOCK_S: (sum
+    /// over frames of K-weighted energy (both channels) x heard seconds per
+    /// frame, heard seconds). `acc` is the block being filled.
+    blocks: VecDeque<(f64, f64)>,
+    acc: (f64, f64),
+}
+
+const LIVE_BLOCK_S: f64 = 0.010;
+const SHORT_TERM_S: f64 = 3.0;
+/// Replayed before a seek's 3 s so the K-weighting filters have settled.
+const LIVE_SETTLE_S: f64 = 0.1;
+
+impl Live {
+    fn new() -> Self {
+        Self {
+            fs: 0.0,
+            shelf: KSvf::shelf(48000.0),
+            hp: KSvf::highpass(48000.0),
+            st: Default::default(),
+            next: None,
+            blocks: VecDeque::new(),
+            acc: (0.0, 0.0),
+        }
+    }
+
+    fn feed(&mut self, l: f32, r: f32) {
+        let mut e = 0.0;
+        for (c, x) in [l as f64, r as f64].into_iter().enumerate() {
+            let s = self.shelf.run(&mut self.st[c][0], x);
+            let y = self.hp.run(&mut self.st[c][1], s);
+            e += y * y;
+        }
+        let w = 1.0 / self.fs;
+        self.acc.0 += e * w;
+        self.acc.1 += w;
+        if self.acc.1 >= LIVE_BLOCK_S {
+            self.blocks.push_back(self.acc);
+            self.acc = (0.0, 0.0);
+            // Keep a little over 3 s heard.
+            let mut t: f64 = self.blocks.iter().map(|b| b.1).sum();
+            while t - self.blocks[0].1 >= SHORT_TERM_S {
+                t -= self.blocks.pop_front().unwrap().1;
+            }
+        }
+    }
+
+    /// Tune the K-weighting for rate `fs`, keeping its state.
+    fn retune(&mut self, fs: f64) {
+        if fs != self.fs {
+            self.shelf = KSvf::shelf(fs);
+            self.hp = KSvf::highpass(fs);
+            self.fs = fs;
+        }
+    }
+
+    /// Process the audio heard up to track frame `pos`.
+    fn update<A: Audio + ?Sized>(&mut self, src: &A, pos: f64) {
+        let fs = src.rate();
+        let fs0 = if self.fs > 0.0 { self.fs } else { fs };
+        let end = pos.floor() as i64;
+        let near = |n: i64| ((n - end).abs() as f64) <= 0.25 * fs;
+        let (frames, n, fresh): (Box<dyn Iterator<Item = i64>>, i64, bool) = match self.next {
+            // The record went backwards: heard in reverse.
+            Some(n) if end < n && near(n) => (Box::new((end..n).rev()), n - end, false),
+            Some(n) if end >= n && near(n) => (Box::new(n..end), end - n, false),
+            _ => {
+                // A seek (or the first update): replay the last 3 s.
+                self.st = Default::default();
+                self.blocks.clear();
+                self.acc = (0.0, 0.0);
+                let start = end - ((SHORT_TERM_S + LIVE_SETTLE_S) * fs).ceil() as i64;
+                (Box::new(start..end), end - start, true)
+            }
+        };
+        // A speed change since the last update: retune along the way, as the
+        // bars do (rta::SWEEP_STEP).
+        let sweep = !fresh && fs0 != fs && n > 0;
+        if !sweep {
+            self.retune(fs);
+        }
+        for (j, i) in frames.enumerate() {
+            if sweep && j as i64 % 32 == 0 {
+                self.retune(fs0 + (fs - fs0) * ((j as i64 + 16).min(n) as f64 / n as f64));
+            }
+            let (l, r) = src.frame(i);
+            self.feed(l, r);
+        }
+        self.retune(fs);
+        self.next = Some(end);
+    }
+
+    /// Mean K-weighted energy over the last `secs` heard (time not yet
+    /// heard counts as silence, as in a meter's sliding window).
+    fn window(&self, secs: f64) -> f64 {
+        let (mut e, mut t) = self.acc;
+        for b in self.blocks.iter().rev() {
+            if t >= secs {
+                break;
+            }
+            let f = ((secs - t) / b.1).min(1.0);
+            e += b.0 * f;
+            t += b.1 * f;
+        }
+        e / secs
+    }
+}
+
 /// Live meter state with standard ballistics.
 pub struct Meters {
     tp: TruePeak,
@@ -377,9 +513,11 @@ pub struct Meters {
     pub over: [f32; 2],
     pub momentary: Option<f64>,
     pub short_term: Option<f64>,
-    /// Highest momentary loudness since the track loaded (or last seek).
+    /// Highest momentary loudness heard since the track loaded (or last
+    /// seek), whatever speed it was heard at.
     pub momentary_max: Option<f64>,
     last_pos: f64,
+    live: Live,
 }
 
 pub const FLOOR_DB: f64 = -120.0;
@@ -401,6 +539,7 @@ impl Meters {
             short_term: None,
             momentary_max: None,
             last_pos: 0.0,
+            live: Live::new(),
         }
     }
 
@@ -411,10 +550,14 @@ impl Meters {
     /// Continue from `pos` without treating the step as a seek.
     pub fn rebase(&mut self, pos: f64) {
         self.last_pos = pos;
+        // Loudness carries on from the silence just heard, not a replay.
+        if self.live.next.is_some() {
+            self.live.next = Some(pos.floor() as i64);
+        }
     }
 
-    pub fn update<A: Audio + ?Sized>(&mut self, track: &A, file: Option<&FileLoudness>, pos: f64, dt: f32) {
-        let sr = track.rate() as f64;
+    pub fn update<A: Audio + ?Sized>(&mut self, track: &A, pos: f64, dt: f32) {
+        let sr = track.rate();
         let delta = pos - self.last_pos;
         // (Small steps back are the record moving backwards, not a seek.)
         let jumped = delta.abs() > 0.25 * sr;
@@ -462,9 +605,9 @@ impl Meters {
             self.over[c] = if pk > 0.0 { OVER_SECS } else { (self.over[c] - dt).max(0.0) };
         }
 
-        let heard = track.heard_end();
-        self.momentary = file.and_then(|f| f.momentary(pos, heard)).filter(|&l| l > ABS_GATE_LUFS);
-        self.short_term = file.and_then(|f| f.short_term(pos, heard)).filter(|&l| l > ABS_GATE_LUFS);
+        self.live.update(track, pos);
+        self.momentary = Some(lufs(self.live.window(0.4))).filter(|&l| l > ABS_GATE_LUFS);
+        self.short_term = Some(lufs(self.live.window(SHORT_TERM_S))).filter(|&l| l > ABS_GATE_LUFS);
         if let Some(m) = self.momentary {
             self.momentary_max = Some(self.momentary_max.map_or(m, |x| x.max(m)));
         }
@@ -496,6 +639,20 @@ mod tests {
         assert!(close(h.a[0], -1.99004745483398) && close(h.a[1], 0.99007225036621));
     }
 
+    /// Run the live meters over `t` heard at `rate` (the file's rate times
+    /// the speed) from `from` to `to` seconds of track time, at 60 fps.
+    fn listen(t: &Track, rate: f64, end: i64, from: f64, to: f64) -> Meters {
+        let heard = crate::analysis::Heard { track: t, end, rate };
+        let sr = t.sample_rate as f64;
+        let mut m = Meters::new();
+        let mut pos = from * sr;
+        while pos < to * sr {
+            pos = (pos + rate / 60.0).min(to * sr);
+            m.update(&heard, pos, 1.0 / 60.0);
+        }
+        m
+    }
+
     /// EBU Tech 3341 case 1: stereo 1 kHz sine at -23 dBFS reads -23.0 LUFS
     /// momentary, short-term and integrated, with LRA 0.
     #[test]
@@ -505,11 +662,11 @@ mod tests {
             let t = tone(1000.0, amp, sr, 20.0, true);
             let f = FileLoudness::analyze(&t);
             let i = f.integrated.unwrap();
-            let pos = 10.0 * sr as f64;
-            println!("{sr} Hz: I {i:.2}, M {:.2}, S {:.2}, LRA {:.2}", f.momentary(pos, f64::INFINITY).unwrap(), f.short_term(pos, f64::INFINITY).unwrap(), f.lra.unwrap());
+            let m = listen(&t, sr as f64, i64::MAX, 6.0, 10.0);
+            let (mo, st) = (m.momentary.unwrap(), m.short_term.unwrap());
+            println!("{sr} Hz: I {i:.2}, M {mo:.2}, S {st:.2}, LRA {:.2}", f.lra.unwrap());
             assert!((i + 23.0).abs() < 0.1, "integrated {i}");
-            assert!((f.momentary(pos, f64::INFINITY).unwrap() + 23.0).abs() < 0.1);
-            assert!((f.short_term(pos, f64::INFINITY).unwrap() + 23.0).abs() < 0.1);
+            assert!((mo + 23.0).abs() < 0.1 && (st + 23.0).abs() < 0.1);
             assert!(f.lra.unwrap() < 0.1);
         }
     }
@@ -522,27 +679,97 @@ mod tests {
         let sr = 48000;
         let amp = 10f64.powf(-23.0 / 20.0);
         let t = tone(1000.0, amp, sr, 20.0, true);
-        let f = FileLoudness::analyze(&t);
         let p = 10.0 * sr as f64;
-        let at = |s: f64| p + s * sr as f64;
-        let m = |s: f64| f.momentary(at(s), p);
-        assert!((m(0.2).unwrap() + 26.0).abs() < 0.2, "momentary after 200 ms: {:?}", m(0.2));
-        assert!(f.momentary(at(0.45), p).filter(|&l| l > ABS_GATE_LUFS).is_none());
-        assert!(f.short_term(at(0.45), p).is_some_and(|l| l > -25.0));
+        let m = |s: f64| listen(&t, sr as f64, p as i64, 6.0, 10.0 + s);
+        let m02 = m(0.2).momentary.unwrap();
+        assert!((m02 + 26.0).abs() < 0.2, "momentary after 200 ms: {m02}");
+        let m45 = m(0.45);
+        assert!(m45.momentary.is_none());
+        assert!(m45.short_term.is_some_and(|l| l > -25.0));
 
-        let heard = crate::analysis::Heard { track: &t, end: p as i64 };
+        let heard = crate::analysis::Heard { track: &t, end: p as i64, rate: sr as f64 };
         let mut mt = Meters::new();
         let mut pos = p - 0.1 * sr as f64;
         let mut peaks = Vec::new();
         for _ in 0..60 {
             pos += sr as f64 / 60.0;
-            mt.update(&heard, Some(&f), pos, 1.0 / 60.0);
+            mt.update(&heard, pos, 1.0 / 60.0);
             peaks.push(mt.peak[0]);
         }
         // Full level just before the pause, then a steady fall, not a drop.
         assert!((peaks[4] + 23.0).abs() < 0.5, "{:?}", &peaks[..8]);
         assert!(peaks[10] > -30.0 && peaks[10] < peaks[4], "{:?}", &peaks[..12]);
         assert!(mt.momentary.is_none());
+    }
+
+    /// At 1x the live meters agree with the file's own 10 ms block analysis
+    /// (the integrated figure's basis): music-like noise whose level moves,
+    /// momentary and short-term within 0.05 dB.
+    #[test]
+    fn live_agrees_with_file_blocks() {
+        let sr = 48000u32;
+        let n = 12 * sr as usize;
+        let mut x = 0x1234_5678u64;
+        let samples: Vec<f32> = (0..n)
+            .flat_map(|i| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let w = ((x >> 40) as f64 / (1u64 << 24) as f64 - 0.5) * 0.5;
+                let env = 0.6 + 0.4 * (2.0 * PI * 0.7 * i as f64 / sr as f64).sin();
+                let v = (w * env) as f32;
+                [v, v * 0.8]
+            })
+            .collect();
+        let t = Track { name: "t".into(), sample_rate: sr, samples, info: Default::default() };
+        // Reference: K-weighted energy per 10 ms block, as FileLoudness does.
+        let (shelf, hp) = (Biquad::k_shelf(sr as f64), Biquad::k_highpass(sr as f64));
+        let mut st = [[State::default(); 2]; 2];
+        let mut blocks = Vec::new();
+        let (mut acc, bl) = (0.0, (sr as usize) / 100);
+        for i in 0..n {
+            let (l, r) = t.frame(i as i64);
+            for (c, v) in [l as f64, r as f64].into_iter().enumerate() {
+                let s = st[c][0].run(&shelf, v);
+                let y = st[c][1].run(&hp, s);
+                acc += y * y;
+            }
+            if (i + 1) % bl == 0 {
+                blocks.push(acc / bl as f64);
+                acc = 0.0;
+            }
+        }
+        let at = 10.0;
+        let k = (at * 100.0) as usize;
+        let file = |secs: f64| {
+            let nb = (secs * 100.0) as usize;
+            lufs(blocks[k - nb..k].iter().sum::<f64>() / nb as f64)
+        };
+        let m = listen(&t, sr as f64, i64::MAX, 5.0, at);
+        let (dm, ds) = (m.momentary.unwrap() - file(0.4), m.short_term.unwrap() - file(3.0));
+        println!("live - file: momentary {dm:+.4} dB, short-term {ds:+.4} dB");
+        assert!(dm.abs() < 0.05 && ds.abs() < 0.05);
+    }
+
+    /// Varispeed: a 30 Hz tone heard at 0.92x is a 27.6 Hz tone, and the
+    /// K-weighting's high-pass (38 Hz) treats it as one. The live meters at
+    /// rate 0.92 x fs read the same as at 1x on a real 27.6 Hz tone, to 0.02
+    /// dB, and not what the file reads at 1x.
+    #[test]
+    fn varispeed_loudness_is_heard_loudness() {
+        let sr = 48000u32;
+        let amp = 0.25;
+        for s in [0.92, 1.08] {
+            let file = tone(30.0, amp, sr, 12.0, true);
+            let heard_tone = tone(30.0 * s, amp, sr, 12.0, true);
+            // The same stretch of heard time: 6 s heard from 4 s heard in.
+            let m = listen(&file, sr as f64 * s, i64::MAX, 4.0 * s, 10.0 * s);
+            let want = listen(&heard_tone, sr as f64, i64::MAX, 4.0, 10.0);
+            let at1x = listen(&file, sr as f64, i64::MAX, 4.0, 10.0);
+            let (a, b, c) = (m.short_term.unwrap(), want.short_term.unwrap(), at1x.short_term.unwrap());
+            println!("speed {s}: heard {a:.3}, reference {b:.3}, file at 1x {c:.3} LUFS");
+            assert!((a - b).abs() < 0.02, "{a} vs {b}");
+            assert!((a - c).abs() > 0.3);
+            assert!((m.momentary.unwrap() - want.momentary.unwrap()).abs() < 0.02);
+        }
     }
 
     /// A sine whose samples straddle its peaks: the sample peak reads low,

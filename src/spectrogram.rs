@@ -32,6 +32,8 @@ enum RowMap {
     Range(usize, usize),
     /// The row is narrower than a bin: interpolate at this fractional bin.
     At(f32),
+    /// Above the Nyquist frequency of what's heard.
+    Silent,
 }
 
 pub struct Spectrogram {
@@ -44,7 +46,10 @@ pub struct Spectrogram {
     mid_db: Vec<f32>,
     rows: Vec<RowMap>,
     row_freq: Vec<f32>,
+    /// The file's rate (columns are laid out in its time: tape time), and
+    /// the rate it's heard at, which the rows' frequencies are mapped for.
     sample_rate: u32,
+    heard_rate: f64,
     /// Track frames between columns.
     pub hop: f64,
     /// Newest column computed, and the oldest column filled in so far.
@@ -81,6 +86,7 @@ impl Spectrogram {
             rows: Vec::new(),
             row_freq: Vec::new(),
             sample_rate: 0,
+            heard_rate: 0.0,
             hop: 1.0,
             newest: None,
             oldest: 0,
@@ -102,9 +108,9 @@ impl Spectrogram {
         (k.rem_euclid(COLS as i64) as usize, frac)
     }
 
-    fn map_rows(&mut self, sr: u32) {
-        self.sample_rate = sr;
-        let hz_per_bin = sr as f32 / (WINDOW * PAD) as f32;
+    fn map_rows(&mut self, sr: f64) {
+        self.heard_rate = sr;
+        let hz_per_bin = (sr / (WINDOW * PAD) as f64) as f32;
         let nbins = WINDOW * PAD / 2 + 1;
         let ratio = F_MAX / F_MIN;
         self.rows.clear();
@@ -116,7 +122,10 @@ impl Spectrogram {
             let mid = (lo * hi).sqrt();
             self.row_freq.push(mid);
             let (a, b) = (lo / hz_per_bin, hi / hz_per_bin);
-            self.rows.push(if b - a >= 1.0 {
+            self.rows.push(if a >= (nbins - 1) as f32 {
+                // Above the Nyquist frequency of what's heard: nothing there.
+                RowMap::Silent
+            } else if b - a >= 1.0 {
                 RowMap::Range(a.ceil() as usize, (b.floor() as usize).min(nbins - 1))
             } else {
                 RowMap::At(mid / hz_per_bin)
@@ -125,14 +134,20 @@ impl Spectrogram {
     }
 
     /// Compute new columns up to `pos` (and backfill history within a time
-    /// budget). `span_secs` is the visible time span; `tilt` is dB/octave
-    /// around 1 kHz, as on the spectrum.
-    pub fn update(&mut self, track: &Track, pos: f64, span_secs: f64, tilt: f32) {
+    /// budget). `heard_rate` is the file's rate times the playback speed:
+    /// each column is analyzed as heard when it's drawn, so a speed change
+    /// shows in the history as it happened (a repaint after a seek uses the
+    /// speed then). `span_secs` is the visible span of tape time; `tilt` is
+    /// dB/octave around 1 kHz, as on the spectrum.
+    pub fn update(&mut self, track: &Track, heard_rate: f64, pos: f64, span_secs: f64, tilt: f32) {
         self.uploads.clear();
         self.reset = false;
         if self.sample_rate != track.sample_rate {
-            self.map_rows(track.sample_rate);
+            self.sample_rate = track.sample_rate;
             self.key = None;
+        }
+        if self.heard_rate != heard_rate {
+            self.map_rows(heard_rate);
         }
         let key = (span_secs.to_bits(), tilt.to_bits());
         let now_k = (pos / self.hop).floor() as i64;
@@ -215,6 +230,10 @@ impl Spectrogram {
                     let i = x.round() as usize;
                     (crate::analysis::catmull_rom(&self.mid_db, x), pan(i, i))
                 }
+                RowMap::Silent => {
+                    out.push([SILENT_DB, 0.0]);
+                    continue;
+                }
             };
             out.push([db + tilt * (self.row_freq[r] / 1000.0).log2(), p]);
         }
@@ -239,7 +258,7 @@ mod tests {
         }
         let t = Track { name: "t".into(), sample_rate: sr, samples, info: Default::default() };
         let mut s = Spectrogram::new();
-        s.map_rows(sr);
+        s.map_rows(sr as f64);
         s.hop = 480.0;
         let col = s.column(&t, 50, 0.0);
         let (r, cell) = col.iter().enumerate().max_by(|a, b| a.1[0].total_cmp(&b.1[0])).unwrap();
@@ -247,5 +266,26 @@ mod tests {
         assert!((s.row_freq[r] - 1000.0).abs() < 15.0);
         assert!((cell[0] + 6.02).abs() < 0.1);
         assert!((cell[1] + 1.0).abs() < 1e-3);
+    }
+
+    /// Varispeed: the rows are mapped for the heard rate, so a 1000/1.08 Hz
+    /// tone heard at 1.08x peaks in the 1 kHz row.
+    #[test]
+    fn rows_hear_varispeed() {
+        let sr = 48000u32;
+        let peak_row = |f: f64, rate: f64| {
+            let samples = (0..sr as usize).flat_map(|i| { let v = (2.0 * PI * f * i as f64 / sr as f64).sin() as f32 * 0.5; [v, v] }).collect();
+            let t = Track { name: "t".into(), sample_rate: sr, samples, info: Default::default() };
+            let mut s = Spectrogram::new();
+            s.map_rows(rate);
+            s.hop = 480.0;
+            let col = s.column(&t, 50, 0.0);
+            col.iter().enumerate().max_by(|a, b| a.1[0].total_cmp(&b.1[0])).unwrap().0
+        };
+        let want = peak_row(1000.0, sr as f64);
+        for s in [0.92, 1.08] {
+            let got = peak_row(1000.0 / s, sr as f64 * s);
+            assert!(got.abs_diff(want) <= 1, "speed {s}: row {got}, want {want}");
+        }
     }
 }

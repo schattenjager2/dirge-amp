@@ -28,16 +28,16 @@ impl Frames for Track {
 
 /// Audio with a sample rate: what the analyzers take.
 pub trait Audio: Frames {
-    fn rate(&self) -> u32;
-    /// Frame from which this source is silence (infinite for a track).
-    fn heard_end(&self) -> f64 {
-        f64::INFINITY
-    }
+    /// Frames per second as heard: the file's rate times the speed it's
+    /// playing at. Playing a recording at speed s is exactly the recording
+    /// stretched in time, so analyzing the file as if its rate were
+    /// rate x s gives exactly what analyzing the speakers' output would.
+    fn rate(&self) -> f64;
 }
 
 impl Audio for Track {
-    fn rate(&self) -> u32 {
-        self.sample_rate
+    fn rate(&self) -> f64 {
+        self.sample_rate as f64
     }
 }
 
@@ -46,9 +46,13 @@ impl Audio for Track {
 /// the record still), the analyzers are fed this on a clock that keeps
 /// running, so they settle the way they would after the music stops in a
 /// file: meters fall, filters ring down, the beam collapses.
+///
+/// `rate` is the rate it's heard at: the file's rate times the playback
+/// speed (see Audio::rate).
 pub struct Heard<'a> {
     pub track: &'a Track,
     pub end: i64,
+    pub rate: f64,
 }
 
 impl Frames for Heard<'_> {
@@ -58,11 +62,29 @@ impl Frames for Heard<'_> {
 }
 
 impl Audio for Heard<'_> {
-    fn rate(&self) -> u32 {
-        self.track.sample_rate
+    fn rate(&self) -> f64 {
+        self.rate
     }
-    fn heard_end(&self) -> f64 {
-        self.end as f64
+}
+
+/// Audio heard backwards (the record running in reverse), with time put
+/// back in the order it was heard: frame i is the source's frame
+/// 2 * pivot - i. A position m here is track position 2 * pivot - m; as
+/// the record runs back, m runs forward.
+pub struct Mirrored<'a, A: Audio + ?Sized> {
+    pub src: &'a A,
+    pub pivot: i64,
+}
+
+impl<A: Audio + ?Sized> Frames for Mirrored<'_, A> {
+    fn frame(&self, i: i64) -> (f32, f32) {
+        self.src.frame(2 * self.pivot - i)
+    }
+}
+
+impl<A: Audio + ?Sized> Audio for Mirrored<'_, A> {
+    fn rate(&self) -> f64 {
+        self.src.rate()
     }
 }
 
@@ -131,7 +153,7 @@ pub fn correlation<S: Frames + ?Sized>(track: &S, pos: f64, len: usize) -> f32 {
 /// frame. Triggered, the start snaps to the steepest rising zero crossing of
 /// the low-passed mid signal of `src` in the preceding 30 ms, which holds
 /// periodic content still on screen.
-pub fn sweep_start<S: Frames + ?Sized>(src: &S, sample_rate: u32, pos: f64, span: f64, trigger: bool) -> f64 {
+pub fn sweep_start<S: Frames + ?Sized>(src: &S, sample_rate: f64, pos: f64, span: f64, trigger: bool) -> f64 {
     let start = pos - span;
     if trigger {
         if let Some(t) = find_trigger(src, start, trigger_search(sample_rate, span)) {
@@ -142,8 +164,8 @@ pub fn sweep_start<S: Frames + ?Sized>(src: &S, sample_rate: u32, pos: f64, span
 }
 
 /// How far back (frames) the trigger looks for a crossing.
-pub fn trigger_search(sample_rate: u32, span: f64) -> f64 {
-    (sample_rate as f64 * 0.03).min(span * 2.0)
+pub fn trigger_search(sample_rate: f64, span: f64) -> f64 {
+    (sample_rate * 0.03).min(span * 2.0)
 }
 
 fn find_trigger<S: Frames + ?Sized>(track: &S, at: f64, search: f64) -> Option<f64> {
@@ -192,7 +214,7 @@ pub struct Crossover {
 /// beyond what they display so the filters have settled.
 pub fn split_bands<A: Audio + ?Sized>(track: &A, from: i64, to: i64, xo: Crossover) -> [Excerpt; 3] {
     let n = (to - from).max(0) as usize;
-    let sr = track.rate() as f64;
+    let sr = track.rate();
     let mut low = Excerpt { start: from, data: Vec::with_capacity(n) };
     let mut mid = Excerpt { start: from, data: Vec::with_capacity(n) };
     let mut high = Excerpt { start: from, data: Vec::with_capacity(n) };
@@ -288,7 +310,7 @@ pub struct Spectrum {
     output: Vec<Complex<f32>>,
     scratch: Vec<Complex<f32>>,
     bin_db: Vec<f32>,
-    sample_rate: u32,
+    sample_rate: f64,
     /// Per display column: current (ballistics applied) and peak-hold dB.
     pub current: Vec<f32>,
     pub peak: Vec<f32>,
@@ -326,7 +348,7 @@ impl Spectrum {
             fft,
             window,
             amp_scale: 2.0 / wsum,
-            sample_rate: 0,
+            sample_rate: 0.0,
             current: vec![DB_BOTTOM; columns],
             peak: vec![DB_BOTTOM; columns],
             peak_age: vec![0.0; columns],
@@ -366,7 +388,7 @@ impl Spectrum {
         self.power_prefix[self.bin_db.len()] = acc;
 
         let cols = self.current.len();
-        let hz_per_bin = self.sample_rate as f32 / self.fft_len as f32;
+        let hz_per_bin = (self.sample_rate / self.fft_len as f64) as f32;
         let ratio = F_MAX / F_MIN;
         let nbins = self.bin_db.len();
         for c in 0..cols {
@@ -375,6 +397,12 @@ impl Spectrum {
             let f_mid = (f_lo * f_hi).sqrt();
             let b_lo = f_lo / hz_per_bin;
             let b_hi = f_hi / hz_per_bin;
+            if b_lo >= (nbins - 1) as f32 {
+                // Above the Nyquist frequency of what's heard (the record
+                // turning slowly): there's nothing there.
+                self.raw[c] = DB_BOTTOM;
+                continue;
+            }
             let half = 2f32.powf(self.smoothing * 0.5);
             let band_bins = f_mid * (half - 1.0 / half) / hz_per_bin;
             let v = if self.smoothing > 0.0 && band_bins >= 3.0 {
@@ -485,5 +513,42 @@ mod tests {
             println!("amp {amp}: peak {peak:.2} dB (want {want:.2})");
             assert!((peak - want).abs() < 0.1, "amp {amp}: got {peak}, want {want}");
         }
+    }
+
+    /// Varispeed: a 1000/1.08 Hz tone heard at 1.08x is a 1 kHz tone. The
+    /// spectrum of the file at the heard rate puts the same peak in the same
+    /// column at the same level as a real 1 kHz tone at 1x.
+    #[test]
+    fn spectrum_hears_varispeed() {
+        let sr = 48000;
+        for s in [0.92f32, 1.08] {
+            let t = sine(1000.0 / s, 0.5, sr, 1.0);
+            let heard = Heard { track: &t, end: i64::MAX, rate: sr as f64 * s as f64 };
+            let mut a = Spectrum::new(8192, 4, 1600);
+            a.tilt = 0.0;
+            a.update(&heard, 24000.0, 1.0);
+            let r = sine(1000.0, 0.5, sr, 1.0);
+            let mut b = Spectrum::new(8192, 4, 1600);
+            b.tilt = 0.0;
+            b.update(&r, 24000.0, 1.0);
+            let peak = |s: &Spectrum| s.current.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).map(|(i, &v)| (i, v)).unwrap();
+            let ((ia, va), (ib, vb)) = (peak(&a), peak(&b));
+            println!("speed {s}: column {ia} {va:.2} dB, 1 kHz at 1x: column {ib} {vb:.2} dB");
+            assert!(ia.abs_diff(ib) <= 1 && (va - vb).abs() < 0.1);
+        }
+    }
+
+    /// At a crawl (0.06x, a hand moving the record slowly) the heard Nyquist
+    /// frequency is ~1.4 kHz: the spectrum shows nothing above it.
+    #[test]
+    fn spectrum_at_a_crawl() {
+        let t = sine(10000.0, 0.5, 48000, 1.0);
+        let heard = Heard { track: &t, end: i64::MAX, rate: 48000.0 * 0.06 };
+        let mut a = Spectrum::new(8192, 4, 1600);
+        a.update(&heard, 24000.0, 1.0);
+        // 10 kHz in the file is heard at 600 Hz; 5 kHz and up is empty.
+        let col = |f: f32| ((f / F_MIN).ln() / (F_MAX / F_MIN).ln() * 1600.0) as usize;
+        assert!(a.current[col(5000.0)..].iter().all(|&v| v <= DB_BOTTOM));
+        assert!(a.current[col(600.0)] > -20.0);
     }
 }

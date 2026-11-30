@@ -895,6 +895,88 @@ mod tests {
         (Deck::new(t.clone(), &shared, SR, 2), shared)
     }
 
+    /// Experiment: bars and momentary loudness through a direction flip and
+    /// a hard scratch, as the app computes them (the file at the heard rate)
+    /// vs measured on the speakers' actual output. Prints the worst
+    /// differences (dB) in each band, and the momentary loudness.
+    #[test]
+    #[ignore]
+    fn instruments_through_speed_changes() {
+        use crate::rta::{Resolution, Response, Rta, bands};
+        let mut x = 0x9e3779b97f4a7c15u64;
+        let t = Arc::new(Track {
+            name: "t".into(),
+            sample_rate: SR as u32,
+            samples: (0..(8.0 * SR) as usize)
+                .flat_map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let v = ((x >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.4;
+                    [v, v]
+                })
+                .collect(),
+            info: Default::default(),
+        });
+        let names: Vec<&str> = bands(Resolution::Third).iter().map(|b| b.1).collect();
+        for (name, speed_at) in [
+            ("flip", Box::new(|f: usize| if f < 60 { 1.0 } else { -1.0 }) as Box<dyn Fn(usize) -> f64>),
+            ("scratch", Box::new(|f: usize| if f < 60 { 1.0 } else { 3.0 * (TAU * 2.0 * f as f64 / 60.0).sin() })),
+        ] {
+            let (mut d, sh) = deck(&t, 1.0);
+            let mut out: Vec<f32> = Vec::new();
+            let mut buf = vec![0.0f32; 2 * 800];
+            let (mut truth, mut app) = (Rta::new(), Rta::new());
+            let (mut mt, mut ma) = (crate::meters::Meters::new(), crate::meters::Meters::new());
+            let mut worst = vec![0.0f32; names.len()];
+            let mut worst_m = 0.0f64;
+            let mut quiet: Option<(f64, f64)> = None;
+            for f in 0..240 {
+                sh.varispeed.store(speed_at(f).to_bits(), Ordering::Relaxed);
+                d.render(&sh, &mut buf, Instant::now(), 0.0);
+                out.extend_from_slice(&buf);
+                let rec = Track { name: "out".into(), sample_rate: SR as u32, samples: out.clone(), info: Default::default() };
+                truth.update(&rec, rec.frames() as f64, 1.0 / 60.0, Resolution::Third, Response::Fast);
+                mt.update(&rec, rec.frames() as f64, 1.0 / 60.0);
+                // As the app does (main.rs frame()): silent below QUIET_SPEED,
+                // fed silence on a running clock; rebased when sound returns.
+                let silent = d.speed.abs() < QUIET_SPEED;
+                let rate = if silent { SR } else { SR * d.speed.abs() };
+                let (pos, end) = if silent {
+                    let q = quiet.get_or_insert((d.pos, d.pos));
+                    q.1 += 800.0 * rate / SR;
+                    (q.1, q.0.floor() as i64)
+                } else {
+                    if quiet.take().is_some() {
+                        app.rebase(d.pos);
+                        ma.rebase(d.pos);
+                    }
+                    (d.pos, i64::MAX)
+                };
+                let heard = crate::analysis::Heard { track: &t, end, rate };
+                app.update(&heard, pos, 1.0 / 60.0, Resolution::Third, Response::Fast);
+                ma.update(&heard, pos, 1.0 / 60.0);
+                if f >= 60 {
+                    for i in 0..names.len() {
+                        // Only where the truth reads above -60 dB (visible).
+                        if truth.level[i] > -60.0 || app.level[i] > -60.0 {
+                            let e = app.level[i].max(-60.0) - truth.level[i].max(-60.0);
+                            if e.abs() > worst[i].abs() {
+                                worst[i] = e;
+                            }
+                        }
+                    }
+                    if let (Some(a), Some(b)) = (ma.momentary, mt.momentary) {
+                        worst_m = if (a - b).abs() > worst_m.abs() { a - b } else { worst_m };
+                    }
+                }
+            }
+            println!("{name}: worst app - truth per band (dB):");
+            println!("  {}", names.iter().zip(&worst).map(|(n, w)| format!("{n}:{w:+.1}")).collect::<Vec<_>>().join(" "));
+            println!("  momentary LUFS worst: {worst_m:+.2} dB");
+        }
+    }
+
     /// At 1x on the file's own rate, the speakers get the file's samples
     /// exactly.
     #[test]

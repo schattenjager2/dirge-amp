@@ -572,6 +572,9 @@ struct App {
     /// here so it carries on into the next track; not saved between runs.
     speed: f64,
     reverse: bool,
+    /// While the record runs backwards: the track frame the scope mirrors
+    /// its view about (see analysis::Mirrored).
+    mirror: Option<i64>,
     /// The last press on the overview (when, window px): a second one soon
     /// after, nearby, drops the needle there.
     last_press: Option<(Instant, [f32; 2])>,
@@ -666,6 +669,7 @@ impl App {
             last_press: None,
             speed: 1.0,
             reverse: false,
+            mirror: None,
             cursor_shown_at: None,
             popped: None,
             edge: None,
@@ -1572,7 +1576,16 @@ impl App {
         let mut advanced = false;
         if let Some(player) = &self.player {
             let track = player.track.clone();
-            let sr = track.sample_rate as f64;
+            // Two rates. `fsr`: the file's own, for tape time (overview,
+            // metronome, spectrogram scroll). `sr`: frames per second as
+            // heard, the file's rate times the platter's speed; the
+            // instruments measure at it, so at +8% they see what the
+            // speakers get (see analysis::Audio::rate). While the output is
+            // silent they settle on the set speed's clock.
+            let fsr = track.sample_rate as f64;
+            let speed = if player.output_silent() { self.speed } else { player.speed().abs().max(audio::QUIET_SPEED) };
+            let sr = fsr * speed;
+            let backwards = !player.output_silent() && player.speed() < 0.0;
             let real = (player.audible_pos() - self.k.sync_ms / 1000.0 * sr).max(0.0);
             // The instruments hear what the speakers do. When the output goes
             // silent (paused, or a hand holding the record still), feed them
@@ -1589,7 +1602,7 @@ impl App {
                 }
                 (real, i64::MAX)
             };
-            let heard = analysis::Heard { track: &track, end: heard_end };
+            let heard = analysis::Heard { track: &track, end: heard_end, rate: sr };
             // Band focus applies to the left panel and correlation meter too
             // (the stack has no single stereo image, so it shows full range).
             let band = match self.k.band {
@@ -1601,11 +1614,13 @@ impl App {
             let corr_len = (sr * 0.1) as usize;
             let excerpt = band.map(|b| {
                 let tau = DELAY_MS[self.k.delay] / 1000.0 * sr;
-                let back = (pos - self.last_pos).clamp(sr / 60.0, 0.25 * sr).max(corr_len as f64) + tau;
+                // (Covering the frames heard since the last frame, either
+                // direction.)
+                let back = (pos - self.last_pos).abs().clamp(sr / 60.0, 0.25 * sr).max(corr_len as f64) + tau;
                 let xo = self.k.crossover();
                 let pad = (0.05 * sr).max(6.0 * sr / xo.low_hz as f64);
                 let from = (pos - back - pad).floor() as i64 - 8;
-                let to = (pos + pad).ceil() as i64 + 8;
+                let to = (pos.max(self.last_pos.min(pos + 0.25 * sr)) + pad).ceil() as i64 + 8;
                 let [lo, mid, hi] = analysis::split_bands(&heard, from, to, xo);
                 [lo, mid, hi].into_iter().nth(b).unwrap()
             });
@@ -1618,7 +1633,7 @@ impl App {
             self.spectrum.smoothing = SMOOTHING[self.k.smoothing];
             self.spectrum.update(&heard, pos, dt);
             corr = analysis::correlation(src, pos, corr_len);
-            self.meters.update(&heard, self.loudness.as_deref(), pos, dt);
+            self.meters.update(&heard, pos, dt);
             if let (true, Some(file)) = (self.k.overview != OverviewMode::Off, self.loudness.as_deref()) {
                 // Columns anchored to track time; "now" sits mid-panel.
                 let bands = self.k.overview == OverviewMode::Bands && file.has_bands();
@@ -1627,7 +1642,7 @@ impl App {
                 // (Whole seconds, so column edges are exact; see column_blocks.)
                 let span_s = OVERVIEW_S[self.k.overview_span] as u32;
                 let dt = span_s as f64 / n as f64;
-                let t = real / sr;
+                let t = real / fsr;
                 let k_now = (t / dt).floor();
                 let first = k_now - (n / 2) as f64 - 1.0;
                 if bands {
@@ -1640,18 +1655,19 @@ impl App {
                 ov_n = n;
             }
             if self.k.metronome {
-                let beat = self.tempo.as_ref().and_then(|t| t.1.as_ref()).map(|m| (m.beat_at(real / sr), m.focus_at(real / sr)));
+                let beat = self.tempo.as_ref().and_then(|t| t.1.as_ref()).map(|m| (m.beat_at(real / fsr), m.focus_at(real / fsr)));
                 self.metro.update(beat, dt);
                 metro_on = true;
             }
             if self.k.right == RightPanel::Spectrogram && self.k.layout != LayoutMode::Gonio {
-                self.sg.update(&track, real, SPAN_S[self.k.span], TILT[self.k.tilt]);
-                sg_pos = Some((real, sr));
+                self.sg.update(&track, sr, real, SPAN_S[self.k.span], TILT[self.k.tilt]);
+                sg_pos = Some((real, fsr));
             }
             if self.k.left == LeftPanel::Histogram && self.k.layout != LayoutMode::Right {
                 let scale = self.k.hist_scale;
                 if let Some(w) = HIST_WINDOW_S.get(self.k.hist_window) {
-                    self.hist_roll.update(&track, real, *w, scale);
+                    // "Last w s" heard: w x the set speed of tape.
+                    self.hist_roll.update(&track, real, *w * self.speed, scale);
                     self.hist_roll.hist.densities(&mut self.hist_rows);
                     self.hist_caption = format!("last {w} s");
                     hist_on = true;
@@ -1682,7 +1698,16 @@ impl App {
                     acquisition: self.k.acquisition,
                     depth: DEPTH[self.k.depth],
                 };
-                self.scope.update(&heard, pos, &params);
+                // Running backwards, the scope sees the sound in the order
+                // it's heard: mirrored about where the reverse began.
+                if backwards {
+                    let pivot = *self.mirror.get_or_insert(pos.round() as i64);
+                    let m = analysis::Mirrored { src: &heard, pivot };
+                    self.scope.update(&m, 2.0 * pivot as f64 - pos, &params);
+                } else {
+                    self.mirror = None;
+                    self.scope.update(&heard, pos, &params);
+                }
             }
         }
         for (c, (cur, pk)) in
