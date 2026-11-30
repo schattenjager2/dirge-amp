@@ -2031,6 +2031,12 @@ impl App {
         }
 
         self.strobe.update(now, tape_secs);
+        // The pitch readout beside it: the set speed, as a turntable's.
+        let strobe_label = {
+            let pct = ((self.speed - 1.0) * 1000.0).round() / 10.0;
+            let num = if pct == 0.0 { "0.0%".to_string() } else { format!("{}{:.1}%", if pct > 0.0 { "+" } else { "\u{2212}" }, pct.abs()) };
+            if self.reverse { format!("\u{25c0} {num}") } else { num }
+        };
         let gsig = (self.k.left, self.k.delay, self.k.band, self.k.zoom);
         if self.gonio_sig != Some(gsig) {
             self.gonio_sig = Some(gsig);
@@ -2107,7 +2113,7 @@ impl App {
             theme: self.k.theme,
             overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm }),
             metro: metro_on.then_some(&self.metro.cols[..]),
-            strobe: Some(render::StrobeView { phases: &self.strobe.phases, lamp: self.player.is_some() }),
+            strobe: Some(render::StrobeView { phases: &self.strobe.phases, lamp: self.player.is_some(), label: &strobe_label }),
             art: (self.k.left == LeftPanel::Art && self.k.layout != LayoutMode::Right && !self.k.compact)
                 .then(|| render::ArtView { art: self.art.as_ref().and_then(|a| a.as_deref()), pending: self.player.is_none() || self.art.is_none() }),
             hist: hist_on.then(|| render::HistView {

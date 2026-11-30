@@ -203,6 +203,24 @@ pub fn build_scope(rect: [f32; 4], unit: f32, headroom: f32, lanes: &[String], r
     t.image
 }
 
+/// The strobe's pitch readout ("+0.5%") in the captions' ink, at `px` or
+/// smaller to fit `rect`: right-aligned to its edge in the left margin (in
+/// line with the band captions), or, `after`, left-aligned just after the
+/// strobe row (compact mode, whose margin is too narrow).
+pub fn build_strobe_label(text: &str, rect: [f32; 4], unit: f32, px: f32, after: bool) -> TextImage {
+    let (w, h) = (rect[2].ceil().max(1.0) as u32, rect[3].ceil().max(1.0) as u32);
+    let mut t = TextCanvas::new(w, h);
+    let room = rect[2] - 22.0 * unit;
+    let width = t.width_of(text, px);
+    let px = if width > room && width > 0.0 { px * room / width } else { px };
+    if after {
+        t.draw(text, 0.0, rect[3] * 0.5, px, Align::Left, 1);
+    } else {
+        t.draw(text, rect[2] - 18.0 * unit, rect[3] * 0.5, px, Align::Right, 1);
+    }
+    t.image
+}
+
 /// `short`: H / M / L, drawn at `px` (compact mode, where the margin is
 /// narrow and the window small); otherwise HIGH / MID / LOW.
 pub fn build_band_lanes(rect: [f32; 4], gap: f32, unit: f32, short: Option<f32>) -> TextImage {
@@ -229,4 +247,28 @@ pub fn build_art_caption(text: &str, rect: [f32; 4], px: f32) -> TextImage {
     let mut t = TextCanvas::new(w, h);
     t.draw(text, rect[2] * 0.5, rect[3] * 0.5, px, Align::Center, 1);
     t.image
+}
+
+#[cfg(test)]
+mod strobe_label_tests {
+    use super::*;
+
+    /// The readout fits the margin: nothing drawn left of its edge.
+    #[test]
+    fn strobe_label_fits() {
+        for (text, w, px) in [("\u{25c0} \u{2212}0.5%", 130.0f32, 30.0f32), ("+8.0%", 108.0, 60.0), ("0.0%", 130.0, 17.0)] {
+            let img = build_strobe_label(text, [0.0, 0.0, w, 60.0], 1.0, px, false);
+            let mut left = img.width;
+            for y in 0..img.height {
+                for x in 0..img.width {
+                    let i = ((y * img.width + x) * 2) as usize;
+                    if img.pixels[i] > 0 || img.pixels[i + 1] > 0 {
+                        left = left.min(x);
+                    }
+                }
+            }
+            println!("{text:?} in {w} px at {px}: leftmost ink at x = {left}");
+            assert!(left >= 2, "{text:?} clipped (leftmost ink at {left})");
+        }
+    }
 }

@@ -298,6 +298,8 @@ pub struct StrobeView<'a> {
     pub phases: &'a [f32],
     /// The lamp is on (a tape is in the deck).
     pub lamp: bool,
+    /// The pitch readout in the margin beside it ("+0.5%").
+    pub label: &'a str,
 }
 
 /// Most lamp flashes drawn in one frame.
@@ -434,6 +436,9 @@ pub struct Renderer {
     strobe_ubuf: wgpu::Buffer,
     strobe_sbuf: wgpu::Buffer,
     strobe_bg: wgpu::BindGroup,
+    strobe_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    strobe_text_ubuf: wgpu::Buffer,
+    strobe_text_key: String,
     metro_sbuf: wgpu::Buffer,
     metro_bg: wgpu::BindGroup,
     ov_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
@@ -591,6 +596,7 @@ impl Renderer {
         let metro_ubuf = buf("metronome u", 64, uni);
         let strobe_ubuf = buf("strobe u", 64, uni);
         let strobe_sbuf = buf("strobe data", (STROBE_FLASHES * 16) as u64, wgpu::BufferUsages::STORAGE);
+        let strobe_text_ubuf = buf("strobe label u", 48, uni);
         let metro_sbuf = buf("metronome data", (64 * 16) as u64, wgpu::BufferUsages::STORAGE);
         let bars_ubuf = buf("bars u", 64, uni);
         let bars_sbuf = buf("bars data", 64 * 16, wgpu::BufferUsages::STORAGE);
@@ -802,6 +808,9 @@ impl Renderer {
             strobe_ubuf,
             strobe_sbuf,
             strobe_bg,
+            strobe_text: None,
+            strobe_text_ubuf,
+            strobe_text_key: String::new(),
             metro_sbuf,
             metro_bg,
             ov_text: None,
@@ -1491,6 +1500,25 @@ impl Renderer {
                         [1.0, 0.0, 0.0, 0.0],
                     ]),
                 );
+                // The pitch readout: in the margin to its left, in line with
+                // (and as large as) the band captions; in compact mode,
+                // whose margin is too narrow, just after the row, at least
+                // COMPACT_LABEL_PX on screen.
+                let after = compact.is_some();
+                let (lrect, px) = if after {
+                    let x = rect[0] + rect[2] + pitch;
+                    ([x, rect[1] - pitch, 600.0 * unit, 3.0 * pitch], (17.0 * unit).max(COMPACT_LABEL_PX / shown).min(1.2 * pitch.max(17.0 * unit)))
+                } else {
+                    ([0.0, rect[1] - pitch, rect[0], 3.0 * pitch], 17.0 * unit)
+                };
+                let key = format!("{}{lrect:?}{px}", sv.label);
+                if key != self.strobe_text_key || self.strobe_text.is_none() {
+                    self.strobe_text_key = key;
+                    let img = crate::labels::build_strobe_label(sv.label, lrect, unit, px, after);
+                    let old = self.strobe_text.take();
+                    self.strobe_text = Some(self.upload_text(old, &img, &self.strobe_text_ubuf));
+                }
+                self.queue.write_buffer(&self.strobe_text_ubuf, 0, bytes(&[lrect, [0.0; 4], [0.0; 4]]));
                 (gap > 0.0).then_some(rect)
             }
             _ => None,
@@ -1932,6 +1960,11 @@ impl Renderer {
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, &self.strobe_bg, &[]);
                 rp.draw(0..3, 0..1);
+                if let (Some(card), Some((_, tbg))) = (&self.pipes.card, &self.strobe_text) {
+                    rp.set_pipeline(card);
+                    rp.set_bind_group(0, tbg, &[]);
+                    rp.draw(0..3, 0..1);
+                }
             }
             if let (Some(pipe), true) = (&self.pipes.overview, metro_rect.is_some()) {
                 rp.set_pipeline(pipe);
