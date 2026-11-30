@@ -631,7 +631,9 @@ pub fn beat_map(o: &Onsets, a: &Analysis, r: &Reading) -> Option<BeatMap> {
         Reading::Steady { bpm, .. } | Reading::Varies { bpm } => bpm,
     };
     let k = bpm / a.bpm; // octave from the pulse to the display
-    if a.coherent {
+    // One grid only when the reading itself is steady: when it varies, a
+    // fixed grid would drift off the band by up to half a beat.
+    if a.coherent && matches!(r, Reading::Steady { .. }) {
         let period = 60.0 / bpm;
         let t0 = grid_phase(&o.low, o.rate, period, 0.0);
         return Some(BeatMap { knots: vec![(t0, 0.0), (t0 + period, 1.0)], focus: vec![] }.with_focus(a, k));
@@ -762,6 +764,76 @@ mod tests {
             let b = m.beat_at(kick);
             let err = (b - b.round()) * period;
             assert!(err.abs() < 0.010, "beat {k}: {:.1} ms off", err * 1000.0);
+        }
+    }
+
+    /// Audit (prints): how far the beat map's beats land from the kicks,
+    /// across tempos, start offsets, a drifting tempo, swing, both rates.
+    #[test]
+    #[ignore]
+    fn audit_beat_phase() {
+        for (name, sr, swing, offset, bpm) in [
+            ("95 bpm", 44100, 0.0, 0.37, Box::new(|_: f64| 95.0) as Box<dyn Fn(f64) -> f64>),
+            ("124", 44100, 0.0, 0.37, Box::new(|_| 124.0)),
+            ("140 (48k)", 48000, 0.0, 0.11, Box::new(|_| 140.0)),
+            ("140 (44.1k)", 44100, 0.0, 0.11, Box::new(|_| 140.0)),
+            ("140 (48k) off .37", 48000, 0.0, 0.37, Box::new(|_| 140.0)),
+            ("124 (48k)", 48000, 0.0, 0.37, Box::new(|_| 124.0)),
+            ("140 off .37", 44100, 0.0, 0.37, Box::new(|_| 140.0)),
+            ("172", 44100, 0.0, 0.29, Box::new(|_| 172.0)),
+            ("128 swung", 44100, 0.12, 0.2, Box::new(|_| 128.0)),
+            ("drift 120->126", 44100, 0.0, 0.25, Box::new(|t| 120.0 + 6.0 * t / 150.0)),
+        ] {
+            // Shift the track so its first kick is `offset` s in.
+            let raw = beat_track(&bpm, 150.0, sr, swing);
+            let pad = (offset * sr as f64) as usize * 2;
+            let mut samples = vec![0f32; pad];
+            samples.extend_from_slice(&raw.samples);
+            let t = Track { name: "t".into(), sample_rate: sr, samples, info: Default::default() };
+            let o = onsets(&t);
+            let a = analyze(&o).unwrap();
+            let r = reading(&a);
+            let m = beat_map(&o, &a, &r).expect("beat map");
+            // Kick times, as beat_track lays them down (then shifted).
+            let (mut k, mut errs) = (0.0, Vec::new());
+            while k < 148.0 {
+                let period = 60.0 / bpm(k);
+                let kick = k + offset;
+                if kick > 15.0 {
+                    let b = m.beat_at(kick);
+                    errs.push((b - b.round()) * 60.0 / bpm(k) * 1000.0);
+                }
+                k += period;
+            }
+            let mean = errs.iter().sum::<f64>() / errs.len() as f64;
+            let worst = errs.iter().fold(0.0f64, |w, e| if e.abs() > w.abs() { *e } else { w });
+            let fixed = m.knots.len() == 2;
+            println!("{name:<17} {:<20} {} grid  beat offset: mean {mean:+5.1} ms, worst {worst:+5.1} ms",
+                r.text(), if fixed { "fixed   " } else { "windowed" });
+        }
+    }
+
+    /// A band that speeds up (120 to 126 BPM over 2.5 min) reads "varies",
+    /// and the metronome follows it: within 10 ms of every kick (a single
+    /// grid at the average tempo drifted half a beat off).
+    #[test]
+    fn beat_map_follows_a_drifting_band() {
+        let bpm = |t: f64| 120.0 + 6.0 * t / 150.0;
+        let t = beat_track(bpm, 150.0, 44100, 0.0);
+        let o = onsets(&t);
+        let a = analyze(&o).unwrap();
+        let r = reading(&a);
+        assert!(matches!(r, Reading::Varies { .. }), "{}", r.text());
+        let m = beat_map(&o, &a, &r).expect("beat map");
+        let mut k = 0.0;
+        while k < 145.0 {
+            let period = 60.0 / bpm(k);
+            if k > 15.0 {
+                let b = m.beat_at(k);
+                let err = (b - b.round()) * period;
+                assert!(err.abs() < 0.010, "at {k:.1} s: {:.1} ms off", err * 1000.0);
+            }
+            k += period;
         }
     }
 
