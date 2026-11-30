@@ -568,6 +568,10 @@ struct App {
     grab: Option<Grab>,
     /// DIRGE_KEYS "scratch" waiting for the overview strip to be drawn.
     scratch_pending: bool,
+    /// Varispeed: speed magnitude (1 ± VARISPEED_RANGE) and direction. Kept
+    /// here so it carries on into the next track; not saved between runs.
+    speed: f64,
+    reverse: bool,
     /// The last press on the overview (when, window px): a second one soon
     /// after, nearby, drops the needle there.
     last_press: Option<(Instant, [f32; 2])>,
@@ -660,6 +664,8 @@ impl App {
             grab: None,
             scratch_pending: false,
             last_press: None,
+            speed: 1.0,
+            reverse: false,
             cursor_shown_at: None,
             popped: None,
             edge: None,
@@ -875,7 +881,7 @@ impl App {
         self.player = None; // stop the old stream before opening a new one
         // A queued track belonged to the old stream; decode ahead again.
         self.next = None;
-        match Player::new(track) {
+        match Player::new(track, self.varispeed()) {
             Ok(p) => {
                 self.player = Some(p);
                 self.adopt(prep);
@@ -1243,9 +1249,33 @@ impl App {
         }
     }
 
+    /// The set speed with its direction (negative: reverse).
+    fn varispeed(&self) -> f64 {
+        if self.reverse { -self.speed } else { self.speed }
+    }
+
+    /// Change the set speed by `d` (clamped to the fader's range, on its
+    /// 0.1% steps), or flip direction; the motor ramps to it.
+    fn nudge_speed(&mut self, d: f64, flip: bool) {
+        let r = audio::VARISPEED_RANGE;
+        self.speed = (((self.speed + d) * 1000.0).round() / 1000.0).clamp(1.0 - r, 1.0 + r);
+        self.reverse ^= flip;
+        if let Some(p) = &self.player {
+            p.set_varispeed(self.varispeed());
+        }
+    }
+
     /// Single-character controls (also used by DIRGE_KEYS for testing).
     fn command(&mut self, c: &str) {
         match c {
+            // Varispeed (temporary keys until the overview's transport
+            // controls): ±0.1%, ±1%, reverse, back to 1x.
+            "," => self.nudge_speed(-0.001, false),
+            "." => self.nudge_speed(0.001, false),
+            "<" => self.nudge_speed(-0.01, false),
+            ">" => self.nudge_speed(0.01, false),
+            "/" => self.nudge_speed(0.0, true),
+            ";" => self.nudge_speed(1.0 - self.speed, false),
             // Tape hold, for DIRGE_KEYS testing: hold / up / down / release.
             "hold" => {
                 self.space_at = Some(Instant::now());
@@ -1843,6 +1873,7 @@ impl App {
             ("home", "back to start".into()),
             ("mouse", "hold the overview: hand on the record".into()),
             ("", "double-click it: drop the needle there".into()),
+            (", .", format!("speed         {} {:+.1}%  (< > ±1%, / reverse, ; reset)", if self.reverse { "◀" } else { "▶" }, (self.speed - 1.0) * 100.0)),
             ("tab", format!("layout        {}", match k.layout {
                 LayoutMode::Both => "both",
                 LayoutMode::Gonio => "left only",
