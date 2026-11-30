@@ -21,11 +21,11 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId, WindowLevel};
 
 use analysis::Spectrum;
 use audio::{Player, Track};
@@ -58,7 +58,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   h            theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter
   v            meter strip on/off
   n / N        overview: dot matrix / frequency bands / off; N: span 30 s / 1 min / 2 min
-  mouse        hold the overview strip: hand on the record (drag to scratch / scrub, let go to spin back up)
+  mouse        hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts)
   j            file card on/off (format, rate, channels, output, tempo, time)
   x            metronome: a ball meeting a wall on every measured beat; blurs where the beat is unclear (on/off)
   k            keep: add / remove the track on today's shortlist (~/Music/Shortlists/DATE.m3u8)
@@ -66,6 +66,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   p            persistence           t            spectrum tilt 0 / 3 / 4.5 dB/oct
   o            smoothing off / 1/24 / 1/12 / 1/6 octave
   g            grid on/off           f            fullscreen
+  F            pop out: small window on top in the corner (drag to move, edges to resize); again to return
   [ / ]        visual sync -/+ 5 ms  esc          quit
   i            show / hide on-screen help
 ";
@@ -518,6 +519,11 @@ struct Grab {
 const HAND_VEL_S: f64 = 0.02;
 /// In fullscreen, the cursor hides after this long without moving.
 const CURSOR_HIDE: Duration = Duration::from_secs(2);
+/// Popped-out window size and its gap from the screen's corner (logical px),
+/// and how near an edge the cursor resizes it instead of moving it.
+const POP_OUT: (f64, f64) = (640.0, 360.0);
+const POP_OUT_GAP: f64 = 48.0;
+const POP_OUT_EDGE: f64 = 8.0;
 /// How far the record moves per (logical) px of hand movement, whatever the
 /// overview's span: 100 px is 0.6 s, about how far a hand moves vinyl.
 const SCRATCH_S_PER_PX: f64 = 0.006;
@@ -558,6 +564,11 @@ struct App {
     /// Fullscreen hides the cursor; moving the mouse shows it until it's
     /// been still for CURSOR_HIDE (never while a hand is on the record).
     cursor_shown_at: Option<Instant>,
+    /// Popped out (`F`): a small borderless window kept on top. Holds what
+    /// to restore: the window's size and position before.
+    popped: Option<(PhysicalSize<u32>, Option<PhysicalPosition<i32>>)>,
+    /// The resize edge under the cursor in the popped-out window.
+    edge: Option<ResizeDirection>,
     /// Tracks kept this session (`k`), saved as an M3U8 playlist.
     shortlist: shortlist::Shortlist,
     /// Whether the track playing is on the shortlist.
@@ -636,6 +647,8 @@ impl App {
             grab: None,
             scratch_pending: false,
             cursor_shown_at: None,
+            popped: None,
+            edge: None,
             shortlist: shortlist::Shortlist::open(),
             kept: false,
             loudness: None,
@@ -974,6 +987,91 @@ impl App {
         }
     }
 
+    /// `F`: pop out to a small borderless window in the screen's
+    /// bottom-right corner, kept above other windows; again to go back.
+    fn toggle_pop_out(&mut self) {
+        let Some(w) = self.window.clone() else { return };
+        if let Some((size, pos)) = self.popped.take() {
+            w.set_decorations(true);
+            w.set_window_level(if std::env::var_os("DIRGE_ON_TOP").is_some() {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            });
+            let _ = w.request_inner_size(size);
+            if let Some(p) = pos {
+                w.set_outer_position(p);
+            }
+            w.set_cursor(CursorIcon::Default);
+            w.set_cursor_visible(true);
+            self.edge = None;
+            self.cursor_shown_at = None;
+            return;
+        }
+        if w.fullscreen().is_some() {
+            w.set_fullscreen(None);
+        }
+        self.popped = Some((w.inner_size(), w.outer_position().ok()));
+        let scale = w.scale_factor();
+        let size = PhysicalSize::new((POP_OUT.0 * scale) as u32, (POP_OUT.1 * scale) as u32);
+        w.set_decorations(false);
+        w.set_window_level(WindowLevel::AlwaysOnTop);
+        let _ = w.request_inner_size(size);
+        if let Some(m) = w.current_monitor() {
+            let (mp, ms) = (m.position(), m.size());
+            let gap = (POP_OUT_GAP * scale) as i32;
+            w.set_outer_position(PhysicalPosition::new(
+                mp.x + ms.width as i32 - size.width as i32 - gap,
+                mp.y + ms.height as i32 - size.height as i32 - gap,
+            ));
+        }
+        // The cursor hides when still, as in fullscreen.
+        self.cursor_shown_at = Some(Instant::now());
+    }
+
+    /// Popped out: which edge or corner (if any) the cursor is on, for
+    /// resizing a window with no frame.
+    fn edge_at(&self) -> Option<ResizeDirection> {
+        let w = self.window.as_ref()?;
+        let size = w.inner_size();
+        let e = (POP_OUT_EDGE * w.scale_factor()) as f32;
+        let [x, y] = self.cursor;
+        let (l, r) = (x < e, x > size.width as f32 - e);
+        let (t, b) = (y < e, y > size.height as f32 - e);
+        use ResizeDirection::*;
+        Some(match (l, r, t, b) {
+            (true, _, true, _) => NorthWest,
+            (_, true, true, _) => NorthEast,
+            (true, _, _, true) => SouthWest,
+            (_, true, _, true) => SouthEast,
+            (true, ..) => West,
+            (_, true, ..) => East,
+            (_, _, true, _) => North,
+            (_, _, _, true) => South,
+            _ => return None,
+        })
+    }
+
+    /// Fullscreen and the popped-out window hide a still cursor.
+    fn hides_cursor(&self) -> bool {
+        self.popped.is_some() || self.window.as_ref().is_some_and(|w| w.fullscreen().is_some())
+    }
+
+    fn mouse_down(&mut self) {
+        if self.popped.is_some() {
+            if let (Some(d), Some(w)) = (self.edge, &self.window) {
+                let _ = w.drag_resize_window(d);
+                return;
+            }
+        }
+        self.hand_down();
+        if self.grab.is_none() && self.popped.is_some() {
+            if let Some(w) = &self.window {
+                let _ = w.drag_window();
+            }
+        }
+    }
+
     fn move_cue(&mut self, d: i64) {
         if let Some(c) = &mut self.cue {
             *c = (*c as i64 + d).clamp(0, self.tape.len().saturating_sub(1) as i64) as usize;
@@ -1080,7 +1178,11 @@ impl App {
                     p.toggle_pause();
                 }
             }
+            "F" => self.toggle_pop_out(),
             "f" => {
+                if self.popped.is_some() {
+                    self.toggle_pop_out();
+                }
                 if let Some(w) = &self.window {
                     let fs = w.fullscreen().is_some();
                     w.set_fullscreen((!fs).then_some(Fullscreen::Borderless(None)));
@@ -1311,8 +1413,10 @@ impl App {
                 self.cursor_shown_at = Some(now);
             } else if now.duration_since(t) > CURSOR_HIDE {
                 self.cursor_shown_at = None;
-                if let Some(w) = self.window.as_ref().filter(|w| w.fullscreen().is_some()) {
-                    w.set_cursor_visible(false);
+                if self.hides_cursor() {
+                    if let Some(w) = &self.window {
+                        w.set_cursor_visible(false);
+                    }
                 }
             }
         }
@@ -1693,6 +1797,7 @@ impl App {
             ("[ ]", format!("sync          {:+.0} ms", k.sync_ms)),
             ("", "".into()),
             ("f", "fullscreen".into()),
+            ("F", format!("pop out       {}", on(self.popped.is_some()))),
             ("i", "hide this help".into()),
             ("esc", "quit".into()),
         ]
@@ -1839,18 +1944,29 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = [position.x as f32, position.y as f32];
-                if let Some(w) = self.window.as_ref().filter(|w| w.fullscreen().is_some()) {
-                    if self.cursor_shown_at.is_none() {
-                        w.set_cursor_visible(true);
+                if self.hides_cursor() {
+                    if let Some(w) = &self.window {
+                        if self.cursor_shown_at.is_none() {
+                            w.set_cursor_visible(true);
+                        }
                     }
                     self.cursor_shown_at = Some(Instant::now());
+                }
+                if self.popped.is_some() && self.grab.is_none() {
+                    let edge = self.edge_at();
+                    if edge != self.edge {
+                        self.edge = edge;
+                        if let Some(w) = &self.window {
+                            w.set_cursor(edge.map_or(CursorIcon::Default, CursorIcon::from));
+                        }
+                    }
                 }
                 if self.grab.is_some() {
                     self.steer();
                 }
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
-                ElementState::Pressed => self.hand_down(),
+                ElementState::Pressed => self.mouse_down(),
                 ElementState::Released => self.hand_up(),
             },
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),

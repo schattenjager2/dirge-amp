@@ -51,6 +51,7 @@ is supersampled and the look doesn't change with window size.
 | o | spectrum smoothing off / 1/24 / 1/12 / 1/6 octave |
 | g | grid and axis labels on/off |
 | f | fullscreen |
+| F | pop out: a small window kept on top in the screen's corner; again to return |
 | [ / ] | visual sync -/+ 5 ms |
 | i | show / hide on-screen help (with current settings) |
 | esc | quit |
@@ -141,6 +142,17 @@ It's hidden when the bottom margin is too small for it.
 In a small window the card is drawn larger than its design size, so its
 values stay at least 13 px tall on screen (as far as the margin allows);
 everything else scales with the window as usual.
+
+## Pop out
+
+**F** shrinks the window to 640×360 in the screen's bottom-right corner, with
+no frame, kept above other windows, for having it on while you work
+(picture-in-picture). Drag anywhere to move it, except the overview strip,
+which stays a hand on the record; drag an edge or corner to resize it. The
+cursor hides when still, as in fullscreen. **F** again puts the window back
+where and how it was; **f** goes fullscreen from either. The view itself is
+the same, only smaller (the file card is drawn larger to stay readable);
+**tab** down to one panel for a quieter corner.
 
 ## Hand on the record
 
