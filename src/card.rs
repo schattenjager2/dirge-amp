@@ -53,13 +53,20 @@ pub fn build(title: &str, more: bool, fields: &[(String, String)], rows: usize, 
         let n = s.chars().count();
         m.width_of(s, px) + TRACKING * u * n.saturating_sub(1) as f32
     };
-    // Fields fill rows left to right; a column is as wide as its widest
-    // field in any row.
-    let per_row = fields.len().div_ceil(rows).max(1);
-    let mut cols = vec![0.0f32; per_row];
+    // Fields fill rows left to right, the last row taking any extra (so
+    // seven fold as the file's three over the playback path's four); a
+    // column is as wide as its widest field in any row.
+    let base = (fields.len() / rows).max(1);
+    let place = |i: usize| {
+        let r = (i / base).min(rows - 1);
+        (r, i - r * base)
+    };
+    let ncols = (0..fields.len()).map(|i| place(i).1 + 1).max().unwrap_or(1);
+    let mut cols = vec![0.0f32; ncols];
     for (i, (c, v)) in fields.iter().enumerate() {
         let w = tracked(c, CAPTION_PX * u).max(m.width_of(v, VALUE_PX * u));
-        cols[i % per_row] = cols[i % per_row].max(w);
+        let col = place(i).1;
+        cols[col] = cols[col].max(w);
     }
     let cols_w = cols.iter().sum::<f32>() + COLUMN_GAP * u * cols.len().saturating_sub(1) as f32;
     // The mark is added after shortening, so it's never cut off.
@@ -82,7 +89,7 @@ pub fn build(title: &str, more: bool, fields: &[(String, String)], rows: usize, 
     }
     let left = right - cols_w;
     for (i, (caption, value)) in fields.iter().enumerate() {
-        let (r, c) = (i / per_row, i % per_row);
+        let (r, c) = place(i);
         let x = left + cols[..c].iter().sum::<f32>() + COLUMN_GAP * u * c as f32;
         let dy = ROW_HEIGHT * u * r as f32;
         let mut cx = x;

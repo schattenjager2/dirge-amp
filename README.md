@@ -57,6 +57,7 @@ is supersampled and the look doesn't change with window size.
 | f | fullscreen |
 | F | pop out: a small window kept on top in the screen's corner; again to return |
 | C | compact mode: overview, one instrument (w: bars / waveform), the card folded |
+| u / U | listening level: raw / level matched; U dims 20 dB |
 | [ / ] | visual sync -/+ 5 ms |
 | i | show / hide on-screen help (with current settings) |
 | esc | quit |
@@ -297,6 +298,35 @@ pitch readout gives the set speed as a turntable's does: `0.0%`, `+0.5%`,
   the real deck at ±4%, ±8% and in reverse, records what the speakers get,
   and compares each instrument with itself on the recording: tone peaks
   within 0.05 dB, bars 0.5 dB, loudness 0.012 dB.
+
+## Listening level
+
+The instruments describe the record; the listening level is how loud you
+hear it, downstream of them, like a receiver's knob, so it never moves a
+meter. The card's LEVEL field says what it is.
+
+- **raw** (the default): the file's own level. Nothing is applied: the
+  samples reach the output untouched.
+- **matched** (**u**): the whole tape brought to -18 LUFS (the ReplayGain 2.0
+  reference), so a brickwalled modern master and a dynamic old pressing play
+  equally loud and the quiet one's dynamics come through. It's one gain for
+  the tape, measured as one programme (every track's BS.1770 gating blocks
+  gated together, as for album loudness), so an album's quiet interlude
+  stays quiet next to its loud single. It turns down as far as it takes,
+  but turns up only until the tape's loudest true peak would reach -1 dBTP
+  (`+2.1 dB · peak` when that holds it back); a tape already over that
+  isn't raised at all. The tape is measured in the background when it's
+  dropped (an album in a few seconds); playback starts at once at its own
+  level (`···`) and glides to the matched level over half a second.
+- **dim** (**U**): 20 dB down from either, for the phone; again to come back.
+  Not saved between runs.
+
+One gain stage, at the very end of the playback path, after varispeed;
+changes ramp in a straight line (30 ms for a key), so there's never a
+click. Proven on the deck's own output (`cargo test level_matching`): a tape
+of three tracks at different loudness measures -18.00 LUFS as a whole with
+each track moved by exactly the tape's gain, and a boosted quiet tape's
+true peak lands at -1.00 dBTP.
 
 ## Tape
 

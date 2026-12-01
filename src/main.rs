@@ -74,6 +74,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   g            grid on/off           f            fullscreen
   F            pop out: small window on top in the corner (drag to move, edges to resize); again to return
   C            compact: overview, one instrument (w: bars / waveform) and the folded card, for a small window
+  u / U        listening level: raw / tape matched to -18 LUFS (never past -1 dBTP); U: dim -20 dB
   [ / ]        visual sync -/+ 5 ms  esc          quit
   i            show / hide on-screen help
 ";
@@ -193,6 +194,9 @@ struct Knobs {
     /// the waveform.
     compact: bool,
     compact_wave: bool,
+    /// Listening level (`u`): level matching on (the tape brought to
+    /// LEVEL_TARGET_LUFS) or raw (the file's own level).
+    level_match: bool,
 }
 
 fn pick<T: Copy + std::fmt::Debug>(all: &[T], name: &str) -> Option<T> {
@@ -282,6 +286,7 @@ impl Knobs {
             format!("sync_ms {}", self.sync_ms),
             format!("compact {}", on(self.compact)),
             format!("compact_instrument {}", if self.compact_wave { "waveform" } else { "bars" }),
+            format!("level {}", if self.level_match { "match" } else { "raw" }),
         ]
         .join("\n")
             + "\n"
@@ -358,6 +363,7 @@ impl Knobs {
             "sync_ms" => self.sync_ms = v.parse().unwrap_or(self.sync_ms),
             "compact" => self.compact = flag(v),
             "compact_instrument" => self.compact_wave = v == "waveform",
+            "level" => self.level_match = v == "match",
             _ => {}
         }
     }
@@ -681,6 +687,50 @@ fn latch_at(t: f32) -> f32 {
     if v < 0.01 { 0.0 } else { v }
 }
 
+/// Level matching: the loudness a tape is brought to (LUFS: the ReplayGain
+/// 2.0 reference), the true peak no boost may take it past (dBTP), and the
+/// dim switch (dB). Changes ramp: a key press over LEVEL_RAMP_S, the
+/// tape's measurement arriving over LEVEL_ARRIVE_S.
+const LEVEL_TARGET_LUFS: f64 = -18.0;
+const LEVEL_PEAK_CEILING: f64 = -1.0;
+const DIM_DB: f64 = -20.0;
+const LEVEL_RAMP_S: f64 = 0.03;
+const LEVEL_ARRIVE_S: f64 = 0.5;
+
+/// The gain level matching gives a tape of loudness `lufs` and loudest true
+/// peak `peak` (dB), and whether the peak ceiling held it back: down as far
+/// as it takes, up only until the peak would reach LEVEL_PEAK_CEILING.
+fn match_gain(lufs: f64, peak: f64) -> (f64, bool) {
+    let want = LEVEL_TARGET_LUFS - lufs;
+    let cap = LEVEL_PEAK_CEILING - peak;
+    if want > cap && want > 0.0 { (cap.max(0.0), true) } else { (want, false) }
+}
+
+/// Measure a tape's loudness as one programme (meters::tape_loudness):
+/// every track decoded and K-weighted, a few at a time.
+fn measure_tape(paths: Vec<PathBuf>) -> Option<(f64, f64)> {
+    let mut results: Vec<Option<(Vec<f64>, f64)>> = Vec::new();
+    for chunk in paths.chunks(4) {
+        let r: Vec<Option<(Vec<f64>, f64)>> = std::thread::scope(|s| {
+            let hs: Vec<_> = chunk
+                .iter()
+                .map(|p| {
+                    s.spawn(move || {
+                        let t = audio::decode(p).ok()?;
+                        let l = FileLoudness::analyze(&t);
+                        Some((l.gate_blocks, l.true_peak_db))
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().ok().flatten()).collect()
+        });
+        results.extend(r);
+    }
+    // A track that won't decode can't be measured: no guess for the tape.
+    let tracks: Option<Vec<(Vec<f64>, f64)>> = results.into_iter().collect();
+    meters::tape_loudness(&tracks?)
+}
+
 /// How long the overview takes to come up when its data arrives (s), like
 /// a display's filaments warming.
 const OV_WARM_S: f32 = 0.35;
@@ -752,6 +802,16 @@ struct App {
     dropped_at: Option<Instant>,
     /// DIRGE_KEYS "dropmark_hold": keep the drop's first moment (testing).
     drop_hold: bool,
+    /// Listening level: dimmed (`U`), the tape's measured loudness (LUFS,
+    /// loudest true peak dBTP) when level matching wants it, its
+    /// measurement in progress (tagged with the tape it's for), the gain
+    /// last sent to the player (dB) and how fast the next change goes (s).
+    dim: bool,
+    tape_level: Option<Option<(f64, f64)>>,
+    tape_level_rx: Option<(u64, Receiver<Option<(f64, f64)>>)>,
+    tape_gen: u64,
+    gain_db: f64,
+    gain_ramp: f64,
     /// The overview's warm-up: when its data arrived after it stood cold
     /// (None: not warming), and whether it stood cold last frame.
     ov_warm: Option<Instant>,
@@ -857,6 +917,12 @@ impl App {
             big: None,
             ov_warm: None,
             ov_was_cold: true,
+            dim: false,
+            tape_level: None,
+            tape_level_rx: None,
+            tape_gen: 0,
+            gain_db: 0.0,
+            gain_ramp: LEVEL_RAMP_S,
             drag_over: false,
             drag_glow: 0.0,
             dropped_at: None,
@@ -944,6 +1010,7 @@ impl App {
                 help: false,
                 compact: false,
                 compact_wave: false,
+                level_match: false,
             },
         }
     }
@@ -1011,6 +1078,10 @@ impl App {
                 } else {
                     eprintln!("tape: {} track(s)", tape.len());
                     self.tape = tape;
+                    self.tape_gen += 1;
+                    self.tape_level = None;
+                    self.tape_level_rx = None;
+                    self.measure_level();
                     self.next = None;
                     self.cue = None;
                     self.load(0);
@@ -1094,7 +1165,7 @@ impl App {
         self.player = None; // stop the old stream before opening a new one
         // A queued track belonged to the old stream; decode ahead again.
         self.next = None;
-        match Player::new(track, self.varispeed()) {
+        match Player::new(track, self.varispeed(), 10f64.powf(self.gain_db / 20.0)) {
             Ok(p) => {
                 self.player = Some(p);
                 self.adopt(prep);
@@ -1289,6 +1360,61 @@ impl App {
 
     /// `F`: pop out to a small borderless window in the screen's
     /// bottom-right corner, kept above other windows; again to go back.
+    /// Start measuring the tape's loudness, if level matching wants it and
+    /// it isn't known or under way.
+    fn measure_level(&mut self) {
+        if !self.k.level_match || self.tape.is_empty() || self.tape_level.is_some() || self.tape_level_rx.is_some() {
+            return;
+        }
+        let paths: Vec<PathBuf> = self.tape.iter().map(|e| e.path.clone()).collect();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let r = measure_tape(paths);
+            eprintln!("tape loudness: {:.1} s, {:?}", t.elapsed().as_secs_f32(), r);
+            let _ = tx.send(r);
+        });
+        self.tape_level_rx = Some((self.tape_gen, rx));
+    }
+
+    /// Take in the tape's loudness when it's measured, and keep the
+    /// player's gain at the listening level (ramped: see gain_ramp).
+    fn apply_level(&mut self) {
+        if let Some((tag, rx)) = &self.tape_level_rx {
+            if let Ok(r) = rx.try_recv() {
+                if *tag == self.tape_gen {
+                    self.tape_level = Some(r);
+                    self.gain_ramp = LEVEL_ARRIVE_S;
+                }
+                self.tape_level_rx = None;
+            }
+        }
+        let (g, _) = self.level();
+        if g != self.gain_db {
+            if let Some(p) = &self.player {
+                // 0 dB is exactly 1: the gain stage steps aside (bit-exact).
+                p.set_gain(10f64.powf(g / 20.0), self.gain_ramp);
+            }
+            self.gain_db = g;
+            self.gain_ramp = LEVEL_RAMP_S;
+        }
+    }
+
+    /// The listening level now: gain (dB), and the card's LEVEL field.
+    fn level(&self) -> (f64, String) {
+        let db = |g: f64| if g.abs() < 0.05 { "0.0 dB".to_string() } else { format!("{}{:.1} dB", if g > 0.0 { "+" } else { "\u{2212}" }, g.abs()) };
+        let (g, text) = match (self.k.level_match, self.tape_level) {
+            (false, _) => (0.0, "raw".to_string()),
+            (true, None) => (0.0, "\u{00b7}\u{00b7}\u{00b7}".to_string()),
+            (true, Some(None)) => (0.0, "\u{2014}".to_string()),
+            (true, Some(Some((lufs, peak)))) => {
+                let (g, limited) = match_gain(lufs, peak);
+                (g, if limited { format!("{} \u{00b7} peak", db(g)) } else { db(g) })
+            }
+        };
+        if self.dim { (g + DIM_DB, format!("dim {}", db(DIM_DB))) } else { (g, text) }
+    }
+
     /// `C`: compact mode. The window shrinks to COMPACT_SIZE (where it is)
     /// and goes back to its size before, maximized if it was, on the way
     /// out. Fullscreen or popped out, only the layout changes: the window is
@@ -1567,6 +1693,16 @@ impl App {
             }
             // Compact mode, and its two instruments on w.
             "C" => self.toggle_compact(),
+            // Listening level: raw / level matched, and the dim switch.
+            "u" => {
+                self.k.level_match = !self.k.level_match;
+                self.gain_ramp = LEVEL_RAMP_S;
+                self.measure_level();
+            }
+            "U" => {
+                self.dim = !self.dim;
+                self.gain_ramp = LEVEL_RAMP_S;
+            }
             "w" if self.k.compact => self.k.compact_wave = !self.k.compact_wave,
             "w" => self.k.right = self.k.right.next(),
             "b" => {
@@ -1786,6 +1922,7 @@ impl App {
     fn frame(&mut self) {
         // (Loading can run DIRGE_KEYS, which change the real settings.)
         self.poll_loading();
+        self.apply_level();
         let view = self.k.view();
         let real = std::mem::replace(&mut self.k, view);
         self.frame_inner();
@@ -2066,6 +2203,7 @@ impl App {
                 ("RATE".into(), card::rate(t.sample_rate)),
                 ("CHANNELS".into(), i.channel_name()),
                 ("OUTPUT".into(), card::output(&self.hw, t.sample_rate, p.resampled, self.speed, self.reverse)),
+                ("LEVEL".into(), self.level().1),
                 ("TEMPO".into(), self.tempo.as_ref().map_or("\u{00b7}\u{00b7}\u{00b7}".into(), |r| r.0.text())),
                 ("TIME".into(), card::counter(pos, t.duration_secs())),
             ];
@@ -2227,6 +2365,7 @@ impl App {
             ("mouse", "hold the overview: hand on the record".into()),
             ("", "double-click it: drop the needle there".into()),
             (", .", format!("speed         {} {:+.1}%  (< > ±1%, / reverse, ; reset)", if self.reverse { "◀" } else { "▶" }, (self.speed - 1.0) * 100.0)),
+            ("u U", format!("level         {}{}  (U: dim)", if k.level_match { "matched to -18 LUFS" } else { "raw" }, if self.dim { ", dimmed" } else { "" })),
             ("C", format!("compact       {}", match (k.compact, k.compact_wave) {
                 (false, _) => "off",
                 (true, false) => "on: bars  (w: waveform)",

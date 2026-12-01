@@ -176,6 +176,10 @@ impl TruePeak {
 pub struct FileLoudness {
     block_len: usize,
     pub integrated: Option<f64>,
+    /// BS.1770 gating blocks (mean K-weighted energy of each 400 ms window,
+    /// 100 ms apart), so a tape's tracks can be gated together (album
+    /// loudness; see tape_loudness).
+    pub gate_blocks: Vec<f64>,
     pub lra: Option<f64>,
     /// Max true peak of the file (dBTP).
     pub true_peak_db: f64,
@@ -244,9 +248,10 @@ impl FileLoudness {
         }
 
         let blocks_per = |secs: f64| ((secs / BLOCK_SECS).round() as usize).max(1);
-        let integrated = gated_mean(&window_energies(&energy, blocks_per(0.4), blocks_per(0.1)), -10.0);
+        let gate_blocks = window_energies(&energy, blocks_per(0.4), blocks_per(0.1));
+        let integrated = gated_mean(&gate_blocks, -10.0);
         let lra = loudness_range(&window_energies(&energy, blocks_per(3.0), blocks_per(0.1)));
-        Self { block_len, integrated, lra, true_peak_db: db(true_peak), env_peak, env_ms, hist: None, bands: Vec::new() }
+        Self { block_len, integrated, gate_blocks, lra, true_peak_db: db(true_peak), env_peak, env_ms, hist: None, bands: Vec::new() }
     }
 
     /// Blocks [a, b) in overview column `k`, where columns of `span_s / per_span`
@@ -346,6 +351,16 @@ impl FileLoudness {
     pub fn has_bands(&self) -> bool {
         !self.bands.is_empty()
     }
+}
+
+/// A tape's loudness, as one programme (BS.1770 album loudness): its
+/// tracks' gating blocks gated together, and its loudest true peak.
+/// `tracks`: (gating blocks, true peak dBTP) per track. None if it's silent.
+pub fn tape_loudness(tracks: &[(Vec<f64>, f64)]) -> Option<(f64, f64)> {
+    let all: Vec<f64> = tracks.iter().flat_map(|(b, _)| b.iter().copied()).collect();
+    let integrated = gated_mean(&all, -10.0)?;
+    let peak = tracks.iter().map(|t| t.1).fold(f64::NEG_INFINITY, f64::max);
+    Some((integrated, peak))
 }
 
 /// Energies of `len`-block windows stepped by `hop` blocks.

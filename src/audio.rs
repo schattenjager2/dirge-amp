@@ -392,6 +392,11 @@ struct Shared {
     /// Varispeed: the speed the motor holds the platter at while playing
     /// (f64 bits; 1 = normal, negative = reverse).
     varispeed: AtomicU64,
+    /// Listening level: the gain the output is brought to (linear, f64
+    /// bits; 1 = unity, bit-exact) and how long the change takes (s, f64
+    /// bits). See Deck::gain.
+    gain: AtomicU64,
+    gain_ramp: AtomicU64,
     /// Pending seek target as f64 bits; u64::MAX means none.
     seek: AtomicU64,
     clock: Mutex<ClockSnap>,
@@ -410,10 +415,12 @@ struct Shared {
 
 
 impl Shared {
-    fn new(track: Arc<Track>, varispeed: f64) -> Self {
+    fn new(track: Arc<Track>, varispeed: f64, gain: f64) -> Self {
         Shared {
             playing: AtomicBool::new(true),
             varispeed: AtomicU64::new(varispeed.to_bits()),
+            gain: AtomicU64::new(gain.to_bits()),
+            gain_ramp: AtomicU64::new(0f64.to_bits()),
             seek: AtomicU64::new(u64::MAX),
             clock: Mutex::new(ClockSnap {
                 pos: 0.0,
@@ -437,7 +444,7 @@ impl Shared {
 /// For `--varispeed-test`.
 pub fn record_deck(track: Arc<Track>, speed: f64, from: f64, secs: f64) -> (Track, f64) {
     let sr = track.sample_rate as f64;
-    let shared = Shared::new(track.clone(), 1.0);
+    let shared = Shared::new(track.clone(), 1.0, 1.0);
     shared.seek.store(from.to_bits(), Ordering::Relaxed);
     let mut deck = Deck::new(track.clone(), &shared, sr, 2);
     let mut buf = vec![0.0f32; 1024];
@@ -499,7 +506,7 @@ pub struct Player {
 impl Player {
     /// `varispeed`: the set speed and direction to start at (see
     /// set_varispeed).
-    pub fn new(track: Arc<Track>, varispeed: f64) -> Result<Self, String> {
+    pub fn new(track: Arc<Track>, varispeed: f64, gain: f64) -> Result<Self, String> {
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or("no audio output device")?;
 
@@ -510,7 +517,7 @@ impl Player {
             sample_rate: cpal::SampleRate(track.sample_rate),
             buffer_size: cpal::BufferSize::Default,
         };
-        let shared = Arc::new(Shared::new(track.clone(), varispeed));
+        let shared = Arc::new(Shared::new(track.clone(), varispeed, gain));
 
         // Small buffers keep the record responsive under a hand (and the
         // displays close to what's heard); fall back to the device's own
@@ -619,6 +626,14 @@ impl Player {
 
     /// Set the speed the motor holds the platter at while playing: 1 is
     /// normal, negative plays in reverse. The motor ramps to it.
+    /// Set the listening level: linear `gain` (1 = unity: the file's own
+    /// samples, untouched), reached over `ramp` s (a straight line, so no
+    /// step is ever audible).
+    pub fn set_gain(&self, gain: f64, ramp: f64) {
+        self.shared.gain_ramp.store(ramp.to_bits(), Ordering::Relaxed);
+        self.shared.gain.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
     pub fn set_varispeed(&self, v: f64) {
         self.shared.varispeed.store(v.to_bits(), Ordering::Relaxed);
     }
@@ -703,6 +718,12 @@ struct Deck {
     /// frequency for the speed of the moment (see resample.rs).
     interp: &'static crate::resample::Interpolator,
     mute: bool,
+    /// The listening level now (linear), the level it's heading for, and
+    /// its step per output frame. The one gain stage, after everything
+    /// else; at exactly 1 it isn't applied at all (bit-exact).
+    gain: f64,
+    gain_target: f64,
+    gain_step: f64,
 }
 
 impl Deck {
@@ -725,6 +746,9 @@ impl Deck {
             torque: 1.0 / (SPIN_UP_S * dev_sr),
             interp: crate::resample::shared(),
             mute: false,
+            gain: f64::from_bits(shared.gain.load(Ordering::Relaxed)),
+            gain_target: f64::from_bits(shared.gain.load(Ordering::Relaxed)),
+            gain_step: 0.0,
         }
     }
 
@@ -764,6 +788,14 @@ impl Deck {
         }
         let ahead0 = now.saturating_duration_since(hand_at).as_secs_f64();
         let (step, torque) = (self.step, self.torque);
+        // A new listening level: a straight ramp to it over the time asked
+        // (a whole frame's worth at least, so even "now" doesn't click).
+        let target = f64::from_bits(shared.gain.load(Ordering::Relaxed));
+        if target != self.gain_target {
+            let ramp = f64::from_bits(shared.gain_ramp.load(Ordering::Relaxed)).max(0.005);
+            self.gain_target = target;
+            self.gain_step = (target - self.gain).abs() / (ramp * self.dev_sr);
+        }
 
         for (n, frame) in data.chunks_exact_mut(self.channels).enumerate() {
             if grab {
@@ -826,6 +858,12 @@ impl Deck {
             } else {
                 (0.0, 0.0)
             };
+            // The listening level, ramped to its target (see set_gain).
+            if self.gain != self.gain_target {
+                let d = self.gain_target - self.gain;
+                self.gain = if d.abs() <= self.gain_step { self.gain_target } else { self.gain + self.gain_step.copysign(d) };
+            }
+            let (l, r) = if self.gain == 1.0 { (l, r) } else { ((l as f64 * self.gain) as f32, (r as f64 * self.gain) as f32) };
             let (l, r) = if self.mute { (0.0, 0.0) } else { (l, r) };
             frame[0] = l;
             if self.channels > 1 {
@@ -922,7 +960,7 @@ mod tests {
     }
 
     fn deck(t: &Arc<Track>, vs: f64) -> (Deck, Shared) {
-        let shared = Shared::new(t.clone(), vs);
+        let shared = Shared::new(t.clone(), vs, 1.0);
         (Deck::new(t.clone(), &shared, SR, 2), shared)
     }
 
@@ -1014,6 +1052,106 @@ mod tests {
             println!("  {}", names.iter().zip(&worst).map(|(n, w)| format!("{n}:{w:+.1}")).collect::<Vec<_>>().join(" "));
             println!("  momentary LUFS worst: {worst_m:+.2} dB");
         }
+    }
+
+    /// Noise shaped by `env` (seconds -> amplitude), deterministic.
+    fn noise_track(secs: f64, seed: u64, env: impl Fn(f64) -> f32) -> Arc<Track> {
+        let mut x = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1;
+        let samples = (0..(secs * SR) as usize)
+            .flat_map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let v = ((x >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 2.0 * env(i as f64 / SR);
+                [v, v * 0.9]
+            })
+            .collect();
+        Arc::new(Track { name: "t".into(), sample_rate: SR as u32, samples, info: Default::default() })
+    }
+
+    /// Play `t` through the deck at listening gain `db`, all of it; the
+    /// recording.
+    fn play_at(t: &Arc<Track>, db: f64) -> Track {
+        let shared = Shared::new(t.clone(), 1.0, 10f64.powf(db / 20.0));
+        let mut d = Deck::new(t.clone(), &shared, SR, 2);
+        let mut out = Vec::new();
+        let mut buf = vec![0.0f32; 1024];
+        while out.len() < t.samples.len() {
+            d.render(&shared, &mut buf, Instant::now(), 0.0);
+            out.extend_from_slice(&buf);
+        }
+        out.truncate(t.samples.len());
+        Track { name: "out".into(), sample_rate: t.sample_rate, samples: out, info: Default::default() }
+    }
+
+    /// A gain change is a straight ramp over the time asked: no step larger
+    /// than that ramp's, and it lands exactly on the target.
+    #[test]
+    fn gain_ramps_without_steps() {
+        let t = Arc::new(Track { name: "t".into(), sample_rate: SR as u32, samples: vec![0.5; 2 * 48000], info: Default::default() });
+        let shared = Shared::new(t.clone(), 1.0, 1.0);
+        let mut d = Deck::new(t.clone(), &shared, SR, 2);
+        let mut buf = vec![0.0f32; 1024];
+        d.render(&shared, &mut buf, Instant::now(), 0.0);
+        assert!(buf.iter().all(|&v| v == 0.5), "unity is untouched");
+        shared.gain_ramp.store(0.03f64.to_bits(), Ordering::Relaxed);
+        shared.gain.store(0.1f64.to_bits(), Ordering::Relaxed);
+        let mut out = Vec::new();
+        for _ in 0..4 {
+            d.render(&shared, &mut buf, Instant::now(), 0.0);
+            out.extend(buf.chunks(2).map(|f| f[0] as f64));
+        }
+        let max_step = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
+        let allowed = 0.5 * 0.9 / (0.03 * SR) * 1.01;
+        assert!(max_step <= allowed, "step {max_step} > {allowed}");
+        let reach = (0.03 * SR) as usize + 2;
+        assert!((out[reach] - 0.05).abs() < 1e-6 && (out[out.len() - 1] - 0.05).abs() < 1e-6, "{} {}", out[reach], out[out.len() - 1]);
+    }
+
+    /// Level matching, measured on what the speakers get: a tape of three
+    /// tracks at different loudness, at the tape's gain, measures -18.0 LUFS
+    /// (+-0.1) as a whole, and each track keeps its loudness relative to the
+    /// others. A quiet tape with a loud transient is boosted only until its
+    /// true peak reaches -1 dBTP.
+    #[test]
+    fn level_matching_measures_true() {
+        use crate::meters::{FileLoudness, tape_loudness};
+        let tracks = [
+            noise_track(8.0, 1, |_| 0.30),
+            noise_track(8.0, 2, |t| 0.08 + 0.05 * (t * 2.0).sin() as f32),
+            noise_track(8.0, 3, |_| 0.15),
+        ];
+        let inputs: Vec<FileLoudness> = tracks.iter().map(|t| FileLoudness::analyze(t)).collect();
+        let (lufs, peak) = tape_loudness(&inputs.iter().map(|l| (l.gate_blocks.clone(), l.true_peak_db)).collect::<Vec<_>>()).unwrap();
+        let (g, limited) = crate::match_gain(lufs, peak);
+        assert!(!limited);
+        let outputs: Vec<FileLoudness> = tracks.iter().map(|t| FileLoudness::analyze(&play_at(t, g))).collect();
+        let (out_lufs, out_peak) = tape_loudness(&outputs.iter().map(|l| (l.gate_blocks.clone(), l.true_peak_db)).collect::<Vec<_>>()).unwrap();
+        println!("tape {lufs:.2} LUFS, gain {g:+.2} dB -> {out_lufs:.2} LUFS, peak {out_peak:.2} dBTP");
+        assert!((out_lufs - crate::LEVEL_TARGET_LUFS).abs() < 0.1, "{out_lufs}");
+        for (i, o) in inputs.iter().zip(&outputs) {
+            let d = o.integrated.unwrap() - i.integrated.unwrap();
+            assert!((d - g).abs() < 0.05, "track moved {d:.3} dB, tape gain {g:.3}");
+        }
+
+        // Quiet, with one loud crack: boosted until the crack's true peak
+        // reaches -1 dBTP, and no further.
+        let quiet = noise_track(8.0, 4, |t| if (4.0..4.002).contains(&t) { 0.4 } else { 0.01 });
+        let q = FileLoudness::analyze(&quiet);
+        let (lufs, peak) = tape_loudness(&[(q.gate_blocks.clone(), q.true_peak_db)]).unwrap();
+        let (g, limited) = crate::match_gain(lufs, peak);
+        let out = FileLoudness::analyze(&play_at(&quiet, g));
+        println!("quiet tape {lufs:.2} LUFS, peak {peak:.2}: gain {g:+.2} dB (limited {limited}) -> peak {:.2} dBTP", out.true_peak_db);
+        assert!(limited && g > 0.0 && (out.true_peak_db - crate::LEVEL_PEAK_CEILING).abs() < 0.05, "{}", out.true_peak_db);
+
+        // Already over the ceiling (intersample overs): no boost at all;
+        // its peaks pass as they are, as in raw.
+        let hot = noise_track(8.0, 5, |t| if (4.0..4.002).contains(&t) { 0.95 } else { 0.01 });
+        let h = FileLoudness::analyze(&hot);
+        let (lufs, peak) = tape_loudness(&[(h.gate_blocks.clone(), h.true_peak_db)]).unwrap();
+        let (g, limited) = crate::match_gain(lufs, peak);
+        println!("hot quiet tape {lufs:.2} LUFS, peak {peak:.2}: gain {g:+.2} dB (limited {limited})");
+        assert!(limited && g == 0.0);
     }
 
     /// At 1x on the file's own rate, the speakers get the file's samples
