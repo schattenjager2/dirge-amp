@@ -23,7 +23,7 @@ is supersampled and the look doesn't change with window size.
 | key | action |
 | --- | --- |
 | space | play / pause (tap); hold for the tape: ↑ ↓ cue, release to drop the needle, esc cancels |
-| left / right | seek 5 s (shift: 30 s) |
+| left / right | jog 5 s along the tape (shift: 30 s), across splices into the next or last track |
 | home | back to start |
 | mouse | hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts, playing or paused) |
 | double-click | on the overview: drop the needle there (past a splice: on that track) |
@@ -119,7 +119,15 @@ both sides, as the tape does there). Each splice between tracks is marked
 by a hairline, a shade fainter than the playhead: honest about where one
 file ends and the next begins. The hand on the record stops there, as at a
 record's edge, and a double-click past it drops the needle on that track,
-at that moment.
+at that moment. Going back over a splice to hear a transition again is
+instant: the track last left is kept decoded with its analysis (one more
+decoded track in memory, about 100 MB for five minutes at 44.1 kHz), and
+when the tracks share a sample rate the record changes under the needle
+inside the running stream, at the next audio buffer, with no gap in the
+output: only the cut. The arrow keys jog along the tape the same way (5 s,
+or 30 s with shift), so tapping ← walks back through a transition; at the
+tape's very start or end they stop there. (Changing tracks from the list,
+below, goes the same way.)
 
 Every track on the tape is surveyed in the background when it's dropped,
 nearest the needle first (an album in about 3 s; the same pass measures

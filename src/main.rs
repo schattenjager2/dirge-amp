@@ -33,7 +33,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId, WindowLevel};
 
 use analysis::Spectrum;
-use audio::{Player, Track};
+use audio::{Advance, Player, Track};
 use analysis::Frames;
 use meters::{FileLoudness, Meters};
 use render::{BarsView, CardView, MeterView, OverviewView, SpectrogramView};
@@ -47,7 +47,7 @@ const HELP: &str = "\
 dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
 
   space        play / pause; hold for the tape (↑↓ cue, release to drop the needle, esc cancels)
-               left/right   seek 5 s (shift: 30 s)
+               left/right   jog 5 s along the tape, across splices (shift: 30 s)
   home         back to start         tab          layout: both / left / right
   l            left panel: goniometer / polar / phase portrait / sample histogram / cycle return map / album art
   d            phase portrait delay 0.5 / 1 / 2 / 5 / 10 ms; histogram window 0.5 / 2 / 10 s / whole file
@@ -383,7 +383,7 @@ struct Prep {
     /// Album art, looked for alongside (Some(None): there's none).
     art_rx: Receiver<Option<Arc<art::Art>>>,
     track: Option<Arc<Track>>,
-    loud: Option<FileLoudness>,
+    loud: Option<Arc<FileLoudness>>,
     tempo: Option<TempoResult>,
     art: Option<Option<Arc<art::Art>>>,
     failed: bool,
@@ -471,7 +471,7 @@ impl Prep {
         }
         // The latest stage of the analysis (see FileLoudness::complete).
         while let Ok(l) = self.loud_rx.try_recv() {
-            self.loud = Some(l);
+            self.loud = Some(Arc::new(l));
         }
         if self.tempo.is_none() {
             self.tempo = self.tempo_rx.try_recv().ok();
@@ -704,11 +704,13 @@ fn tape_played(lens: &[Option<f64>], pos_in: usize, secs: f64, track_secs: f64) 
     Some(((before + here) / total).clamp(0.0, 1.0) as f32)
 }
 
-/// The tape around the needle, as the overview lays it out: tape time (s)
-/// at the needle, and each track in reach: (tape index, start (s), length
-/// (frames, rate) if known). Tape time 0 is the anchor track's start.
+/// The tape as the overview lays it out: the playing track and where it
+/// starts (s), and each track whose place is known: (tape index, start
+/// (s), length (frames, rate) if known). Tape time 0 is the anchor track's
+/// start.
 struct OvTape {
-    now: f64,
+    cur: usize,
+    start: f64,
     tracks: Vec<(usize, f64, Option<(u64, u32)>)>,
 }
 
@@ -871,6 +873,14 @@ struct App {
     drop_at: Instant,
     /// The next track on the tape, decoded ahead for a gapless handoff.
     next: Option<Prep>,
+    /// The track last left, kept decoded with its analysis, so dropping
+    /// the needle back across a splice (to hear a transition again) is
+    /// instant; and the playing track's audio, to keep it so when it's left.
+    prev: Option<Prep>,
+    cur_track: Option<Arc<Track>>,
+    /// A needle drop sent to the running stream (Player::drop_on), adopted
+    /// once the callback has taken it up.
+    dropping: Option<Prep>,
     /// When space went down (None: not held, or the hold was cancelled).
     space_at: Option<Instant>,
     /// Tape pane cursor while space is held.
@@ -1021,6 +1031,9 @@ impl App {
             drops: Vec::new(),
             drop_at: Instant::now(),
             next: None,
+            prev: None,
+            cur_track: None,
+            dropping: None,
             space_at: None,
             cue: None,
             cursor: [0.0; 2],
@@ -1143,6 +1156,9 @@ impl App {
         if let Some(n) = self.next.take_if(|n| n.index == index) {
             eprintln!("loading {} (preloaded)", n.name);
             self.loading = Some(n);
+        } else if let Some(p) = self.prev.take_if(|p| p.index == index) {
+            eprintln!("loading {} (kept)", p.name);
+            self.loading = Some(p);
         } else if let Some(e) = self.tape.get(index) {
             eprintln!("loading {}", e.path.display());
             self.loading = Some(Prep::spawn(index, &e.path, self.k.crossover()));
@@ -1205,6 +1221,9 @@ impl App {
                     self.survey = Some(survey::Survey::start(paths, 0, self.k.crossover()));
                     self.ov_anchor = None;
                     self.needle_to = None;
+                    // The tracks kept or decoded ahead were the old tape's.
+                    self.prev = None;
+                    self.cur_track = None;
                     self.next = None;
                     self.cue = None;
                     self.load(0);
@@ -1214,11 +1233,25 @@ impl App {
         if self.loading.is_some() || self.player.is_none() {
             return;
         }
+        let advance = self.player.as_mut().map_or(Advance::None, |p| p.poll_advance());
+        if advance == Advance::Dropped {
+            if let Some(d) = self.dropping.take() {
+                eprintln!("{}: needle dropped (same stream)", d.name);
+                self.adopt(d);
+            }
+        }
+        if self.dropping.is_some() {
+            return;
+        }
 
-        // Decode the next track once the current one's analysis is done.
+        // Decode the next track once the current one's analysis is done
+        // (or take it from where it was kept, if it's the one last left).
         let want = self.tape_pos + 1;
         if want < self.tape.len() && self.next.is_none() && self.loudness.as_ref().is_some_and(|l| l.complete()) {
-            self.next = Some(Prep::spawn(want, &self.tape[want].path, self.k.crossover()));
+            self.next = Some(match self.prev.take_if(|p| p.index == want) {
+                Some(p) => p,
+                None => Prep::spawn(want, &self.tape[want].path, self.k.crossover()),
+            });
         }
         if let (Some(n), Some(p)) = (&mut self.next, &self.player) {
             n.poll();
@@ -1227,8 +1260,7 @@ impl App {
             }
         }
 
-        let advanced = self.player.as_mut().is_some_and(|p| p.poll_advance());
-        if advanced {
+        if advance == Advance::Gapless {
             // Gapless: the player has carried on into the queued track.
             if let Some(n) = self.next.take() {
                 eprintln!("{}: continuing (gapless)", n.name);
@@ -1243,18 +1275,45 @@ impl App {
 
     /// Make `prep`'s analysis (and tape position) the current one.
     fn adopt(&mut self, prep: Prep) {
+        // Keep the track being left (see prev).
+        if let Some(track) = self.cur_track.take().filter(|_| prep.index != self.tape_pos) {
+            self.prev = Some(self.retire(track));
+        }
+        self.cur_track = prep.track.clone();
         self.tape_pos = prep.index;
         if let Some(s) = &self.survey {
             s.focus(prep.index);
         }
         self.kept = self.tape.get(self.tape_pos).is_some_and(|e| self.shortlist.contains(&e.path));
-        self.loudness = prep.loud.map(Arc::new);
+        self.loudness = prep.loud;
         self.loudness_rx = (!self.loudness.as_ref().is_some_and(|l| l.complete())).then_some(prep.loud_rx);
         self.tempo = prep.tempo;
         self.tempo_rx = self.tempo.is_none().then_some(prep.tempo_rx);
         self.art = prep.art;
         self.art_rx = self.art.is_none().then_some(prep.art_rx);
         self.reset_views();
+    }
+
+    /// The playing track and its analysis, as a Prep to come back to (its
+    /// analysis still arriving if it was).
+    fn retire(&mut self, track: Arc<Track>) -> Prep {
+        fn idle<T>() -> Receiver<T> {
+            channel().1
+        }
+        Prep {
+            index: self.tape_pos,
+            name: track.name.clone(),
+            track_rx: idle(),
+            loud_rx: self.loudness_rx.take().unwrap_or_else(idle),
+            tempo_rx: self.tempo_rx.take().unwrap_or_else(idle),
+            art_rx: self.art_rx.take().unwrap_or_else(idle),
+            track: Some(track),
+            loud: self.loudness.take(),
+            tempo: self.tempo.take(),
+            art: self.art.take(),
+            failed: false,
+            queued: None,
+        }
     }
 
     fn reset_views(&mut self) {
@@ -1297,11 +1356,20 @@ impl App {
         let Some(track) = prep.track.clone() else { return };
         let prep = self.loading.take().unwrap();
         eprintln!("{}: {} Hz, {:.1} s", track.name, track.sample_rate, track.duration_secs());
+        // Dropped onto this track past a splice: the needle goes down there.
+        let from = self.needle_to.take().filter(|&(i, _)| i == prep.index).map_or(0.0, |(_, f)| f);
+        // At the stream's rate, the record changes under the needle without
+        // stopping the stream (adopted when the callback takes it up).
+        if let Some(p) = &mut self.player {
+            if p.drop_on(track.clone(), from) {
+                self.next = None;
+                self.dropping = Some(prep);
+                return;
+            }
+        }
         self.player = None; // stop the old stream before opening a new one
         // A queued track belonged to the old stream; decode ahead again.
         self.next = None;
-        // Dropped onto this track past a splice: the needle goes down there.
-        let from = self.needle_to.take().filter(|&(i, _)| i == prep.index).map_or(0.0, |(_, f)| f);
         match Player::new(track, self.varispeed(), 10f64.powf(self.gain_db / 20.0), from) {
             Ok(p) => {
                 self.player = Some(p);
@@ -1376,14 +1444,20 @@ impl App {
     }
 
     /// Drop the needle `off` s of tape from where it is: in this track, or
-    /// past a splice, that track, loaded with the needle there.
+    /// past a splice, that track, loaded with the needle there. A jump past
+    /// the tape's ends stops at them (as far as the tracks are measured).
     fn drop_needle(&mut self, off: f64) {
         let Some(p) = &self.player else { return };
-        let at = self.ov_tape.as_ref().and_then(|ov| {
-            let t = ov.now + off;
-            ov.tracks.iter().find_map(|&(i, s, l)| {
-                let (f, r) = l?;
-                (t >= s && t < s + f as f64 / r as f64).then_some((i, (t - s) * r as f64))
+        let at = self.ov_tape.as_ref().filter(|ov| ov.cur == self.tape_pos).and_then(|ov| {
+            let t = ov.start + p.audible_pos() / p.track.sample_rate as f64 + off;
+            // No further than the known tape's ends: its first frame, or
+            // the last one of the furthest track measured.
+            let known: Vec<_> = ov.tracks.iter().filter_map(|&(i, s, l)| l.map(|(f, r)| (i, s, f, r))).collect();
+            let &(_, lo, _, _) = known.first()?;
+            let &(_, s_end, f_end, r_end) = known.last()?;
+            let t = t.clamp(lo, s_end + (f_end as f64 - 1.0) / r_end as f64);
+            known.iter().find_map(|&(i, s, f, r)| {
+                (t >= s && t < s + f as f64 / r as f64).then_some((i, ((t - s) * r as f64).min(f as f64 - 1.0)))
             })
         });
         match at {
@@ -1717,10 +1791,6 @@ impl App {
 
     fn key(&mut self, ev: &KeyEvent, el: &ActiveEventLoop) {
         let shift = self.mods.shift_key();
-        let seek = |p: &Player, secs: f64| {
-            let sr = p.track.sample_rate as f64;
-            p.seek_to(p.audible_pos() + secs * sr);
-        };
         match &ev.logical_key {
             Key::Named(NamedKey::Escape) => {
                 // While space is held, Esc cancels the cue instead of quitting.
@@ -1737,16 +1807,9 @@ impl App {
                     self.space_at = Some(Instant::now());
                 }
             }
-            Key::Named(NamedKey::ArrowRight) => {
-                if let Some(p) = &self.player {
-                    seek(p, if shift { 30.0 } else { 5.0 })
-                }
-            }
-            Key::Named(NamedKey::ArrowLeft) => {
-                if let Some(p) = &self.player {
-                    seek(p, if shift { -30.0 } else { -5.0 })
-                }
-            }
+            // Jog along the tape, across splices.
+            Key::Named(NamedKey::ArrowRight) => self.drop_needle(if shift { 30.0 } else { 5.0 }),
+            Key::Named(NamedKey::ArrowLeft) => self.drop_needle(if shift { -30.0 } else { -5.0 }),
             Key::Named(NamedKey::Home) => {
                 if let Some(p) = &self.player {
                     p.seek_to(0.0)
@@ -2205,6 +2268,28 @@ impl App {
             self.spectrum.update(&heard, pos, dt);
             corr = analysis::correlation(src, pos, corr_len);
             self.meters.update(&heard, pos, dt);
+            // The tape around the needle (for the overview, and for jogs and
+            // needle drops across splices): tape time 0 at the anchor
+            // track's start, kept while the tape plays on.
+            let cur = self.tape_pos;
+            let here = (track.frames() as u64, track.sample_rate);
+            let slots: Vec<survey::Slot> = match &self.survey {
+                Some(sv) => (0..self.tape.len()).map(|i| sv.get(i)).collect(),
+                None => Vec::new(),
+            };
+            let len = |i: usize| {
+                if i == cur {
+                    return Some(here);
+                }
+                match slots.get(i) {
+                    Some(survey::Slot::Ready { frames, rate, .. }) => Some((*frames, *rate)),
+                    _ => None,
+                }
+            };
+            let (anchor, start) = tape_anchor(cur, self.ov_anchor, &len);
+            self.ov_anchor = Some(anchor);
+            let all = tape_around(cur, start, self.tape.len().max(1), &len, f64::NEG_INFINITY, f64::INFINITY);
+            self.ov_tape = Some(OvTape { cur, start, tracks: all.clone() });
             // The overview's data: the envelope (dots), or the band split
             // (lanes), each as soon as its stage of the analysis is in.
             let mode = self.k.overview;
@@ -2219,26 +2304,13 @@ impl App {
                 // (Whole seconds, so column edges are exact; see tape_columns.)
                 let span_s = OVERVIEW_S[self.k.overview_span] as u32;
                 let dt = span_s as f64 / n as f64;
-                let cur = self.tape_pos;
-                let here = (track.frames() as u64, track.sample_rate);
-                let slots: Vec<survey::Slot> = match &self.survey {
-                    Some(sv) => (0..self.tape.len()).map(|i| sv.get(i)).collect(),
-                    None => Vec::new(),
-                };
-                let len = |i: usize| {
-                    if i == cur {
-                        return Some(here);
-                    }
-                    match slots.get(i) {
-                        Some(survey::Slot::Ready { frames, rate, .. }) => Some((*frames, *rate)),
-                        _ => None,
-                    }
-                };
-                let (anchor, start) = tape_anchor(cur, self.ov_anchor, &len);
-                self.ov_anchor = Some(anchor);
                 let t = start + real / fsr;
                 let reach = (n / 2 + 3) as f64 * dt;
-                let tracks = tape_around(cur, start, self.tape.len().max(1), &len, t - reach, t + reach);
+                let tracks: Vec<_> = all
+                    .iter()
+                    .filter(|&&(_, s, l)| s <= t + reach && l.map_or(s, |(f, r)| s + f as f64 / r as f64) >= t - reach)
+                    .copied()
+                    .collect();
                 let files: Vec<meters::Spliced> = tracks
                     .iter()
                     .filter_map(|&(i, s, l)| {
@@ -2264,7 +2336,6 @@ impl App {
                     .filter(|&&(i, s, _)| i > 0 && ((s - t) / dt).abs() < (n / 2 + 1) as f64)
                     .map(|&(_, s, _)| ((s - t) / dt) as f32)
                     .collect();
-                self.ov_tape = Some(OvTape { now: t, tracks });
                 ov_frac = Some((t / dt - k_now) as f32);
                 ov_bands = bands;
                 ov_n = n;
@@ -2574,7 +2645,7 @@ impl App {
         let on = |b: bool| if b { "on" } else { "off" };
         [
             ("space", "play / pause  (hold: tape; ↑↓ cue, release to drop)".to_string()),
-            ("← →", "seek 5 s  (shift: 30 s)".into()),
+            ("← →", "jog 5 s along the tape  (shift: 30 s)".into()),
             ("home", "back to start".into()),
             ("mouse", "hold the overview: hand on the record".into()),
             ("", "double-click it: drop the needle there".into()),

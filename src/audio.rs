@@ -403,6 +403,9 @@ struct Shared {
     /// Track to continue into, sample-for-sample, when the current one ends
     /// (same sample rate only).
     next: Mutex<Option<Arc<Track>>>,
+    /// A needle drop onto another track at the stream's rate: (track,
+    /// frame), taken up at the start of the next buffer.
+    drop: Mutex<Option<(Arc<Track>, f64)>>,
     /// The track the callback is playing now, with its generation.
     current: Mutex<(u64, Arc<Track>)>,
     /// A hand is on the record: the platter follows `hand` instead of the
@@ -430,6 +433,7 @@ impl Shared {
                 generation: 0,
             }),
             next: Mutex::new(None),
+            drop: Mutex::new(None),
             current: Mutex::new((0, track)),
             grab: AtomicBool::new(false),
             hand: Mutex::new((0.0, 0.0, Instant::now())),
@@ -499,8 +503,20 @@ pub struct Player {
     pub resampled: bool,
     pub device_rate: u32,
     generation: u64,
+    /// A needle drop sent (drop_on) and not yet taken up.
+    dropping: bool,
     shared: Arc<Shared>,
     _stream: cpal::Stream,
+}
+
+/// What poll_advance saw.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Advance {
+    None,
+    /// Into the queued track, gaplessly.
+    Gapless,
+    /// Onto a needle drop's track.
+    Dropped,
 }
 
 impl Player {
@@ -551,7 +567,7 @@ impl Player {
             eprintln!("output: {device_rate} Hz (resampled)");
         }
         let resampled = device_rate != track.sample_rate;
-        Ok(Self { track, resampled, device_rate, generation: 0, shared, _stream: stream })
+        Ok(Self { track, resampled, device_rate, generation: 0, dropping: false, shared, _stream: stream })
     }
 
     /// Continue into `next` without a gap when the current track ends. Only
@@ -565,22 +581,39 @@ impl Player {
         true
     }
 
-    /// True once the queued track has started reaching the speakers; `track`
-    /// is then that track. Call once per frame.
-    pub fn poll_advance(&mut self) -> bool {
+    /// Drop the needle on `track` at `from` (frames) without stopping the
+    /// stream: the callback swaps the record at its next buffer, so there's
+    /// no gap, only the cut. Only for a track at the stream's rate (returns
+    /// false otherwise). Anything queued to follow is dropped: it followed
+    /// the old track. poll_advance reports it (Advance::Dropped).
+    pub fn drop_on(&mut self, track: Arc<Track>, from: f64) -> bool {
+        if track.sample_rate != self.track.sample_rate {
+            return false;
+        }
+        *self.shared.next.lock().unwrap() = None;
+        *self.shared.drop.lock().unwrap() = Some((track, from));
+        self.dropping = true;
+        true
+    }
+
+    /// Whether the callback has moved on to another track: the queued one
+    /// (Gapless, once it's reaching the speakers) or a needle drop's
+    /// (Dropped); `track` is then that track. Call once per frame.
+    pub fn poll_advance(&mut self) -> Advance {
         let snap = *self.shared.clock.lock().unwrap();
         if snap.generation == self.generation {
-            return false;
+            return Advance::None;
         }
         let (generation, track) = self.shared.current.lock().unwrap().clone();
         let heard = snap.pos + (self.elapsed(&snap) - snap.latency) * track.sample_rate as f64 * snap.speed;
-        if generation != snap.generation || heard < 0.0 {
-            return false;
+        if generation != snap.generation || (heard < 0.0 && !self.dropping) {
+            return Advance::None;
         }
         self.track = track;
         self.generation = generation;
-        true
+        if std::mem::take(&mut self.dropping) { Advance::Dropped } else { Advance::Gapless }
     }
+
 
     /// True when the current track has played to its end with nothing queued.
     pub fn finished(&self) -> bool {
@@ -662,7 +695,7 @@ impl Player {
         let snap = *self.shared.clock.lock().unwrap();
         let sr = self.track.sample_rate as f64;
         let mut p = snap.pos + (self.elapsed(&snap) - snap.latency) * sr * snap.speed;
-        if snap.generation != self.generation {
+        if snap.generation != self.generation && !self.dropping {
             // The callback has moved on to the queued track, but its first
             // samples haven't reached the speakers yet: still the old tail.
             p += self.track.frames() as f64;
@@ -763,6 +796,15 @@ impl Deck {
         let seek = shared.seek.swap(u64::MAX, Ordering::Relaxed);
         if seek != u64::MAX {
             self.pos = f64::from_bits(seek);
+        }
+        // A needle drop onto another track: the platter keeps turning (the
+        // speed and the motor carry on), the record under it changes.
+        if let Some((t, from)) = shared.drop.try_lock().ok().and_then(|mut d| d.take()) {
+            self.track = t;
+            self.total = self.track.frames() as f64;
+            self.pos = from.clamp(0.0, self.total);
+            self.generation += 1;
+            *shared.current.lock().unwrap() = (self.generation, self.track.clone());
         }
         let grab = shared.grab.load(Ordering::Relaxed);
         let (hand_pos, hand_vel, hand_at) = *shared.hand.lock().unwrap();
@@ -966,6 +1008,30 @@ mod tests {
     fn deck(t: &Arc<Track>, vs: f64) -> (Deck, Shared) {
         let shared = Shared::new(t.clone(), vs, 1.0);
         (Deck::new(t.clone(), &shared, SR, 2), shared)
+    }
+
+    /// A needle drop onto another track in the running stream: the very
+    /// next buffer is the new track from exactly the frame asked (bit-exact
+    /// at 1x), with no gap; and whatever was queued to follow the old track
+    /// doesn't follow the new one.
+    #[test]
+    fn needle_drop_in_stream() {
+        let a = track(|i| (i % 97) as f32 / 97.0, 2.0);
+        let b = track(|i| -((i % 89) as f32) / 89.0 - 0.001, 3.0);
+        let (mut d, sh) = deck(&a, 1.0);
+        run(&mut d, &sh, 4096);
+        *sh.next.lock().unwrap() = Some(a.clone());
+        *sh.drop.lock().unwrap() = Some((b.clone(), 30000.0));
+        *sh.next.lock().unwrap() = None; // (as Player::drop_on does)
+        let (out, _) = run(&mut d, &sh, 2048);
+        for (k, v) in out.iter().enumerate() {
+            assert_eq!(*v, b.frame(30000 + k as i64).0, "frame {k}");
+        }
+        assert_eq!(sh.current.lock().unwrap().0, 1);
+        // On to the end of b: it stops there (nothing queued after it).
+        let (out, _) = run(&mut d, &sh, (3.0 * SR) as usize);
+        assert_eq!(*out.last().unwrap(), 0.0);
+        assert_eq!(sh.current.lock().unwrap().0, 1);
     }
 
     /// Experiment: bars and momentary loudness through a direction flip and
