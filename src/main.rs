@@ -1705,8 +1705,12 @@ impl App {
             }
             "w" if self.k.compact => self.k.compact_wave = !self.k.compact_wave,
             "w" => self.k.right = self.k.right.next(),
+            // b and r act on the instrument on screen (compact mode shows
+            // its own, whatever the full screen's right panel is). Compact's
+            // waveform has fixed settings, so they leave it alone.
+            "b" | "r" if self.k.compact && self.k.compact_wave => {}
             "b" => {
-                if self.k.right == RightPanel::Bars {
+                if self.k.view().right == RightPanel::Bars {
                     self.k.bars_res = match self.k.bars_res {
                         Resolution::Third => Resolution::Octave,
                         Resolution::Octave => Resolution::Third,
@@ -1718,7 +1722,7 @@ impl App {
                 }
             }
             "r" => {
-                if self.k.right == RightPanel::Bars {
+                if self.k.view().right == RightPanel::Bars {
                     self.k.bars_response = match self.k.bars_response {
                         Response::Fast => Response::Slow,
                         Response::Slow => Response::Fast,
@@ -2251,7 +2255,9 @@ impl App {
             theme: self.k.theme,
             overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm }),
             metro: metro_on.then_some(&self.metro.cols[..]),
-            strobe: Some(render::StrobeView { phases: &self.strobe.phases, lamp: self.player.is_some(), label: &strobe_label }),
+            // Not in compact mode: the strobe belongs to the full deck.
+            strobe: (!self.k.compact)
+                .then(|| render::StrobeView { phases: &self.strobe.phases, lamp: self.player.is_some(), label: &strobe_label }),
             art: (self.k.left == LeftPanel::Art && self.k.layout != LayoutMode::Right && !self.k.compact)
                 .then(|| render::ArtView { art: self.art.as_ref().and_then(|a| a.as_deref()), pending: self.player.is_none() || self.art.is_none() }),
             hist: hist_on.then(|| render::HistView {

@@ -1501,20 +1501,12 @@ impl Renderer {
                     ]),
                 );
                 // The pitch readout: in the margin to its left, in line with
-                // (and as large as) the band captions; in compact mode,
-                // whose margin is too narrow, just after the row, at least
-                // COMPACT_LABEL_PX on screen.
-                let after = compact.is_some();
-                let (lrect, px) = if after {
-                    let x = rect[0] + rect[2] + pitch;
-                    ([x, rect[1] - pitch, 600.0 * unit, 3.0 * pitch], (17.0 * unit).max(COMPACT_LABEL_PX / shown).min(1.2 * pitch.max(17.0 * unit)))
-                } else {
-                    ([0.0, rect[1] - pitch, rect[0], 3.0 * pitch], 17.0 * unit)
-                };
+                // (and as large as) the band captions.
+                let (lrect, px) = ([0.0, rect[1] - pitch, rect[0], 3.0 * pitch], 17.0 * unit);
                 let key = format!("{}{lrect:?}{px}", sv.label);
                 if key != self.strobe_text_key || self.strobe_text.is_none() {
                     self.strobe_text_key = key;
-                    let img = crate::labels::build_strobe_label(sv.label, lrect, unit, px, after);
+                    let img = crate::labels::build_strobe_label(sv.label, lrect, unit, px);
                     let old = self.strobe_text.take();
                     self.strobe_text = Some(self.upload_text(old, &img, &self.strobe_text_ubuf));
                 }

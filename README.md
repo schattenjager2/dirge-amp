@@ -279,7 +279,7 @@ Under a hand or the motor's ramps they shimmer and jump; paused, or at
 exactly -1x, they stand still, as a real strobe's do. With no tape in, the
 lamp is off. Beside it, in the margin in line with the band captions, a
 pitch readout gives the set speed as a turntable's does: `0.0%`, `+0.5%`,
-`◀ −0.5%` in reverse (in compact mode, just after the row).
+`◀ −0.5%` in reverse. (Compact mode leaves the strobe out.)
 
 - Playback interpolation (J. O. Smith's bandlimited interpolation: one
   finely tabulated Kaiser-windowed sinc, stretched to cut off exactly at the
