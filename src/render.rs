@@ -1501,8 +1501,9 @@ impl Renderer {
                     ]),
                 );
                 // The pitch readout: in the margin to its left, in line with
-                // (and as large as) the band captions.
-                let (lrect, px) = ([0.0, rect[1] - pitch, rect[0], 3.0 * pitch], 17.0 * unit);
+                // (and as large as) the band captions; centered on the row,
+                // with room above for the platter's line.
+                let (lrect, px) = ([0.0, rect[1] - 2.0 * pitch, rect[0], 5.0 * pitch], 17.0 * unit);
                 let key = format!("{}{lrect:?}{px}", sv.label);
                 if key != self.strobe_text_key || self.strobe_text.is_none() {
                     self.strobe_text_key = key;

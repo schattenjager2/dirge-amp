@@ -17,6 +17,11 @@
 //!   FFT bins, and app and truth have their bins at different heard
 //!   frequencies (the same spectrum sampled on two grids).
 //! - BARS: per third-octave band (fast), within 30 dB of the loudest.
+//!   The worst is on a skirt: a band next to a tone, 15-25 dB down. The app
+//!   runs its band filters at the heard rate, the truth at the device's;
+//!   the same bands' skirts differ a little, more so the lower the heard
+//!   rate (half speed: 22 kHz), so up to ~1.5 dB at the slowest speeds.
+//!   Bands holding a tone stay within ~0.5 dB.
 //! - M / S: momentary and short-term loudness.
 //! - SCOPE: largest trace difference, dB below full scale.
 //!
@@ -31,7 +36,23 @@ use crate::rta::{Resolution, Response, Rta};
 use crate::scope::{Acquisition, Band, Lanes, Scope, ScopeParams};
 
 const SECS: f64 = 6.0;
-const SPEEDS: [f64; 6] = [0.92, 0.96, 1.04, 1.08, -1.0, -1.08];
+/// The pitch's range, reverse, and the platter's slow speeds (45 at 33 =
+/// 20/27, half) with the pitch at its ends.
+const SPEEDS: [f64; 13] = [
+    0.92,
+    0.96,
+    1.04,
+    1.08,
+    -1.0,
+    -1.08,
+    20.0 / 27.0,
+    20.0 / 27.0 * 0.92,
+    20.0 / 27.0 * 1.08,
+    0.5,
+    0.5 * 0.92,
+    0.5 * 1.08,
+    -0.5,
+];
 /// Below this the display's columns are narrower than an FFT bin and it
 /// interpolates between bins, whose heard frequencies scale with the speed:
 /// app and truth sample the same spectrum on different grids. Reported
@@ -182,7 +203,7 @@ pub fn run(file: Option<&std::path::Path>) {
             let w = compare(t, speed, from, tones);
             let scope = 20.0 * (w.scope.max(1e-12) as f64).log10();
             println!(
-                "{:>+7.2} {:>9.3} {:>11} {:>7.3} {:>7.3} {:>7.3} {:>9.1}",
+                "{:>+7.3} {:>9.3} {:>11} {:>7.3} {:>7.3} {:>7.3} {:>9.1}",
                 speed, w.spectrum, if tones { "-".into() } else { format!("{:.3}", w.spectrum_lf) }, w.bars, w.m, w.s, scope
             );
         }

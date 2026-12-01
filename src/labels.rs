@@ -204,15 +204,21 @@ pub fn build_scope(rect: [f32; 4], unit: f32, headroom: f32, lanes: &[String], r
 }
 
 /// The strobe's pitch readout ("+0.5%") in the captions' ink, at `px` or
-/// smaller to fit `rect`: right-aligned to its edge in the left margin, in
-/// line with the band captions.
+/// smaller to fit `rect`, right-aligned to its edge in the left margin, in
+/// line with the band captions; a first line (before a newline: the
+/// platter's speed, "½") sits over it, as a caption over its value.
 pub fn build_strobe_label(text: &str, rect: [f32; 4], unit: f32, px: f32) -> TextImage {
     let (w, h) = (rect[2].ceil().max(1.0) as u32, rect[3].ceil().max(1.0) as u32);
     let mut t = TextCanvas::new(w, h);
     let room = rect[2] - 22.0 * unit;
-    let width = t.width_of(text, px);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let width = lines.iter().map(|l| t.width_of(l, px)).fold(0.0, f32::max);
     let px = if width > room && width > 0.0 { px * room / width } else { px };
-    t.draw(text, rect[2] - 18.0 * unit, rect[3] * 0.5, px, Align::Right, 1);
+    let x = rect[2] - 18.0 * unit;
+    let y = rect[3] * 0.5;
+    for (k, line) in lines.iter().rev().enumerate() {
+        t.draw(line, x, y - k as f32 * 1.25 * px, px, Align::Right, 1);
+    }
     t.image
 }
 
@@ -251,8 +257,8 @@ mod strobe_label_tests {
     /// The readout fits the margin: nothing drawn left of its edge.
     #[test]
     fn strobe_label_fits() {
-        for (text, w, px) in [("\u{25c0} \u{2212}0.5%", 130.0f32, 30.0f32), ("+8.0%", 108.0, 60.0), ("0.0%", 130.0, 17.0)] {
-            let img = build_strobe_label(text, [0.0, 0.0, w, 60.0], 1.0, px);
+        for (text, w, px) in [("\u{25c0} \u{2212}0.5%", 130.0f32, 30.0f32), ("+8.0%", 108.0, 60.0), ("0.0%", 130.0, 17.0), ("45\u{2192}33\n\u{25c0} \u{2212}8.0%", 130.0, 17.0), ("\u{00bd}\n+0.5%", 130.0, 17.0)] {
+            let img = build_strobe_label(text, [0.0, 0.0, w, 70.0], 1.0, px);
             let mut left = img.width;
             for y in 0..img.height {
                 for x in 0..img.width {

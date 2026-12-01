@@ -197,7 +197,18 @@ mod tests {
     /// come out exact to better than -140 dB (gain and phase included).
     #[test]
     fn varispeed_is_exact() {
-        for (ratio, f) in [(44100.0 / 48000.0, 1000.0), (1.08, 1000.0), (1.08, 19000.0 / 1.08), (0.92, 1000.0), (0.92, 18000.0 / 0.92)] {
+        for (ratio, f) in [
+            (44100.0 / 48000.0, 1000.0),
+            (1.08, 1000.0),
+            (1.08, 19000.0 / 1.08),
+            (0.92, 1000.0),
+            (0.92, 18000.0 / 0.92),
+            // The platter's slow speeds (45 at 33, half), at the pitch's ends.
+            (20.0 / 27.0, 1000.0),
+            (20.0 / 27.0 * 1.08, 19000.0),
+            (0.5, 40.0),
+            (0.5 * 0.92, 18000.0 / 0.92),
+        ] {
             let db = residual(&tone(f, 44100.0, 50000), f, ratio);
             assert!(db < -140.0, "ratio {ratio} f {f}: {db:.1} dB");
         }

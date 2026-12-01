@@ -111,10 +111,19 @@ pub fn rate(sr: u32) -> String {
 /// The rate the sound hardware is actually running at, whether that is the
 /// file's own rate, and whether the file plays at its own speed: "44.1 kHz ·
 /// native", "48 kHz · resampled", "44.1 kHz · varispeed +4.0%", "44.1 kHz ·
-/// reverse" (bit-exact, backwards), "44.1 kHz · reverse −4.0%". `speed` is
-/// the set speed (1 ± a few %), `reverse` its direction. With several
-/// running streams, the one at the file's rate (if any) is ours.
-pub fn output(hw: &[crate::audio::HwStream], file_rate: u32, app_resampled: bool, speed: f64, reverse: bool) -> String {
+/// reverse" (bit-exact, backwards), "44.1 kHz · reverse −4.0%", "44.1 kHz ·
+/// half speed", "44.1 kHz · reverse · 45 at 33 +1.0%". `speed` is the pitch
+/// (1 ± a few %), `reverse` its direction, `platter` the platter's speed
+/// under it when that's not normal. With several running streams, the one
+/// at the file's rate (if any) is ours.
+pub fn output(
+    hw: &[crate::audio::HwStream],
+    file_rate: u32,
+    app_resampled: bool,
+    speed: f64,
+    reverse: bool,
+    platter: Option<&str>,
+) -> String {
     let hit = hw.iter().find(|h| h.rate == file_rate).or(hw.first());
     let Some(h) = hit else { return "\u{2014}".into() };
     let mut out = rate(h.rate);
@@ -125,11 +134,14 @@ pub fn output(hw: &[crate::audio::HwStream], file_rate: u32, app_resampled: bool
         out += " \u{00b7} resampled";
     }
     if reverse {
-        out += &format!(" \u{00b7} reverse{off}");
-    } else if !off.is_empty() {
-        out += &format!(" \u{00b7} varispeed{off}");
-    } else if native {
-        out += " \u{00b7} native";
+        out += " \u{00b7} reverse";
+    }
+    match platter {
+        Some(p) => out += &format!(" \u{00b7} {p}{off}"),
+        None if reverse => out += &off,
+        None if !off.is_empty() => out += &format!(" \u{00b7} varispeed{off}"),
+        None if native => out += " \u{00b7} native",
+        None => {}
     }
     out
 }
@@ -176,13 +188,20 @@ mod tests {
     fn output_says_how_it_plays() {
         use crate::audio::HwStream;
         let hw = |r| vec![HwStream { card: "c".into(), rate: r, format: "S24_LE".into() }];
-        assert_eq!(output(&hw(44100), 44100, false, 1.0, false), "44.1 kHz \u{00b7} native");
-        assert_eq!(output(&hw(48000), 44100, true, 1.0, false), "48 kHz \u{00b7} resampled");
-        assert_eq!(output(&hw(44100), 44100, false, 1.04, false), "44.1 kHz \u{00b7} varispeed +4.0%");
-        assert_eq!(output(&hw(44100), 44100, false, 0.999, false), "44.1 kHz \u{00b7} varispeed \u{2212}0.1%");
-        assert_eq!(output(&hw(44100), 44100, false, 1.0, true), "44.1 kHz \u{00b7} reverse");
-        assert_eq!(output(&hw(44100), 44100, false, 0.96, true), "44.1 kHz \u{00b7} reverse \u{2212}4.0%");
-        assert_eq!(output(&hw(48000), 44100, true, 1.08, false), "48 kHz \u{00b7} resampled \u{00b7} varispeed +8.0%");
-        assert_eq!(output(&[], 44100, false, 1.04, false), "\u{2014}");
+        assert_eq!(output(&hw(44100), 44100, false, 1.0, false, None), "44.1 kHz \u{00b7} native");
+        assert_eq!(output(&hw(48000), 44100, true, 1.0, false, None), "48 kHz \u{00b7} resampled");
+        assert_eq!(output(&hw(44100), 44100, false, 1.04, false, None), "44.1 kHz \u{00b7} varispeed +4.0%");
+        assert_eq!(output(&hw(44100), 44100, false, 0.999, false, None), "44.1 kHz \u{00b7} varispeed \u{2212}0.1%");
+        assert_eq!(output(&hw(44100), 44100, false, 1.0, true, None), "44.1 kHz \u{00b7} reverse");
+        assert_eq!(output(&hw(44100), 44100, false, 0.96, true, None), "44.1 kHz \u{00b7} reverse \u{2212}4.0%");
+        assert_eq!(output(&hw(48000), 44100, true, 1.08, false, None), "48 kHz \u{00b7} resampled \u{00b7} varispeed +8.0%");
+        assert_eq!(output(&[], 44100, false, 1.04, false, None), "\u{2014}");
+        assert_eq!(output(&hw(44100), 44100, false, 1.0, false, Some("half speed")), "44.1 kHz \u{00b7} half speed");
+        assert_eq!(output(&hw(44100), 44100, false, 1.012, false, Some("45 at 33")), "44.1 kHz \u{00b7} 45 at 33 +1.2%");
+        assert_eq!(
+            output(&hw(44100), 44100, false, 0.99, true, Some("45 at 33")),
+            "44.1 kHz \u{00b7} reverse \u{00b7} 45 at 33 \u{2212}1.0%"
+        );
+        assert_eq!(output(&hw(48000), 44100, true, 1.0, false, Some("half speed")), "48 kHz \u{00b7} resampled \u{00b7} half speed");
     }
 }

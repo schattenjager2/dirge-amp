@@ -65,6 +65,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   mouse        hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts)
                double-click the overview: drop the needle there
   , . < > / ;  varispeed -/+0.1%, -/+1% (within ±8%); / reverse; ; back to 1x
+  '            platter: normal / 45 played at 33 (-25.9%) / half speed (the pitch works around it)
   j            file card on/off (format, rate, channels, output, tempo, time)
   x            metronome: a ball meeting a wall on every measured beat; blurs where the beat is unclear (on/off)
   k            keep: add / remove the track on today's shortlist (~/Music/Shortlists/DATE.m3u8)
@@ -491,6 +492,55 @@ const METRO_FLASH_S: f32 = 0.16;
 /// The ball's spread (Gaussian sigma, in dots) at full focus and at none.
 const METRO_SIGMA: (f32, f32) = (0.3, 3.8);
 
+/// The platter's speed, under the pitch setting: the file as it is, a 45
+/// played at 33 (33⅓ / 45 = 20/27, the New Beat move), or half speed (an
+/// octave down). The pitch keys work around whichever is set, as a
+/// turntable's fader does around its 33 or 45. Exact ratios, so each
+/// stands still on its own strobe row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Platter {
+    #[default]
+    Normal,
+    FortyFiveAt33,
+    Half,
+}
+
+impl Platter {
+    fn ratio(self) -> f64 {
+        match self {
+            Platter::Normal => 1.0,
+            Platter::FortyFiveAt33 => 20.0 / 27.0,
+            Platter::Half => 0.5,
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Platter::Normal => Platter::FortyFiveAt33,
+            Platter::FortyFiveAt33 => Platter::Half,
+            Platter::Half => Platter::Normal,
+        }
+    }
+
+    /// On the card's OUTPUT line (None at normal speed).
+    fn name(self) -> Option<&'static str> {
+        match self {
+            Platter::Normal => None,
+            Platter::FortyFiveAt33 => Some("45 at 33"),
+            Platter::Half => Some("half speed"),
+        }
+    }
+
+    /// Before the pitch readout by the strobe (None at normal speed).
+    fn mark(self) -> Option<&'static str> {
+        match self {
+            Platter::Normal => None,
+            Platter::FortyFiveAt33 => Some("45\u{2192}33"),
+            Platter::Half => Some("\u{00bd}"),
+        }
+    }
+}
+
 /// The strobe window: a turntable's speed check. The platter's edge carries
 /// a bright and a dim dot per 1/120 s of tape at 1x, under a lamp that
 /// flashes 120 times a second (a neon lamp on 60 Hz mains). At exactly 1x
@@ -508,16 +558,27 @@ struct Strobe {
     /// Where the dot pairs stood (in pairs, 0-1) at each flash in the last
     /// frame that had one.
     phases: Vec<f32>,
+    /// The row being read (the platter's ratio; 0 before the first frame).
+    row: f64,
 }
 
 const STROBE_HZ: f64 = 120.0;
 
 impl Strobe {
-    /// Bring the strobe up to `now`, the tape at `pos` s (None: no tape).
-    fn update(&mut self, now: Instant, pos: Option<f64>) {
+    /// Bring the strobe up to `now`, the tape at `pos` s (None: no tape),
+    /// read on the row for a platter at `row` x (see Platter): its dots
+    /// are 1/row as far apart in tape, so they stand still at exactly that
+    /// speed. A change of row is a change of where you look, not a jump of
+    /// the platter: it starts afresh.
+    fn update(&mut self, now: Instant, pos: Option<f64>, row: f64) {
         let start = *self.start.get_or_insert(now);
         let t = now.duration_since(start).as_secs_f64();
-        let Some(pos) = pos else {
+        if row != self.row {
+            self.row = row;
+            self.last = None;
+            self.phases.clear();
+        }
+        let Some(pos) = pos.map(|p| p / row) else {
             self.last = None;
             return;
         };
@@ -782,6 +843,9 @@ struct App {
     /// here so it carries on into the next track; not saved between runs.
     speed: f64,
     reverse: bool,
+    /// The platter's speed under the pitch setting (see Platter); carries
+    /// on into the next track like the pitch, not saved between runs.
+    platter: Platter,
     /// While the record runs backwards: the track frame the scope mirrors
     /// its view about (see analysis::Mirrored).
     mirror: Option<i64>,
@@ -910,6 +974,7 @@ impl App {
             scratch_pending: false,
             last_press: None,
             speed: 1.0,
+            platter: Platter::default(),
             reverse: false,
             mirror: None,
             cursor_shown_at: None,
@@ -1621,9 +1686,11 @@ impl App {
         }
     }
 
-    /// The set speed with its direction (negative: reverse).
+    /// The set speed with its direction (negative: reverse): the
+    /// platter's, times the pitch.
     fn varispeed(&self) -> f64 {
-        if self.reverse { -self.speed } else { self.speed }
+        let s = self.platter.ratio() * self.speed;
+        if self.reverse { -s } else { s }
     }
 
     /// Change the set speed by `d` (clamped to the fader's range, on its
@@ -1647,6 +1714,12 @@ impl App {
             ">" => self.nudge_speed(0.01, false),
             "/" => self.nudge_speed(0.0, true),
             ";" => self.nudge_speed(1.0 - self.speed, false),
+            // The platter: normal / 45 at 33 / half speed; the motor takes
+            // it there.
+            "'" => {
+                self.platter = self.platter.next();
+                self.nudge_speed(0.0, false);
+            }
             // Tape hold, for DIRGE_KEYS testing: hold / up / down / release.
             "hold" => {
                 self.space_at = Some(Instant::now());
@@ -1987,7 +2060,7 @@ impl App {
             // speakers get (see analysis::Audio::rate). While the output is
             // silent they settle on the set speed's clock.
             let fsr = track.sample_rate as f64;
-            let speed = if player.output_silent() { self.speed } else { player.speed().abs().max(audio::QUIET_SPEED) };
+            let speed = if player.output_silent() { self.platter.ratio() * self.speed } else { player.speed().abs().max(audio::QUIET_SPEED) };
             let sr = fsr * speed;
             let backwards = !player.output_silent() && player.speed() < 0.0;
             // Off 1x (or through a resampling device) the playback filter is
@@ -2083,7 +2156,7 @@ impl App {
                 let scale = self.k.hist_scale;
                 if let Some(w) = HIST_WINDOW_S.get(self.k.hist_window) {
                     // "Last w s" heard: w x the set speed of tape.
-                    self.hist_roll.update(&track, real, *w * self.speed, scale);
+                    self.hist_roll.update(&track, real, *w * self.platter.ratio() * self.speed, scale);
                     self.hist_roll.hist.densities(&mut self.hist_rows);
                     self.hist_caption = format!("last {w} s");
                     hist_on = true;
@@ -2171,12 +2244,21 @@ impl App {
             *c = [*cur, *pk];
         }
 
-        self.strobe.update(now, tape_secs);
-        // The pitch readout beside it: the set speed, as a turntable's.
+        self.strobe.update(now, tape_secs, self.platter.ratio());
+        // The pitch readout beside it: the set speed, as a turntable's,
+        // under the platter's when that's not normal ("½" over "−0.5%",
+        // as the card's captions sit over their values).
         let strobe_label = {
             let pct = ((self.speed - 1.0) * 1000.0).round() / 10.0;
             let num = if pct == 0.0 { "0.0%".to_string() } else { format!("{}{:.1}%", if pct > 0.0 { "+" } else { "\u{2212}" }, pct.abs()) };
-            if self.reverse { format!("\u{25c0} {num}") } else { num }
+            if let Some(m) = self.platter.mark() {
+                let num = if self.reverse { format!("\u{25c0} {num}") } else { num };
+                format!("{m}\n{num}")
+            } else if self.reverse {
+                format!("\u{25c0} {num}")
+            } else {
+                num
+            }
         };
         let gsig = (self.k.left, self.k.delay, self.k.band, self.k.zoom);
         if self.gonio_sig != Some(gsig) {
@@ -2206,7 +2288,7 @@ impl App {
                 ("FORMAT".into(), format!("{} \u{00b7} {}", i.container, i.encoding())),
                 ("RATE".into(), card::rate(t.sample_rate)),
                 ("CHANNELS".into(), i.channel_name()),
-                ("OUTPUT".into(), card::output(&self.hw, t.sample_rate, p.resampled, self.speed, self.reverse)),
+                ("OUTPUT".into(), card::output(&self.hw, t.sample_rate, p.resampled, self.speed, self.reverse, self.platter.name())),
                 ("LEVEL".into(), self.level().1),
                 ("TEMPO".into(), self.tempo.as_ref().map_or("\u{00b7}\u{00b7}\u{00b7}".into(), |r| r.0.text())),
                 ("TIME".into(), card::counter(pos, t.duration_secs())),
@@ -2371,6 +2453,11 @@ impl App {
             ("mouse", "hold the overview: hand on the record".into()),
             ("", "double-click it: drop the needle there".into()),
             (", .", format!("speed         {} {:+.1}%  (< > ±1%, / reverse, ; reset)", if self.reverse { "◀" } else { "▶" }, (self.speed - 1.0) * 100.0)),
+            ("'", format!("platter       {}", match self.platter {
+                Platter::Normal => "normal",
+                Platter::FortyFiveAt33 => "45 at 33  (−25.9%)",
+                Platter::Half => "half speed",
+            })),
             ("u U", format!("level         {}{}  (U: dim)", if k.level_match { "matched to -18 LUFS" } else { "raw" }, if self.dim { ", dimmed" } else { "" })),
             ("C", format!("compact       {}", match (k.compact, k.compact_wave) {
                 (false, _) => "off",
@@ -2771,9 +2858,9 @@ mod strobe_tests {
     use super::*;
 
     /// Drift of the strobe's dot pairs (pairs per second, wrapped to the
-    /// nearest whole pair each frame) for a platter at `speed`, over 2 s at
-    /// 60 fps.
-    fn drift(speed: f64) -> f64 {
+    /// nearest whole pair each frame) for a platter at `speed`, read on the
+    /// row for `row` x, over 2 s at 60 fps.
+    fn drift(speed: f64, row: f64) -> f64 {
         let mut s = Strobe::default();
         let t0 = Instant::now();
         let mut first = None;
@@ -2781,7 +2868,7 @@ mod strobe_tests {
         let mut prev: Option<f32> = None;
         for f in 0..=120 {
             let t = f as f64 / 60.0;
-            s.update(t0 + Duration::from_secs_f64(t), Some(10.0 + speed * t));
+            s.update(t0 + Duration::from_secs_f64(t), Some(10.0 + speed * t), row);
             let ph = *s.phases.last().unwrap();
             if let Some(p) = prev {
                 let d = (ph - p + 0.5).rem_euclid(1.0) - 0.5;
@@ -2797,8 +2884,23 @@ mod strobe_tests {
     #[test]
     fn strobe_drifts_with_the_speed() {
         for (speed, want) in [(1.0, 0.0), (0.0, 0.0), (-1.0, 0.0), (1.01, 1.2), (0.999, -0.12)] {
-            let d = drift(speed);
+            let d = drift(speed, 1.0);
             assert!((d - want).abs() < 0.02, "speed {speed}: {d:.3} dots/s, want {want}");
+        }
+    }
+
+    /// Each platter speed stands still on its own row, and drifts there
+    /// with the pitch as the normal row does (+1%: 1.2 pairs/s).
+    #[test]
+    fn strobe_rows_per_platter() {
+        for p in [Platter::FortyFiveAt33, Platter::Half] {
+            let r = p.ratio();
+            for (pitch, want) in [(1.0, 0.0), (1.01, 1.2), (0.999, -0.12), (-1.0, 0.0)] {
+                let d = drift(r * pitch, r);
+                assert!((d - want).abs() < 0.02, "{p:?} pitch {pitch}: {d:.3} dots/s, want {want}");
+            }
+            // On the normal row it races (here, past what a strobe can show).
+            assert!(drift(r, 1.0).abs() > 0.1, "{p:?} still on the 1x row");
         }
     }
 }

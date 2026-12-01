@@ -30,6 +30,7 @@ is supersampled and the look doesn't change with window size.
 | , . < > | varispeed −/+0.1%, −/+1% (±8% range) |
 | / | reverse |
 | ; | back to 1x |
+| ' | platter: normal / 45 played at 33 (−25.9%) / half speed |
 | tab | layout: both / left / right |
 | l | left panel: goniometer / polar / phase portrait / sample histogram / cycle return map / album art |
 | d | phase portrait delay: 0.5 / 1 / 2 / 5 / 10 ms; histogram window: 0.5 / 2 / 10 s / whole file |
@@ -269,6 +270,17 @@ shows it, and the card's OUTPUT says so (`44.1 kHz · varispeed +4.0%`,
 `· reverse`): off 1x, playback is no longer bit-exact. TEMPO stays a fact
 about the file.
 
+Under the pitch, `'` sets the platter's speed: normal, a 45 played at 33
+(33⅓ / 45 = exactly 20/27, −25.9%: the move New Beat came from), or half
+speed (exactly ½, an octave down), and round again. The pitch keys work
+around it, as a turntable's fader does around its 33 or 45 (`;` sets the
+pitch back to 0, keeping the platter's speed), and the motor slews there at
+its usual torque. The card says `· 45 at 33` or `· half speed` (`· half
+speed +1.2%` with the pitch moved). The instruments go down with it:
+content above the file's top falls away (a 44.1 kHz file stops near 11
+kHz at half speed), and bass slides below the 20 Hz the displays start at,
+where it's felt more than heard, if the speakers go there.
+
 The strobe window under the overview's left end shows it too, the way a
 turntable's strobe does: the platter's edge carries a bright and a dim dot
 per 1/120 s of tape under a lamp flashing 120 times a second (a neon lamp on
@@ -279,7 +291,11 @@ Under a hand or the motor's ramps they shimmer and jump; paused, or at
 exactly -1x, they stand still, as a real strobe's do. With no tape in, the
 lamp is off. Beside it, in the margin in line with the band captions, a
 pitch readout gives the set speed as a turntable's does: `0.0%`, `+0.5%`,
-`◀ −0.5%` in reverse. (Compact mode leaves the strobe out.)
+`◀ −0.5%` in reverse. At 45 at 33 or half speed the window shows that
+speed's own row, as a platter has a row per speed: its dots stand still at
+exactly that speed and drift with the pitch, and the readout leads with
+the speed (`45→33 · 0.0%`, `½ · +0.5%`). (Compact mode leaves the strobe
+out.)
 
 - Playback interpolation (J. O. Smith's bandlimited interpolation: one
   finely tabulated Kaiser-windowed sinc, stretched to cut off exactly at the
@@ -295,9 +311,13 @@ pitch readout gives the set speed as a turntable's does: `0.0%`, `+0.5%`,
   is measured live, as heard. The bars and K-weighting are state-variable
   filters, so they follow speed changes smoothly instead of ringing.
 - `dirge-viz --varispeed-test [FILE]` plays a tone chord (and FILE) through
-  the real deck at ±4%, ±8% and in reverse, records what the speakers get,
-  and compares each instrument with itself on the recording: tone peaks
-  within 0.05 dB, bars 0.5 dB, loudness 0.012 dB.
+  the real deck at ±4%, ±8%, in reverse, and at 45 at 33 and half speed
+  (with the pitch at its ends), records what the speakers get, and
+  compares each instrument with itself on the recording: tone peaks within
+  0.05 dB, loudness 0.07 dB, bars 0.5 dB within ±8% (up to 1.5 dB at the
+  slowest speeds, on a band's skirt next to a tone: the band filters run at
+  the heard rate, and their skirts differ a little from the same filters
+  at the device's).
 
 ## Listening level
 
