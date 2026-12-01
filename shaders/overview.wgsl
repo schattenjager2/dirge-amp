@@ -19,7 +19,9 @@ struct OvU {
     rect: vec4<f32>,
     p: vec4<f32>, // x: visible columns, y: fraction past the current column, z: dot pitch, w: rows (odd)
     q: vec4<f32>, // x: line width, y: grid on, z: upcoming intensity, w: bands mode
-    r: vec4<f32>, // x: warm-up 0-1 (the display coming up when its data arrives)
+    r: vec4<f32>, // x: warm-up 0-1 (the display coming up when its data arrives); y: splices
+    s0: vec4<f32>, // splices between tracks, in columns from the needle (r.y of them)
+    s1: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: OvU;
 // Columns from (current - visible/2 - 1): (RMS, peak, stereo position, has audio).
@@ -34,6 +36,22 @@ fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 
 fn cov(d: f32, hw: f32) -> f32 {
     return clamp(hw + 0.5 - abs(d), 0.0, 1.0);
+}
+
+// Splices between the tape's tracks: a hairline each, full height, a
+// shade under the playhead, where one file ends and the next begins.
+fn splices(px: vec2<f32>) -> f32 {
+    let xc = u.rect.x + u.rect.z * 0.5;
+    let k = i32(u.r.y);
+    var c = 0.0;
+    for (var j = 0; j < 8; j++) {
+        if (j >= k) {
+            break;
+        }
+        let s = select(u.s1[j - 4], u.s0[j], j < 4);
+        c = max(c, cov(px.x - (xc + s * u.p.z), u.q.x * 0.5));
+    }
+    return c * 0.2;
 }
 
 fn band_color(b: i32) -> vec3<f32> {
@@ -95,6 +113,11 @@ fn band_lanes(px: vec2<f32>) -> vec4<f32> {
             col = stroke(col, cov(px.y - top, lw * 0.5) * inten, tint);
             drawn = true;
         }
+    }
+    let sp = splices(px);
+    if (sp > 0.0) {
+        col = stroke(col, sp, theme.grid.rgb);
+        drawn = true;
     }
     // Playhead.
     let ph = cov(px.x - xc, lw * 0.5) * 0.45;
@@ -252,6 +275,11 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
 
+    let sp = splices(px);
+    if (sp > 0.0) {
+        col = stroke(col, sp, theme.grid.rgb);
+        drawn = true;
+    }
     // Playhead.
     let ph = cov(px.x - xc, u.q.x * 0.5) * 0.45;
     if (ph > 0.0) {

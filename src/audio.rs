@@ -505,8 +505,8 @@ pub struct Player {
 
 impl Player {
     /// `varispeed`: the set speed and direction to start at (see
-    /// set_varispeed).
-    pub fn new(track: Arc<Track>, varispeed: f64, gain: f64) -> Result<Self, String> {
+    /// set_varispeed); `from`: where the needle goes down (frames).
+    pub fn new(track: Arc<Track>, varispeed: f64, gain: f64, from: f64) -> Result<Self, String> {
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or("no audio output device")?;
 
@@ -518,6 +518,10 @@ impl Player {
             buffer_size: cpal::BufferSize::Default,
         };
         let shared = Arc::new(Shared::new(track.clone(), varispeed, gain));
+        if from > 0.0 {
+            // Taken up by the first callback, before a sample is played.
+            shared.seek.store(from.clamp(0.0, track.frames() as f64).to_bits(), Ordering::Relaxed);
+        }
 
         // Small buffers keep the record responsive under a hand (and the
         // displays close to what's heard); fall back to the device's own

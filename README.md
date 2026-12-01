@@ -26,7 +26,7 @@ is supersampled and the look doesn't change with window size.
 | left / right | seek 5 s (shift: 30 s) |
 | home | back to start |
 | mouse | hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts, playing or paused) |
-| double-click | on the overview: drop the needle there |
+| double-click | on the overview: drop the needle there (past a splice: on that track) |
 | , . < > | varispeed −/+0.1%, −/+1% (±8% range) |
 | / | reverse |
 | ; | back to 1x |
@@ -108,6 +108,24 @@ the outermost dots partially lit so levels aren't rounded. Linear amplitude,
 as in DJ software. Computed from 10 ms blocks in the background analysis pass.
 Unlit dots stay faintly visible, like a real dot display; in Stereo Pair each
 column's hue shows its stereo balance.
+
+### One tape, no cuts
+
+The overview is laid out in tape time, not track time, so a tape runs past
+the needle as one strip: the next track's head comes up from the right
+while this one plays out, and the last one's tail runs on to the left after
+the join, its columns never re-gridded (a column straddling a join takes in
+both sides, as the tape does there). Each splice between tracks is marked
+by a hairline, a shade fainter than the playhead: honest about where one
+file ends and the next begins. The hand on the record stops there, as at a
+record's edge, and a double-click past it drops the needle on that track,
+at that moment.
+
+Every track on the tape is surveyed in the background when it's dropped,
+nearest the needle first (an album in about 3 s; the same pass measures
+the tape's loudness for level matching). Before and after the tape, the
+strip is empty leader. Tracks at different sample rates still splice in
+time (their join in playback isn't gapless: the stream reopens).
 
 ### Frequency bands
 
@@ -336,7 +354,7 @@ meter. The card's LEVEL field says what it is.
   but turns up only until the tape's loudest true peak would reach -1 dBTP
   (`+2.1 dB · peak` when that holds it back); a tape already over that
   isn't raised at all. The tape is measured in the background when it's
-  dropped (an album in a few seconds); playback starts at once at its own
+  dropped (the overview's survey: an album in a few seconds); playback starts at once at its own
   level (`···`) and glides to the matched level over half a second.
 - **dim** (**U**): 20 dB down from either, for the phone; again to come back.
   Not saved between runs.
@@ -357,7 +375,8 @@ it snaps bright and is gone in about 150 ms. It delays nothing; the music
 starts as soon as it's decoded.
 
 Drop several files (or a folder) and they load like a tape: track 1 starts,
-and nothing about the rest is shown. Tracks play through in order and join
+and nothing about the rest is listed (the overview shows the tape running on
+past the splices: see One tape, no cuts). Tracks play through in order and join
 without a gap when they share a sample rate (the next track is decoded ahead
 and the audio callback carries straight on into it, sample for sample). The
 tape stops at the end of the last track. Dropping again loads a new tape; a

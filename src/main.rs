@@ -1,5 +1,6 @@
 mod analysis;
 mod art;
+mod survey;
 mod hist;
 mod card;
 mod labels;
@@ -63,7 +64,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   v            meter strip on/off
   n / N        overview: dot matrix / frequency bands / off; N: span 30 s / 1 min / 2 min
   mouse        hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts)
-               double-click the overview: drop the needle there
+               double-click the overview: drop the needle there (past a splice: on that track)
   , . < > / ;  varispeed -/+0.1%, -/+1% (within ±8%); / reverse; ; back to 1x
   '            platter: normal / 45 played at 33 (-25.9%) / half speed (the pitch works around it)
   j            file card on/off (format, rate, channels, output, tempo, time)
@@ -703,6 +704,71 @@ fn tape_played(lens: &[Option<f64>], pos_in: usize, secs: f64, track_secs: f64) 
     Some(((before + here) / total).clamp(0.0, 1.0) as f32)
 }
 
+/// The tape around the needle, as the overview lays it out: tape time (s)
+/// at the needle, and each track in reach: (tape index, start (s), length
+/// (frames, rate) if known). Tape time 0 is the anchor track's start.
+struct OvTape {
+    now: f64,
+    tracks: Vec<(usize, f64, Option<(u64, u32)>)>,
+}
+
+/// Where the playing track `cur` starts on the overview's tape time: 0 at
+/// `anchor`'s start, with every length between known (`len`: frames,
+/// rate); otherwise the playing track becomes the anchor. Returns (anchor,
+/// start in s).
+fn tape_anchor(cur: usize, anchor: Option<usize>, len: &dyn Fn(usize) -> Option<(u64, u32)>) -> (usize, f64) {
+    let a = anchor.unwrap_or(cur);
+    let secs = |i: usize| len(i).map(|(f, r)| f as f64 / r as f64);
+    let start = if a <= cur {
+        (a..cur).map(secs).sum::<Option<f64>>()
+    } else {
+        (cur..a).map(secs).sum::<Option<f64>>().map(|s| -s)
+    };
+    match start {
+        Some(s) => (a, s),
+        None => (cur, 0.0),
+    }
+}
+
+/// The tracks of an `n`-track tape that reach into tape time [`lo`, `hi`]
+/// (s), around `cur` starting at `start`: as far each way as the lengths
+/// are known. The first unknown one ahead is included (its start, a
+/// splice, is known).
+fn tape_around(
+    cur: usize,
+    start: f64,
+    n: usize,
+    len: &dyn Fn(usize) -> Option<(u64, u32)>,
+    lo: f64,
+    hi: f64,
+) -> Vec<(usize, f64, Option<(u64, u32)>)> {
+    let secs = |l: (u64, u32)| l.0 as f64 / l.1 as f64;
+    let mut out = vec![(cur, start, len(cur))];
+    // Behind.
+    let mut s = start;
+    for j in (0..cur).rev() {
+        let Some(l) = len(j) else { break };
+        s -= secs(l);
+        if s + secs(l) < lo {
+            break;
+        }
+        out.insert(0, (j, s, Some(l)));
+    }
+    // Ahead.
+    let mut s = start;
+    let mut l = len(cur);
+    for j in cur + 1..n {
+        let Some(prev) = l else { break };
+        s += secs(prev);
+        if s > hi {
+            break;
+        }
+        l = len(j);
+        out.push((j, s, l));
+    }
+    out
+}
+
 /// A hand on the record (mouse held on the overview strip).
 struct Grab {
     /// Window x (physical px) where the hand went down, and the record
@@ -765,31 +831,6 @@ fn match_gain(lufs: f64, peak: f64) -> (f64, bool) {
     let want = LEVEL_TARGET_LUFS - lufs;
     let cap = LEVEL_PEAK_CEILING - peak;
     if want > cap && want > 0.0 { (cap.max(0.0), true) } else { (want, false) }
-}
-
-/// Measure a tape's loudness as one programme (meters::tape_loudness):
-/// every track decoded and K-weighted, a few at a time.
-fn measure_tape(paths: Vec<PathBuf>) -> Option<(f64, f64)> {
-    let mut results: Vec<Option<(Vec<f64>, f64)>> = Vec::new();
-    for chunk in paths.chunks(4) {
-        let r: Vec<Option<(Vec<f64>, f64)>> = std::thread::scope(|s| {
-            let hs: Vec<_> = chunk
-                .iter()
-                .map(|p| {
-                    s.spawn(move || {
-                        let t = audio::decode(p).ok()?;
-                        let l = FileLoudness::analyze(&t);
-                        Some((l.gate_blocks, l.true_peak_db))
-                    })
-                })
-                .collect();
-            hs.into_iter().map(|h| h.join().ok().flatten()).collect()
-        });
-        results.extend(r);
-    }
-    // A track that won't decode can't be measured: no guess for the tape.
-    let tracks: Option<Vec<(Vec<f64>, f64)>> = results.into_iter().collect();
-    meters::tape_loudness(&tracks?)
 }
 
 /// How long the overview takes to come up when its data arrives (s), like
@@ -872,10 +913,21 @@ struct App {
     /// last sent to the player (dB) and how fast the next change goes (s).
     dim: bool,
     tape_level: Option<Option<(f64, f64)>>,
-    tape_level_rx: Option<(u64, Receiver<Option<(f64, f64)>>)>,
-    tape_gen: u64,
     gain_db: f64,
     gain_ramp: f64,
+    /// The tape survey (every track measured in the background, for the
+    /// overview across splices and the tape's loudness).
+    survey: Option<survey::Survey>,
+    /// The track whose start is the overview's time origin: kept while the
+    /// tape plays on, so the columns run on across splices without a jump
+    /// (re-anchored on the playing track when the lengths in between
+    /// aren't known yet).
+    ov_anchor: Option<usize>,
+    /// Last frame's tape around the needle, for a double-click past a
+    /// splice.
+    ov_tape: Option<OvTape>,
+    /// A needle drop waiting for its track to load: (tape index, frame).
+    needle_to: Option<(usize, f64)>,
     /// The overview's warm-up: when its data arrived after it stood cold
     /// (None: not warming), and whether it stood cold last frame.
     ov_warm: Option<Instant>,
@@ -911,6 +963,8 @@ struct App {
     ov_cols: Vec<[f32; 4]>,
     /// DIRGE_KEYS waiting for the first track to load.
     pending_keys: Vec<String>,
+    /// When DIRGE_KEYS held by "wait:S" go on.
+    keys_at: Option<Instant>,
     readouts: Vec<(String, String)>,
     readouts_at: Instant,
     /// File card: title and (caption, value) columns.
@@ -984,8 +1038,10 @@ impl App {
             ov_was_cold: true,
             dim: false,
             tape_level: None,
-            tape_level_rx: None,
-            tape_gen: 0,
+            survey: None,
+            ov_anchor: None,
+            ov_tape: None,
+            needle_to: None,
             gain_db: 0.0,
             gain_ramp: LEVEL_RAMP_S,
             drag_over: false,
@@ -1012,6 +1068,7 @@ impl App {
             rta_cols: Vec::new(),
             ov_cols: Vec::new(),
             pending_keys: Vec::new(),
+            keys_at: None,
             readouts: Vec::new(),
             readouts_at: Instant::now(),
             card_title: String::new(),
@@ -1143,10 +1200,11 @@ impl App {
                 } else {
                     eprintln!("tape: {} track(s)", tape.len());
                     self.tape = tape;
-                    self.tape_gen += 1;
                     self.tape_level = None;
-                    self.tape_level_rx = None;
-                    self.measure_level();
+                    let paths = self.tape.iter().map(|e| e.path.clone()).collect();
+                    self.survey = Some(survey::Survey::start(paths, 0, self.k.crossover()));
+                    self.ov_anchor = None;
+                    self.needle_to = None;
                     self.next = None;
                     self.cue = None;
                     self.load(0);
@@ -1186,6 +1244,9 @@ impl App {
     /// Make `prep`'s analysis (and tape position) the current one.
     fn adopt(&mut self, prep: Prep) {
         self.tape_pos = prep.index;
+        if let Some(s) = &self.survey {
+            s.focus(prep.index);
+        }
         self.kept = self.tape.get(self.tape_pos).is_some_and(|e| self.shortlist.contains(&e.path));
         self.loudness = prep.loud.map(Arc::new);
         self.loudness_rx = (!self.loudness.as_ref().is_some_and(|l| l.complete())).then_some(prep.loud_rx);
@@ -1211,8 +1272,17 @@ impl App {
         self.cycles = Cycles::default();
     }
 
+    /// DIRGE_KEYS, in order; "wait:S" holds the rest for S seconds.
     fn run_pending_keys(&mut self) {
-        for k in std::mem::take(&mut self.pending_keys) {
+        if self.keys_at.is_some() {
+            return;
+        }
+        while !self.pending_keys.is_empty() {
+            let k = self.pending_keys.remove(0);
+            if let Some(s) = k.strip_prefix("wait:").and_then(|s| s.parse::<f64>().ok()) {
+                self.keys_at = Some(Instant::now() + Duration::from_secs_f64(s));
+                return;
+            }
             self.command(&k);
         }
     }
@@ -1230,7 +1300,9 @@ impl App {
         self.player = None; // stop the old stream before opening a new one
         // A queued track belonged to the old stream; decode ahead again.
         self.next = None;
-        match Player::new(track, self.varispeed(), 10f64.powf(self.gain_db / 20.0)) {
+        // Dropped onto this track past a splice: the needle goes down there.
+        let from = self.needle_to.take().filter(|&(i, _)| i == prep.index).map_or(0.0, |(_, f)| f);
+        match Player::new(track, self.varispeed(), 10f64.powf(self.gain_db / 20.0), from) {
             Ok(p) => {
                 self.player = Some(p);
                 self.adopt(prep);
@@ -1276,11 +1348,12 @@ impl App {
     }
 
     /// A press on the overview strip: the second of a double-click lifts the
-    /// needle and drops it at the track time under the cursor (the strip
-    /// spans the overview span with now at its center), and returns true.
+    /// needle and drops it at the tape time under the cursor (the strip
+    /// spans the overview span with now at its center; past a splice, on
+    /// that track), and returns true.
     /// Otherwise remembers the press and returns false.
     fn needle_drop(&mut self) -> bool {
-        let (Some(r), Some(p)) = (&self.renderer, &self.player) else { return false };
+        let (Some(r), Some(_)) = (&self.renderer, &self.player) else { return false };
         let (Some([x, y]), Some(rect)) = (r.window_to_canvas(self.cursor[0], self.cursor[1]), r.overview_rect()) else {
             return false;
         };
@@ -1298,8 +1371,28 @@ impl App {
             return false;
         }
         let off = ((x - (rect[0] + rect[2] / 2.0)) / rect[2]) as f64 * OVERVIEW_S[self.k.overview_span];
-        p.seek_to(p.audible_pos() + off * p.track.sample_rate as f64);
+        self.drop_needle(off);
         true
+    }
+
+    /// Drop the needle `off` s of tape from where it is: in this track, or
+    /// past a splice, that track, loaded with the needle there.
+    fn drop_needle(&mut self, off: f64) {
+        let Some(p) = &self.player else { return };
+        let at = self.ov_tape.as_ref().and_then(|ov| {
+            let t = ov.now + off;
+            ov.tracks.iter().find_map(|&(i, s, l)| {
+                let (f, r) = l?;
+                (t >= s && t < s + f as f64 / r as f64).then_some((i, (t - s) * r as f64))
+            })
+        });
+        match at {
+            Some((i, f)) if i != self.tape_pos => {
+                self.needle_to = Some((i, f));
+                self.load(i);
+            }
+            _ => p.seek_to(p.audible_pos() + off * p.track.sample_rate as f64),
+        }
     }
 
     fn frames_per_px(&self, sample_rate: u32) -> f64 {
@@ -1423,35 +1516,16 @@ impl App {
         render::ScopeText { lanes, readout: parts.join("   ·   "), trig }
     }
 
-    /// `F`: pop out to a small borderless window in the screen's
-    /// bottom-right corner, kept above other windows; again to go back.
-    /// Start measuring the tape's loudness, if level matching wants it and
-    /// it isn't known or under way.
-    fn measure_level(&mut self) {
-        if !self.k.level_match || self.tape.is_empty() || self.tape_level.is_some() || self.tape_level_rx.is_some() {
-            return;
-        }
-        let paths: Vec<PathBuf> = self.tape.iter().map(|e| e.path.clone()).collect();
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            let t = Instant::now();
-            let r = measure_tape(paths);
-            eprintln!("tape loudness: {:.1} s, {:?}", t.elapsed().as_secs_f32(), r);
-            let _ = tx.send(r);
-        });
-        self.tape_level_rx = Some((self.tape_gen, rx));
-    }
-
-    /// Take in the tape's loudness when it's measured, and keep the
-    /// player's gain at the listening level (ramped: see gain_ramp).
+    /// Take in the tape's loudness once the survey has measured every
+    /// track, and keep the player's gain at the listening level (ramped:
+    /// see gain_ramp).
     fn apply_level(&mut self) {
-        if let Some((tag, rx)) = &self.tape_level_rx {
-            if let Ok(r) = rx.try_recv() {
-                if *tag == self.tape_gen {
-                    self.tape_level = Some(r);
-                    self.gain_ramp = LEVEL_ARRIVE_S;
-                }
-                self.tape_level_rx = None;
+        if self.tape_level.is_none() {
+            if let Some(g) = self.survey.as_ref().and_then(|s| s.gating()) {
+                let r = g.and_then(|t| meters::tape_loudness(&t));
+                eprintln!("tape loudness: {r:?}");
+                self.tape_level = Some(r);
+                self.gain_ramp = LEVEL_ARRIVE_S;
             }
         }
         let (g, _) = self.level();
@@ -1512,6 +1586,8 @@ impl App {
         }
     }
 
+    /// `F`: pop out to a small borderless window in the screen's
+    /// bottom-right corner, kept above other windows; again to go back.
     fn toggle_pop_out(&mut self) {
         let Some(w) = self.window.clone() else { return };
         if let Some((size, pos)) = self.popped.take() {
@@ -1736,6 +1812,12 @@ impl App {
             "dropmark" => self.dropped_at = Some(Instant::now()),
             // ...held at its first moment, for screenshots.
             "dropmark_hold" => self.drop_hold = true,
+            // DIRGE_KEYS "drop:S": a double-click S s of tape from the needle.
+            c if c.starts_with("drop:") => {
+                if let Ok(off) = c[5..].parse() {
+                    self.drop_needle(off);
+                }
+            }
             "pause" => {
                 if let Some(p) = &self.player {
                     p.toggle_pause();
@@ -1770,7 +1852,6 @@ impl App {
             "u" => {
                 self.k.level_match = !self.k.level_match;
                 self.gain_ramp = LEVEL_RAMP_S;
-                self.measure_level();
             }
             "U" => {
                 self.dim = !self.dim;
@@ -1999,6 +2080,10 @@ impl App {
     fn frame(&mut self) {
         // (Loading can run DIRGE_KEYS, which change the real settings.)
         self.poll_loading();
+        if self.keys_at.is_some_and(|t| Instant::now() >= t) {
+            self.keys_at = None;
+            self.run_pending_keys();
+        }
         self.apply_level();
         let view = self.k.view();
         let real = std::mem::replace(&mut self.k, view);
@@ -2043,6 +2128,7 @@ impl App {
         let t_analysis = Instant::now();
         let mut sg_pos: Option<(f64, f64)> = None;
         let mut ov_frac: Option<f32> = None;
+        let mut ov_splices: Vec<f32> = Vec::new();
         let mut ov_bands = false;
         let mut ov_n = 0;
         let mut metro_on = false;
@@ -2122,23 +2208,63 @@ impl App {
             // The overview's data: the envelope (dots), or the band split
             // (lanes), each as soon as its stage of the analysis is in.
             let mode = self.k.overview;
-            let ready = self.loudness.as_deref().filter(|f| mode == OverviewMode::Dots || (mode == OverviewMode::Bands && f.has_bands()));
+            let ready = self.loudness.clone().filter(|f| mode == OverviewMode::Dots || (mode == OverviewMode::Bands && f.has_bands()));
             if let Some(file) = ready {
-                // Columns anchored to track time; "now" sits mid-panel.
+                // Columns anchored to tape time (0 at the anchor track's
+                // start), so they run on across splices; "now" sits
+                // mid-panel.
                 let bands = mode == OverviewMode::Bands;
                 // Fewer, longer columns in a small window (same span).
                 let n = self.renderer.as_ref().map_or(if bands { render::BAND_COLS } else { render::OVERVIEW_COLS }, |r| r.overview_cols(bands));
-                // (Whole seconds, so column edges are exact; see column_blocks.)
+                // (Whole seconds, so column edges are exact; see tape_columns.)
                 let span_s = OVERVIEW_S[self.k.overview_span] as u32;
                 let dt = span_s as f64 / n as f64;
-                let t = real / fsr;
+                let cur = self.tape_pos;
+                let here = (track.frames() as u64, track.sample_rate);
+                let slots: Vec<survey::Slot> = match &self.survey {
+                    Some(sv) => (0..self.tape.len()).map(|i| sv.get(i)).collect(),
+                    None => Vec::new(),
+                };
+                let len = |i: usize| {
+                    if i == cur {
+                        return Some(here);
+                    }
+                    match slots.get(i) {
+                        Some(survey::Slot::Ready { frames, rate, .. }) => Some((*frames, *rate)),
+                        _ => None,
+                    }
+                };
+                let (anchor, start) = tape_anchor(cur, self.ov_anchor, &len);
+                self.ov_anchor = Some(anchor);
+                let t = start + real / fsr;
+                let reach = (n / 2 + 3) as f64 * dt;
+                let tracks = tape_around(cur, start, self.tape.len().max(1), &len, t - reach, t + reach);
+                let files: Vec<meters::Spliced> = tracks
+                    .iter()
+                    .filter_map(|&(i, s, l)| {
+                        let (_, rate) = l?;
+                        let file: &FileLoudness = if i == cur {
+                            &file
+                        } else {
+                            match slots.get(i) {
+                                Some(survey::Slot::Ready { loud, .. }) if !bands || loud.has_bands() => loud,
+                                _ => return None,
+                            }
+                        };
+                        Some(meters::Spliced { start: (s * rate as f64).round() as i64, rate, file })
+                    })
+                    .collect();
                 let k_now = (t / dt).floor();
                 let first = k_now - (n / 2) as f64 - 1.0;
-                if bands {
-                    file.band_envelope(track.sample_rate, span_s, n, first as i64, n + 3, &mut self.ov_cols);
-                } else {
-                    file.envelope(track.sample_rate, span_s, n, first as i64, n + 3, &mut self.ov_cols);
-                }
+                meters::tape_columns(&files, span_s, n, first as i64, n + 3, bands, &mut self.ov_cols);
+                // Splices (every track's start but the tape's first), in
+                // columns from the needle.
+                ov_splices = tracks
+                    .iter()
+                    .filter(|&&(i, s, _)| i > 0 && ((s - t) / dt).abs() < (n / 2 + 1) as f64)
+                    .map(|&(_, s, _)| ((s - t) / dt) as f32)
+                    .collect();
+                self.ov_tape = Some(OvTape { now: t, tracks });
                 ov_frac = Some((t / dt - k_now) as f32);
                 ov_bands = bands;
                 ov_n = n;
@@ -2335,7 +2461,7 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes != Lanes::LeftRight,
             theme: self.k.theme,
-            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm }),
+            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm, splices: &ov_splices }),
             metro: metro_on.then_some(&self.metro.cols[..]),
             // Not in compact mode: the strobe belongs to the full deck.
             strobe: (!self.k.compact)
@@ -2835,7 +2961,7 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tape_tests {
+mod tape_layout_tests {
     use super::tape_played;
 
     /// Whole tape by time: halfway through a 4-minute track after a 2-minute
@@ -2850,6 +2976,39 @@ mod tape_tests {
         assert_eq!(tape_played(&lens, 1, 999.0, 240.0), Some(1.0));
         assert_eq!(tape_played(&[Some(120.0), None], 0, 60.0, 120.0), None);
         assert_eq!(tape_played(&[], 0, 30.0, 120.0), Some(0.25));
+    }
+}
+
+#[cfg(test)]
+mod tape_tests {
+    use super::*;
+
+    /// 10 s, 20 s, unknown, 5 s (at 1 Hz "rates", for round numbers).
+    fn len(i: usize) -> Option<(u64, u32)> {
+        [Some((10, 1)), Some((20, 1)), None, Some((5, 1))][i]
+    }
+
+    #[test]
+    fn anchored_while_the_lengths_are_known() {
+        // From the anchor forward and back.
+        assert_eq!(tape_anchor(1, Some(0), &len), (0, 10.0));
+        assert_eq!(tape_anchor(0, Some(1), &len), (1, -10.0));
+        assert_eq!(tape_anchor(1, None, &len), (1, 0.0));
+        // Past an unknown length: the playing track becomes the anchor.
+        assert_eq!(tape_anchor(3, Some(0), &len), (3, 0.0));
+    }
+
+    #[test]
+    fn tracks_around_the_needle() {
+        // Track 1 (10-30 s on the tape): all of 0 behind, 2's start ahead
+        // (its length unknown, so nothing past it).
+        let t = tape_around(1, 10.0, 4, &len, -100.0, 100.0);
+        assert_eq!(t, vec![(0, 0.0, Some((10, 1))), (1, 10.0, Some((20, 1))), (2, 30.0, None)]);
+        // Only what reaches into the window.
+        let t = tape_around(1, 10.0, 4, &len, 12.0, 25.0);
+        assert_eq!(t, vec![(1, 10.0, Some((20, 1)))]);
+        let t = tape_around(1, 10.0, 4, &len, 9.0, 30.0);
+        assert_eq!(t, vec![(0, 0.0, Some((10, 1))), (1, 10.0, Some((20, 1))), (2, 30.0, None)]);
     }
 }
 

@@ -254,40 +254,6 @@ impl FileLoudness {
         Self { block_len, integrated, gate_blocks, lra, true_peak_db: db(true_peak), env_peak, env_ms, hist: None, bands: Vec::new() }
     }
 
-    /// Blocks [a, b) in overview column `k`, where columns of `span_s / per_span`
-    /// seconds tile the track from 0. Exact integer arithmetic: a column's
-    /// edges must not depend on where the strip has scrolled to, or float
-    /// rounding moves an edge across a block boundary from one frame to the
-    /// next and the column flickers (a loud neighbouring block in, then out).
-    fn column_blocks(&self, sample_rate: u32, span_s: u32, per_span: usize, k: i64, len: usize) -> Option<(usize, usize)> {
-        let edge = |k: i64| (k as i128 * span_s as i128 * sample_rate as i128).div_euclid(per_span as i128 * self.block_len as i128) as i64;
-        let (a, b) = (edge(k), edge(k + 1));
-        let b = b.max(a + 1);
-        let (a, b) = (a.max(0), b.min(len as i64));
-        (b > a).then_some((a as usize, b as usize))
-    }
-
-    /// Overview columns: `n` columns from column `first`, where `per_span`
-    /// columns cover `span_s` seconds (column 0 starts at the top of the
-    /// track). Each is (RMS, peak, stereo position, has audio): RMS from mean power
-    /// over both channels, peak as the max, position as (R - L) / (R + L)
-    /// power. Columns outside the file are empty.
-    pub fn envelope(&self, sample_rate: u32, span_s: u32, per_span: usize, first: i64, n: usize, out: &mut Vec<[f32; 4]>) {
-        out.clear();
-        for c in 0..n {
-            let Some((a, b)) = self.column_blocks(sample_rate, span_s, per_span, first + c as i64, self.env_peak.len()) else {
-                out.push([0.0; 4]);
-                continue;
-            };
-            let pk = self.env_peak[a..b].iter().copied().fold(0.0f32, f32::max);
-            let (ml, mr) = self.env_ms[a..b].iter().fold((0.0f64, 0.0f64), |(l, r), m| (l + m[0] as f64, r + m[1] as f64));
-            let k = (b - a) as f64;
-            let rms = ((ml + mr) / (2.0 * k)).sqrt() as f32;
-            let pan = if ml + mr > 1e-20 { ((mr - ml) / (mr + ml)) as f32 } else { 0.0 };
-            out.push([rms, pk, pan, 1.0]);
-        }
-    }
-
     /// Split the file into the three crossover bands (in padded chunks, so
     /// the zero-phase filters never hold the whole file) and store each
     /// band's mean square per block.
@@ -322,27 +288,6 @@ impl FileLoudness {
         self.bands = out;
     }
 
-    /// Band overview columns, laid out as in `envelope`. Each is
-    /// (low, mid, high, has audio), each band the loudest 10 ms RMS within
-    /// the column, mapped from BAND_FLOOR_DB..0 dBFS to 0..1.
-    pub fn band_envelope(&self, sample_rate: u32, span_s: u32, per_span: usize, first: i64, n: usize, out: &mut Vec<[f32; 4]>) {
-        out.clear();
-        let level = |ms: f32| ((10.0 * ms.max(1e-12).log10() - BAND_FLOOR_DB) / -BAND_FLOOR_DB).clamp(0.0, 1.0);
-        for c in 0..n {
-            let Some((a, b)) = self.column_blocks(sample_rate, span_s, per_span, first + c as i64, self.bands.len()) else {
-                out.push([0.0; 4]);
-                continue;
-            };
-            let mut m = [0f32; 3];
-            for v in &self.bands[a..b] {
-                for k in 0..3 {
-                    m[k] = m[k].max(v[k]);
-                }
-            }
-            out.push([level(m[0]), level(m[1]), level(m[2]), 1.0]);
-        }
-    }
-
     /// Every stage is in (the histograms come last).
     pub fn complete(&self) -> bool {
         self.hist.is_some()
@@ -350,6 +295,75 @@ impl FileLoudness {
 
     pub fn has_bands(&self) -> bool {
         !self.bands.is_empty()
+    }
+}
+
+/// One file's place on a tape, for the overview: where it starts, in its
+/// own sample frames from the tape's time origin (negative before it).
+pub struct Spliced<'a> {
+    pub start: i64,
+    pub rate: u32,
+    pub file: &'a FileLoudness,
+}
+
+/// Overview columns over a tape of spliced files: `n` columns from column
+/// `first`, where `per_span` columns cover `span_s` seconds and column 0
+/// starts at the tape's time origin. A column spanning a splice takes in
+/// both sides' blocks (that's what the tape holds there). Dots (`bands`
+/// false): (RMS, peak, stereo position, has audio); bands: (low, mid, high,
+/// has audio), a file without its band split counting as no audio.
+///
+/// Block edges in exact integer arithmetic: a column's edges must not
+/// depend on where the strip has scrolled to, or float rounding moves an
+/// edge across a block boundary from one frame to the next and the column
+/// flickers (a loud neighbouring block in, then out).
+pub fn tape_columns(files: &[Spliced], span_s: u32, per_span: usize, first: i64, n: usize, bands: bool, out: &mut Vec<[f32; 4]>) {
+    out.clear();
+    let level = |ms: f32| ((10.0 * ms.max(1e-12).log10() - BAND_FLOOR_DB) / -BAND_FLOOR_DB).clamp(0.0, 1.0);
+    // Blocks [a, b) of `f` in column k.
+    let blocks = |f: &Spliced, k: i64, len: usize| {
+        let bl = f.file.block_len as i128;
+        let edge = |k: i64| {
+            (k as i128 * span_s as i128 * f.rate as i128 - per_span as i128 * f.start as i128).div_euclid(per_span as i128 * bl) as i64
+        };
+        let (a, b) = (edge(k), edge(k + 1));
+        let b = b.max(a + 1);
+        let (a, b) = (a.max(0), b.min(len as i64));
+        (b > a).then_some((a as usize, b as usize))
+    };
+    for c in 0..n {
+        let k = first + c as i64;
+        let mut any = false;
+        let (mut pk, mut ml, mut mr, mut count) = (0.0f32, 0.0f64, 0.0f64, 0usize);
+        let mut m = [0f32; 3];
+        for f in files {
+            let len = if bands { f.file.bands.len() } else { f.file.env_peak.len() };
+            let Some((a, b)) = blocks(f, k, len) else { continue };
+            any = true;
+            if bands {
+                for v in &f.file.bands[a..b] {
+                    for j in 0..3 {
+                        m[j] = m[j].max(v[j]);
+                    }
+                }
+            } else {
+                pk = f.file.env_peak[a..b].iter().copied().fold(pk, f32::max);
+                for e in &f.file.env_ms[a..b] {
+                    ml += e[0] as f64;
+                    mr += e[1] as f64;
+                }
+                count += b - a;
+            }
+        }
+        if !any {
+            out.push([0.0; 4]);
+        } else if bands {
+            out.push([level(m[0]), level(m[1]), level(m[2]), 1.0]);
+        } else {
+            let rms = ((ml + mr) / (2.0 * count as f64)).sqrt() as f32;
+            let pan = if ml + mr > 1e-20 { ((mr - ml) / (mr + ml)) as f32 } else { 0.0 };
+            out.push([rms, pk, pan, 1.0]);
+        }
     }
 }
 
@@ -649,6 +663,54 @@ mod tests {
             samples.extend_from_slice(&[v, if stereo { v } else { 0.0 }]);
         }
         Track { name: "t".into(), sample_rate: sr, samples, info: Default::default() }
+    }
+
+    /// Two tracks spliced on a tape draw exactly the columns of one file
+    /// that is the two joined: the overview runs on across the splice. (A
+    /// first track of whole 10 ms blocks, so the joined file's blocks are
+    /// the two tracks' blocks.) And the columns don't depend on where the
+    /// strip has scrolled to.
+    #[test]
+    fn tape_columns_run_on_across_a_splice() {
+        let sr = 44100;
+        let a = tone(220.0, 0.5, sr, 7.37, true);
+        let a = Track { samples: a.samples[..(a.frames() / 441 * 441) * 2].to_vec(), ..a };
+        let b = tone(1000.0, 0.2, sr, 9.1, false);
+        let joined = Track { samples: [a.samples.clone(), b.samples.clone()].concat(), ..tone(1.0, 0.0, sr, 0.0, true) };
+        let (la, lb, lj) = (FileLoudness::analyze(&a), FileLoudness::analyze(&b), FileLoudness::analyze(&joined));
+        let start_b = a.frames() as i64;
+        let tape = [Spliced { start: 0, rate: sr, file: &la }, Spliced { start: start_b, rate: sr, file: &lb }];
+        let one = [Spliced { start: 0, rate: sr, file: &lj }];
+        let (mut t, mut j) = (Vec::new(), Vec::new());
+        // 30 s over 101 columns: 0.297 s each, so a column spans the splice.
+        tape_columns(&tape, 30, 101, -10, 80, false, &mut t);
+        tape_columns(&one, 30, 101, -10, 80, false, &mut j);
+        assert_eq!(t, j);
+        // Scrolled on by 7 columns: the same columns, moved.
+        let mut t2 = Vec::new();
+        tape_columns(&tape, 30, 101, -3, 73, false, &mut t2);
+        assert_eq!(t2[..], t[7..]);
+        // Before the tape starts and after it ends: empty.
+        assert_eq!(t[0], [0.0; 4]);
+        let mut end = Vec::new();
+        tape_columns(&tape, 30, 101, 60, 5, false, &mut end);
+        assert!(end.iter().all(|c| c[3] == 0.0));
+    }
+
+    /// Tracks at different rates splice in time, not frames: a 48 kHz
+    /// track after a 44.1 kHz one starts where the first ends.
+    #[test]
+    fn tape_columns_splice_mixed_rates() {
+        let a = tone(220.0, 0.5, 44100, 3.0, true);
+        let b = tone(220.0, 0.5, 48000, 3.0, true);
+        let (la, lb) = (FileLoudness::analyze(&a), FileLoudness::analyze(&b));
+        // b starts at 3.0 s, in its own frames.
+        let tape = [Spliced { start: 0, rate: 44100, file: &la }, Spliced { start: 144000, rate: 48000, file: &lb }];
+        let mut t = Vec::new();
+        // 1 s columns from 0: six of tone, then nothing.
+        tape_columns(&tape, 10, 10, 0, 8, false, &mut t);
+        assert!(t[..6].iter().all(|c| c[3] == 1.0 && (c[0] - 0.5 / 2f32.sqrt()).abs() < 0.01), "{t:?}");
+        assert!(t[6..].iter().all(|c| c[3] == 0.0));
     }
 
     #[test]
