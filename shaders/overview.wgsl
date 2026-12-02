@@ -23,6 +23,7 @@ struct OvU {
     s0: vec4<f32>, // splices between tracks, in columns from the needle (r.y of them)
     s1: vec4<f32>,
     e: vec4<f32>, // the tape's head (x, y: known) and tail (z, w: known), in columns from the needle
+    w: vec4<f32>, // the lamp test on a cold deck: x: seconds since it began; y: running
 };
 @group(0) @binding(0) var<uniform> u: OvU;
 // Columns from (current - visible/2 - 1): (RMS, peak, stereo position, has audio).
@@ -37,6 +38,52 @@ fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 
 fn cov(d: f32, hw: f32) -> f32 {
     return clamp(hw + 0.5 - abs(d), 0.0, 1.0);
+}
+
+// The lamp test, while the deck stands empty: one lamp at a time walks the
+// whole matrix, left to right along the top row, back right to left along
+// the next, and so on down; at the last lamp it turns and walks the same path
+// back up; then the display rests dark and goes again. The test a dot
+// display's driver runs to show every lamp works, and that the deck is on
+// and waiting for a tape.
+const WALK_ROW_S: f32 = 1.2;    // one row's walk, whatever its length
+const WALK_REST_S: f32 = 1.4;   // dark between passes, at the top
+const WALK_GLOW_S: f32 = 0.010; // a lamp's cooling once the scan moves on (to 1/e)
+const WALK_EYE_S: f32 = 0.0167; // the eye's integration: a fast lamp is seen as a streak
+const WALK_LEVEL: f32 = 0.8;
+
+// A lamp's light, summed from when it came on until `x` s later: on for `on`
+// s, then cooling.
+fn walk_light(x: f32, on: f32) -> f32 {
+    if (x <= 0.0) {
+        return 0.0;
+    }
+    if (x < on) {
+        return x;
+    }
+    return on + WALK_GLOW_S * (1.0 - exp(-(x - on) / WALK_GLOW_S));
+}
+
+// How lit a lamp looks `since` s after the scan reached it: its light over
+// the eye's last moment, against a lamp seen fully on.
+fn walk_seen(since: f32, on: f32) -> f32 {
+    if (since <= 0.0 || since > WALK_EYE_S + on + 8.0 * WALK_GLOW_S) {
+        return 0.0;
+    }
+    return (walk_light(since, on) - walk_light(since - WALK_EYE_S, on)) / walk_light(WALK_EYE_S, on);
+}
+
+// The lamp at (`col`, `row`) of `cols` x `rows`: reached once on the way
+// down and once on the way back up (at the bottom the two visits meet, and
+// the last lamp holds on through the turn).
+fn walk(col: i32, row: i32, cols: i32, rows: i32) -> f32 {
+    let on = WALK_ROW_S / f32(cols);
+    let sweep = WALK_ROW_S * f32(rows);
+    let t = u.w.x % (2.0 * sweep + WALK_REST_S);
+    let k = f32(row * cols + select(cols - 1 - col, col, row % 2 == 0));
+    let down = walk_seen(t - k * on, on);
+    let up = walk_seen(t - sweep - (f32(rows * cols) - 1.0 - k) * on, on);
+    return WALK_LEVEL * min(down + up, 1.0);
 }
 
 // Splices between the tape's tracks: a hairline each, full height, a
@@ -312,6 +359,18 @@ fn fs(@builtin(position) fp: vec4<f32>) -> Out {
             col = stroke(col, c * 0.07, theme.grid.rgb);
             drawn = true;
         }
+        if (u.w.y > 0.5) {
+            // (The whole columns that fit, centered: the ones drawn.)
+            let m = i32(floor(r.z * 0.5 / pitch));
+            let ci = i32(rel) + m;
+            if (ci >= 0 && ci < 2 * m && abs(j) <= half) {
+                let lit = walk(ci, j + half, 2 * m, 2 * half + 1);
+                if (lit > 0.0) {
+                    col = stroke(col, c * lit, theme.trace.rgb);
+                    drawn = true;
+                }
+            }
+        }
         let i = i32(rel) + n / 2 + 1;
         if (i >= 0 && i < n + 3) {
             let v = cols[i];
@@ -349,8 +408,8 @@ fn fs(@builtin(position) fp: vec4<f32>) -> Out {
         col = stroke(col, mk, theme.grid.rgb);
         drawn = true;
     }
-    // Playhead.
-    let ph = cov(px.x - xc, u.q.x * 0.5) * 0.45;
+    // Playhead (none on an empty deck: there's no tape to be at).
+    let ph = cov(px.x - xc, u.q.x * 0.5) * 0.45 * select(1.0, 0.0, u.w.y > 0.5);
     if (ph > 0.0) {
         col = stroke(col, ph, theme.grid.rgb);
         drawn = true;

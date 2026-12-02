@@ -900,6 +900,9 @@ const START_SIZE: (f64, f64) = (1600.0, 900.0);
 /// How far the record moves per (logical) px of hand movement, whatever the
 /// overview's span: 100 px is 0.6 s, about how far a hand moves vinyl.
 const SCRATCH_S_PER_PX: f64 = 0.006;
+/// The lamp test waits this long after the deck stands empty (s): the
+/// display powering up first.
+const LAMP_TEST_AFTER_S: f32 = 0.5;
 /// Two presses on the overview this close in time and space (logical px)
 /// are a double-click: drop the needle where the second one landed.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -1030,6 +1033,9 @@ struct App {
     /// The overview's warm-up: when its data arrived after it stood cold
     /// (None: not warming), and whether it stood cold last frame.
     ov_warm: Option<Instant>,
+    /// The overview's lamp test: when it begins (None: a tape's in the deck
+    /// or on its way).
+    lamp_test: Option<Instant>,
     ov_was_cold: bool,
     /// In compact mode (`C`): the window's size before, and whether it was
     /// maximized, to go back to.
@@ -1143,6 +1149,7 @@ impl App {
             popped: None,
             big: None,
             ov_warm: None,
+            lamp_test: None,
             ov_was_cold: true,
             dim: false,
             mono: false,
@@ -2820,6 +2827,17 @@ impl App {
         self.drag_glow += (self.drag_over as u32 as f32 - self.drag_glow) * (1.0 - (-dt / tau).exp());
         let x = self.ov_warm.map_or(1.0, |t| (now.duration_since(t).as_secs_f32() / OV_WARM_S).min(1.0));
         let ov_warm = x * x * (3.0 - 2.0 * x);
+        // An empty deck (nothing in it, nothing on its way) runs the dot
+        // matrix's lamp test, a moment after it stands empty: on and
+        // waiting for a tape. A tape played out stays in, and dark.
+        if self.player.is_some() || self.loading.is_some() {
+            self.lamp_test = None;
+        } else if self.lamp_test.is_none() {
+            self.lamp_test = Some(now + Duration::from_secs_f32(LAMP_TEST_AFTER_S));
+        }
+        let lamp_test = self.lamp_test.filter(|_| !ov_bands).map(|t| {
+            if now >= t { now.duration_since(t).as_secs_f32() } else { -t.duration_since(now).as_secs_f32() }
+        });
         for (c, (cur, pk)) in
             self.spec_cols.iter_mut().zip(self.spectrum.current.iter().zip(&self.spectrum.peak))
         {
@@ -2931,7 +2949,7 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes != Lanes::LeftRight,
             theme: self.k.theme,
-            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
+            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm, lamp_test, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
             metro: metro_on.then_some(&self.metro.cols[..]),
             // Not in compact mode: the strobe belongs to the full deck.
             strobe: (!self.k.compact)

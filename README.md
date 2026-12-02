@@ -248,7 +248,15 @@ With nothing loaded, the card reads **NO TAPE** and what it takes (drop
 audio, a folder or a playlist); while a drop is being read it reads
 **LOADING**. The instruments stay on, idle, like a deck waiting for a
 cassette: the bars stand dark and the overview shows its unlit dots, cold
-hardware until a signal brings them up. When a tape goes in it plays at
+hardware until a signal brings them up. Meanwhile the dot matrix runs its
+lamp test, the check a display's driver makes that every lamp works: one
+lamp at a time walks the whole grid, along the top row and back along the
+next (1.2 s a row, however wide), each lamp cooling for an instant as the
+scan moves on, so the eye sees a quick spark with a short tail. At the last
+lamp it turns and walks the same path back up; then the display rests dark
+for a moment and goes again. No needle is drawn: there's
+no tape to be at. It stops the moment a tape is on its way, and runs only
+on an empty deck: a tape played out stays in, dark. When a tape goes in it plays at
 once, and the overview comes up as soon as its envelope is measured (about
 half a second; the band lanes wait for the band split), warming up over a
 third of a second rather than popping in.
