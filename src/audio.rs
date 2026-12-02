@@ -422,6 +422,12 @@ struct Shared {
     /// Track to continue into, sample-for-sample, when the current one ends
     /// (same sample rate only).
     next: Mutex<Option<Arc<Track>>>,
+    /// Track to continue back into, sample-for-sample from its end, when
+    /// the record runs backwards past the current one's start (same rate).
+    prev: Mutex<Option<Arc<Track>>>,
+    /// Which way the callback last carried on into a queued track (true:
+    /// back into `prev`), for reading positions across the handover.
+    went_back: AtomicBool,
     /// A needle drop onto another track at the stream's rate: (track,
     /// frame), taken up at the start of the next buffer.
     drop: Mutex<Option<(Arc<Track>, f64)>>,
@@ -457,6 +463,8 @@ impl Shared {
                 generation: 0,
             }),
             next: Mutex::new(None),
+            prev: Mutex::new(None),
+            went_back: AtomicBool::new(false),
             drop: Mutex::new(None),
             current: Mutex::new((0, track)),
             grab: AtomicBool::new(false),
@@ -561,6 +569,8 @@ pub enum Advance {
     None,
     /// Into the queued track, gaplessly.
     Gapless,
+    /// Back into the queued previous track (from its end), gaplessly.
+    GaplessBack,
     /// Onto a needle drop's track.
     Dropped,
 }
@@ -630,6 +640,16 @@ impl Player {
         true
     }
 
+    /// Continue back into `prev` (from its end) without a gap when the
+    /// record runs backwards past the current track's start, or clear it
+    /// (None). Same sample rate only; returns whether it's queued.
+    pub fn queue_prev(&self, prev: Option<Arc<Track>>) -> bool {
+        let prev = prev.filter(|p| p.sample_rate == self.track.sample_rate);
+        let queued = prev.is_some();
+        *self.shared.prev.lock().unwrap() = prev;
+        queued
+    }
+
     /// Drop the needle on `track` at `from` (frames) without stopping the
     /// stream: the callback swaps the record at its next buffer, so there's
     /// no gap, only the cut. Only for a track at the stream's rate (returns
@@ -640,6 +660,7 @@ impl Player {
             return false;
         }
         *self.shared.next.lock().unwrap() = None;
+        *self.shared.prev.lock().unwrap() = None;
         self.drop_from = self.audible_pos();
         *self.shared.drop.lock().unwrap() = Some((track, from));
         self.dropping = true;
@@ -656,12 +677,20 @@ impl Player {
         }
         let (generation, track) = self.shared.current.lock().unwrap().clone();
         let heard = snap.pos + (self.elapsed(&snap) - snap.latency) * track.sample_rate as f64 * snap.speed;
-        if generation != snap.generation || (heard < 0.0 && !self.dropping) {
+        // (Until the new track's first sample, or last one going back,
+        // reaches the speakers, it's still the old one's.)
+        if generation != snap.generation || (!self.dropping && (heard < 0.0 || heard > track.frames() as f64)) {
             return Advance::None;
         }
         self.track = track;
         self.generation = generation;
-        if std::mem::take(&mut self.dropping) { Advance::Dropped } else { Advance::Gapless }
+        if std::mem::take(&mut self.dropping) {
+            Advance::Dropped
+        } else if self.shared.went_back.load(Ordering::Relaxed) {
+            Advance::GaplessBack
+        } else {
+            Advance::Gapless
+        }
     }
 
 
@@ -783,8 +812,13 @@ impl Player {
         let mut p = snap.pos + (self.elapsed(&snap) - snap.latency) * sr * snap.speed;
         if snap.generation != self.generation {
             // The callback has moved on to the queued track, but its first
-            // samples haven't reached the speakers yet: still the old tail.
-            p += self.track.frames() as f64;
+            // samples haven't reached the speakers yet: still the old tail
+            // (going back, the old head: before this track's start).
+            if self.shared.went_back.load(Ordering::Relaxed) {
+                p -= self.shared.current.lock().unwrap().1.frames() as f64;
+            } else {
+                p += self.track.frames() as f64;
+            }
         }
         p.clamp(0.0, self.track.frames() as f64)
     }
@@ -894,6 +928,27 @@ impl Deck {
             gain_target: f64::from_bits(shared.gain.load(Ordering::Relaxed)),
             gain_step: 0.0,
         }
+    }
+
+    /// Past this track's end (or, `back`, before its start): carry straight
+    /// on into the track queued that way, the position running on across
+    /// the join, sample for sample. The queue the other way is cleared (it
+    /// followed the old track). False if nothing's queued.
+    fn carry(&mut self, shared: &Shared, back: bool) -> bool {
+        let (this, other) = if back { (&shared.prev, &shared.next) } else { (&shared.next, &shared.prev) };
+        let Some(t) = this.try_lock().ok().and_then(|mut q| q.take()) else { return false };
+        if back {
+            self.pos += t.frames() as f64;
+        } else {
+            self.pos -= self.total;
+        }
+        self.track = t;
+        self.total = self.track.frames() as f64;
+        self.generation += 1;
+        *other.lock().unwrap() = None;
+        shared.went_back.store(back, Ordering::Relaxed);
+        *shared.current.lock().unwrap() = (self.generation, self.track.clone());
+        true
     }
 
     /// Fill one output buffer (interleaved, `channels` per frame). `now` is
@@ -1040,20 +1095,16 @@ impl Deck {
                 let g = ((speed.abs() / QUIET_SPEED).min(1.0) * self.heads) as f32;
                 self.pos += step * speed;
                 if self.winding {
+                    // On into the queued track either way at speed,
+                    // gaplessly; with nothing queued, the track's edge.
                     if self.pos < 0.0 {
-                        self.pos = 0.0;
-                        self.edge = -1;
-                        self.speed = 0.0;
+                        if !self.carry(shared, true) {
+                            self.pos = 0.0;
+                            self.edge = -1;
+                            self.speed = 0.0;
+                        }
                     } else if self.pos >= self.total {
-                        // On into the queued track at speed, gaplessly; with
-                        // nothing queued, the end of the track.
-                        if let Some(n) = shared.next.try_lock().ok().and_then(|mut n| n.take()) {
-                            self.pos -= self.total;
-                            self.track = n;
-                            self.total = self.track.frames() as f64;
-                            self.generation += 1;
-                            *shared.current.lock().unwrap() = (self.generation, self.track.clone());
-                        } else {
+                        if !self.carry(shared, false) {
                             self.pos = self.total;
                             self.edge = 1;
                             self.speed = 0.0;
@@ -1072,22 +1123,20 @@ impl Deck {
                     }
                     self.pos = held;
                 } else if self.pos < 0.0 {
-                    // Reverse: the record stops at the start; with a track
-                    // before it, it waits there for that one (the edge).
-                    self.pos = 0.0;
-                    self.speed = 0.0;
-                    if shared.more_behind.load(Ordering::Relaxed) {
-                        self.edge = -1;
+                    // Reverse: back into the queued previous track,
+                    // gaplessly. Otherwise the record stops at the start;
+                    // with a track before it, it waits there for that one
+                    // (the edge).
+                    if !self.carry(shared, true) {
+                        self.pos = 0.0;
+                        self.speed = 0.0;
+                        if shared.more_behind.load(Ordering::Relaxed) {
+                            self.edge = -1;
+                        }
                     }
                 } else if self.pos >= self.total {
                     // Gapless: carry straight on into the queued track.
-                    if let Some(n) = shared.next.try_lock().ok().and_then(|mut n| n.take()) {
-                        self.pos -= self.total;
-                        self.track = n;
-                        self.total = self.track.frames() as f64;
-                        self.generation += 1;
-                        *shared.current.lock().unwrap() = (self.generation, self.track.clone());
-                    } else {
+                    if !self.carry(shared, false) {
                         self.speed = 0.0;
                     }
                 }
@@ -1371,6 +1420,52 @@ mod tests {
         run(&mut d, &sh, (0.6 * SR) as usize);
         assert_eq!(sh.edge.load(Ordering::Relaxed), 0);
         assert!(!sh.playing.load(Ordering::Relaxed));
+    }
+
+    /// Backwards past a track's start with the track before queued: the
+    /// record runs on into its end sample for sample, no gap, no edge; the
+    /// track that was queued ahead is let go (it followed the old one).
+    #[test]
+    fn reverse_runs_back_gaplessly() {
+        let a = track(|i| ((i % 101) as f32 / 101.0) - 0.5, 0.5);
+        let b = track(|i| ((i % 89) as f32 / 89.0) - 0.4, 1.0);
+        let c = track(|i| ((i % 73) as f32 / 73.0) - 0.3, 1.0);
+        let (mut d, sh) = deck(&b, -1.0);
+        sh.more_behind.store(true, Ordering::Relaxed);
+        sh.seek.store(4000f64.to_bits(), Ordering::Relaxed);
+        *sh.prev.lock().unwrap() = Some(a.clone());
+        *sh.next.lock().unwrap() = Some(c.clone());
+        let (out, speeds) = run(&mut d, &sh, 8192);
+        assert!(speeds.iter().all(|&v| v == -1.0));
+        let ta = a.frames() as i64;
+        for (k, v) in out.iter().enumerate() {
+            let k = k as i64;
+            let want = if k <= 4000 { b.frame(4000 - k).0 } else { a.frame(ta - (k - 4000)).0 };
+            assert_eq!(*v, want, "frame {k}");
+        }
+        assert_eq!(sh.current.lock().unwrap().0, 1);
+        assert!(sh.went_back.load(Ordering::Relaxed));
+        assert!(sh.next.lock().unwrap().is_none());
+        assert_eq!(sh.edge.load(Ordering::Relaxed), 0);
+        assert!(sh.playing.load(Ordering::Relaxed));
+    }
+
+    /// Winding back: the same, at speed.
+    #[test]
+    fn wind_runs_back_gaplessly() {
+        let a = track(|i| ((i % 101) as f32 / 101.0) - 0.5, 20.0);
+        let b = track(|i| ((i % 89) as f32 / 89.0) - 0.4, 1.0);
+        let (mut d, sh) = deck(&b, 1.0);
+        sh.seek.store(20000f64.to_bits(), Ordering::Relaxed);
+        *sh.prev.lock().unwrap() = Some(a.clone());
+        sh.wind.store((-CUE_SPEED).to_bits(), Ordering::Relaxed);
+        let (_, speeds) = run(&mut d, &sh, (1.0 * SR) as usize);
+        assert_eq!(sh.current.lock().unwrap().0, 1);
+        assert_eq!(sh.edge.load(Ordering::Relaxed), 0);
+        // Never held at the join: once going back, the speed ran on
+        // through it.
+        let going = speeds.iter().position(|&v| v < -0.5).unwrap();
+        assert!(speeds[going..].iter().all(|&v| v < -0.5));
     }
 
     /// Experiment: bars and momentary loudness through a direction flip and

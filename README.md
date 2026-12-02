@@ -121,8 +121,9 @@ by a hairline, a shade fainter than the playhead: honest about where one
 file ends and the next begins. The hand on the record stops there, as at a
 record's edge, and a double-click past it drops the needle on that track,
 at that moment. Going back over a splice to hear a transition again is
-instant: the track last left is kept decoded with its analysis (one more
-decoded track in memory, about 100 MB for five minutes at 44.1 kHz), and
+instant: the track last left is kept decoded with its analysis, as are the
+tracks either side of the needle (up to four decoded tracks in memory, about
+100 MB each for five minutes at 44.1 kHz), and
 when the tracks share a sample rate the record changes under the needle
 inside the running stream, at the next audio buffer, with no gap in the
 output: only the cut. The arrow keys jog along the tape the same way (5 s,
@@ -155,10 +156,11 @@ heads), the overview streaming past, climbing to 60x. Let go and the
 heads come straight down (a 15 ms fade, never a click) and it plays from
 there. Shift can come and go mid-wind: the heads lift and land under it.
 
-The wind runs on across splices: forward gaplessly into the next track
-(decoded ahead as soon as the wind starts), back by dropping the needle
-at the end of the one before (also decoded ahead, so it's only the cut:
-about 30 ms of silence at speed, with the wind's speed held). At the
+The wind runs on across splices, either way, gaplessly: the tracks either
+side are decoded and queued (as soon as the wind starts), and the audio
+callback carries straight on into the next one's head or the last one's
+tail, sample for sample, at speed. (Across a change of sample rate it
+waits at the splice, the wind's speed held, while the stream reopens.) At the
 tape's head and tail it stops at the double bars. Play / pause is left
 as it was: winding a stopped tape spools it and leaves it stopped.
 
@@ -430,7 +432,8 @@ Drop several files (or a folder) and they load like a tape: track 1 starts,
 and nothing about the rest is listed (the overview shows the tape running on
 past the splices: see One tape, no cuts). Tracks play through in order and join
 without a gap when they share a sample rate (the next track is decoded ahead
-and the audio callback carries straight on into it, sample for sample). The
+and the audio callback carries straight on into it, sample for sample);
+played in reverse, the same back into the track before, from its end. The
 tape stops at the end of the last track. Dropping again loads a new tape; a
 single file is a tape of one.
 

@@ -908,6 +908,10 @@ struct App {
     drop_at: Instant,
     /// The next track on the tape, decoded ahead for a gapless handoff.
     next: Option<Prep>,
+    /// The track before, decoded too and queued the other way, so a record
+    /// running backwards (played in reverse, or wound back) carries on into
+    /// its end without a gap.
+    behind: Option<Prep>,
     /// The track last left, kept decoded with its analysis, so dropping
     /// the needle back across a splice (to hear a transition again) is
     /// instant; and the playing track's audio, to keep it so when it's left.
@@ -1078,6 +1082,7 @@ impl App {
             drop_at: Instant::now(),
             next: None,
             prev: None,
+            behind: None,
             cur_track: None,
             dropping: None,
             space_at: None,
@@ -1209,6 +1214,9 @@ impl App {
         } else if let Some(p) = self.prev.take_if(|p| p.index == index) {
             eprintln!("loading {} (kept)", p.name);
             self.loading = Some(p);
+        } else if let Some(b) = self.behind.take_if(|b| b.index == index) {
+            eprintln!("loading {} (decoded behind)", b.name);
+            self.loading = Some(b);
         } else if let Some(e) = self.tape.get(index) {
             eprintln!("loading {}", e.path.display());
             self.loading = Some(Prep::spawn(index, &e.path, self.k.crossover()));
@@ -1274,6 +1282,7 @@ impl App {
                     self.mark = None;
                     // The tracks kept or decoded ahead were the old tape's.
                     self.prev = None;
+                    self.behind = None;
                     self.cur_track = None;
                     self.next = None;
                     self.cue = None;
@@ -1295,22 +1304,34 @@ impl App {
             return;
         }
 
-        // Decode the next track once the current one's analysis is done
-        // (or take it from where it was kept, if it's the one last left).
-        // (Winding, at once: the tape may reach it before the analysis is
-        // done; winding back, the track behind is made ready the same way,
-        // in place of the one kept.)
+        // Decode the tracks either side once the current one's analysis is
+        // done (or take one from where it was kept, if it's the one last
+        // left), and queue them both ways for gapless handoffs. (Winding,
+        // or played backwards, at once: the tape may get there before the
+        // analysis is done.)
         let winding = self.hold.is_some_and(|_| self.winding.is_some());
-        let backwards = self.player.as_ref().is_some_and(|p| p.is_playing() && p.speed() < 0.0);
-        if (winding && self.hold.is_some_and(|(d, _)| d < 0.0)) || (backwards && !winding) {
-            if let Some(behind) = self.tape_pos.checked_sub(1) {
-                if self.prev.as_ref().is_none_or(|p| p.index != behind) {
-                    self.prev = Some(Prep::spawn(behind, &self.tape[behind].path, self.k.crossover()));
-                }
+        let backwards = self.player.as_ref().is_some_and(|p| p.speed() < 0.0);
+        let settled = self.loudness.as_ref().is_some_and(|l| l.complete());
+        let want_behind = self.tape_pos.checked_sub(1);
+        if self.behind.as_ref().is_some_and(|b| Some(b.index) != want_behind) {
+            self.behind = None;
+        }
+        if let (Some(i), None) = (want_behind, &self.behind) {
+            if winding || backwards || settled {
+                self.behind = Some(match self.prev.take_if(|p| p.index == i) {
+                    Some(p) => p,
+                    None => Prep::spawn(i, &self.tape[i].path, self.k.crossover()),
+                });
+            }
+        }
+        if let (Some(b), Some(p)) = (&mut self.behind, &self.player) {
+            b.poll();
+            if let (Some(t), None) = (&b.track, b.queued) {
+                b.queued = Some(p.queue_prev(Some(t.clone())));
             }
         }
         let want = self.tape_pos + 1;
-        if want < self.tape.len() && self.next.is_none() && (winding || self.loudness.as_ref().is_some_and(|l| l.complete())) {
+        if want < self.tape.len() && self.next.is_none() && (winding || settled) {
             self.next = Some(match self.prev.take_if(|p| p.index == want) {
                 Some(p) => p,
                 None => Prep::spawn(want, &self.tape[want].path, self.k.crossover()),
@@ -1328,6 +1349,14 @@ impl App {
             if let Some(n) = self.next.take() {
                 eprintln!("{}: continuing (gapless)", n.name);
                 self.adopt(n);
+            }
+        } else if advance == Advance::GaplessBack {
+            // Backwards, gaplessly, into the track before (the next one,
+            // two ahead now, is let go; the one just left becomes next).
+            if let Some(b) = self.behind.take() {
+                eprintln!("{}: continuing back (gapless)", b.name);
+                self.next = None;
+                self.adopt(b);
             }
         } else if self.player.as_ref().is_some_and(|p| p.finished()) && want < self.tape.len() {
             // End of a track that couldn't be joined (different sample rate,
@@ -1431,8 +1460,12 @@ impl App {
             }
         }
         self.player = None; // stop the old stream before opening a new one
-        // A queued track belonged to the old stream; decode ahead again.
+        // A queued track belonged to the old stream; decode ahead again
+        // (and queue the one behind again, in the new stream).
         self.next = None;
+        if let Some(b) = &mut self.behind {
+            b.queued = None;
+        }
         match Player::new(track, self.varispeed(), 10f64.powf(self.gain_db / 20.0), from, playing) {
             Ok(p) => {
                 self.player = Some(p);
