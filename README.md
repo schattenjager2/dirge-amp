@@ -75,7 +75,7 @@ noise, flicker, chromatic aberration).
 | --- | --- | --- |
 | Ice | modern lab analyzer | cool, neutral; hot traces go white |
 | P31 | green phosphor of classic analog scopes | stays green when hot; green is where the eye resolves most detail in dim light; a monochrome display, so album art shows as its brightness in the phosphor's light, as on a green-screen monitor |
-| P7 | two-layer radar phosphor | fast blue-white flash plus slow yellow-green afterglow (4x the persistence time): hue shows the signal's age |
+| P7 | two-layer radar phosphor | fast blue-white flash plus slow yellow-green afterglow (4x the persistence time): hue shows the signal's age; a monochrome display, so album art shows as its brightness in the flash's light, and when the cover changes the old one lingers as a yellow-green ghost, fading to a tenth in 1.5 s (P7 drew radar and vector graphics, so a cover on one is a what-if, worked from its physics) |
 | Stereo Pair | channel color coding, RCA convention | right red, left blue; goniometer beam hue follows stereo position; mid/side lanes: mid neutral, side between |
 | Sodium | amber gas discharge | narrow-band amber that deepens rather than whitening |
 | Plotter | pen plotter on slate-grey chart paper (the light theme, kept well below white to avoid glare) | ink absorbs light (Beer-Lambert): slow pen movement pools darker, crossings darken; peak hold in red pen |

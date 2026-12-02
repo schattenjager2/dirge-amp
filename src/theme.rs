@@ -238,9 +238,10 @@ impl Theme {
     }
 
     /// A monochrome display: the album art shows as its brightness in the
-    /// phosphor's own light, as a green-screen monitor showed any picture.
+    /// phosphor's own light, as a green-screen monitor showed any picture
+    /// (P7 with its afterglow: a replaced cover lingers as a ghost).
     pub fn mono_art(self) -> bool {
-        self == Theme::P31
+        matches!(self, Theme::P31 | Theme::P7)
     }
 
     /// 1-bit: pixels set fully on or off at presentation (see Bitmap).

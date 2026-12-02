@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use winit::window::Window;
 
@@ -104,6 +104,23 @@ const SMOOTH_MASK: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
 /// What a pipeline does with the canvas's smooth mask: draws elsewhere (not a
 /// canvas pipeline), leaves it alone, or marks what it draws (text, dots).
+/// A two-layer phosphor's slow layer on the album art (P7): the time it
+/// takes to fall to a tenth. P7's yellow-green phosphorescence is rated
+/// long persistence (over a second); the scope's own persistence setting is
+/// a display choice for the traces, far too brief for a picture's ghost.
+const ART_AFTERGLOW_TENTH_S: f32 = 1.5;
+
+/// How much of the slow layer's steady glow is left `t` s after its picture
+/// went (exponential, through a tenth at ART_AFTERGLOW_TENTH_S).
+fn afterglow_left(t: f32) -> f32 {
+    (-t * std::f32::consts::LN_10 / ART_AFTERGLOW_TENTH_S).exp()
+}
+
+/// How much of it has built up `t` s after its picture went up.
+fn afterglow_charge(t: f32) -> f32 {
+    1.0 - afterglow_left(t)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mask {
     Off,
@@ -457,8 +474,21 @@ pub struct Renderer {
     /// uniform, what it was drawn for, and the caption text layer.
     art_layout: wgpu::PipelineLayout,
     art_ubuf: wgpu::Buffer,
-    art_tex: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    art_bgl: wgpu::BindGroupLayout,
+    /// The picture shown: its texture, view, and place on the canvas.
+    art_cur: Option<(wgpu::Texture, wgpu::TextureView, [f32; 4])>,
+    /// The picture it replaced, glowing on in a phosphor's afterglow.
+    art_ghost: Option<(wgpu::Texture, wgpu::TextureView, [f32; 4])>,
+    /// Bind group over both (a blank texture standing in for no ghost).
+    art_bg: Option<wgpu::BindGroup>,
+    blank_view: wgpu::TextureView,
     art_key: (usize, u32, u32),
+    /// When the picture went up, when it was last drawn, and when the ghost
+    /// was left (with its afterglow's level then).
+    art_shown_at: Instant,
+    art_seen_at: Instant,
+    ghost_at: Instant,
+    ghost_l0: f32,
     art_text: Option<(wgpu::Texture, wgpu::BindGroup)>,
     art_text_ubuf: wgpu::Buffer,
     art_text_key: String,
@@ -645,7 +675,7 @@ impl Renderer {
         let bars_ubuf = buf("bars u", 64, uni);
         let bars_sbuf = buf("bars data", 64 * 16, wgpu::BufferUsages::STORAGE);
         let hist_ubuf = buf("hist u", 64, uni);
-        let art_ubuf = buf("art u", 48, uni);
+        let art_ubuf = buf("art u", 80, uni);
         let art_text_ubuf = buf("art caption u", 48, uni);
         let hist_sbuf = buf("hist data", (crate::hist::ROWS * 8) as u64, wgpu::BufferUsages::STORAGE);
         let ov_sbuf = buf("overview data", ((OVERVIEW_COLS.max(BAND_COLS) + 3) * 16) as u64, wgpu::BufferUsages::STORAGE);
@@ -775,7 +805,27 @@ impl Renderer {
         // uniforms differ in size.
         let bars_layout = pl(&[&spec_bgl, &theme_bgl, &label_bgl]);
         let hist_layout = pl(&[&spec_bgl, &theme_bgl, &label_bgl]);
-        let art_layout = pl(&[&tex_bgl, &theme_bgl]);
+        let art_bgl = bgl("art", &[uniform_entry(0, S::FRAGMENT), tex_entry(1), samp_entry(2), tex_entry(3)]);
+        let art_layout = pl(&[&art_bgl, &theme_bgl]);
+        let blank_view = {
+            let t = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("blank"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                t.as_image_copy(),
+                &[0u8; 4],
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: None },
+                wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            );
+            t.create_view(&Default::default())
+        };
         let meters_layout = pl(&[&tex_bgl, &theme_bgl]);
         let card_layout = pl(&[&tex_bgl, &theme_bgl]);
         let present_layout = pl(&[&present_bgl]);
@@ -841,8 +891,16 @@ impl Renderer {
             hist_labels_key: String::new(),
             art_layout,
             art_ubuf,
-            art_tex: None,
+            art_bgl,
+            art_cur: None,
+            art_ghost: None,
+            art_bg: None,
+            blank_view,
             art_key: (0, 0, 0),
+            art_shown_at: Instant::now(),
+            art_seen_at: Instant::now(),
+            ghost_at: Instant::now(),
+            ghost_l0: 0.0,
             art_text: None,
             art_text_ubuf,
             art_text_key: String::new(),
@@ -1267,7 +1325,32 @@ impl Renderer {
             None => ([0.0; 4], (1, 1), false),
         };
         let key = (a.art.map_or(0, |r| r as *const _ as usize), tex_size.0, tex_size.1);
-        if key != self.art_key || self.art_tex.is_none() {
+        let now = Instant::now();
+        // Away (the pane hidden) for a moment: the tube wasn't drawing it,
+        // so whatever shows now starts fresh, with no ghost.
+        let fresh = now.duration_since(self.art_seen_at).as_secs_f32() > 0.25;
+        self.art_seen_at = now;
+        if fresh {
+            self.art_shown_at = now;
+            self.art_ghost = None;
+        }
+        if key != self.art_key || self.art_cur.is_none() {
+            let resized = key.0 == self.art_key.0;
+            let prev = self.art_cur.take();
+            if resized {
+                // The same picture at a new size: no change on the tube.
+                self.art_ghost = None;
+            } else {
+                // A picture replaced (not the blank while the next one
+                // loads): it glows on, from the level its afterglow had
+                // built up to.
+                if let (Some(prev), false, true) = (prev, fresh, self.art_key.0 != 0) {
+                    self.ghost_l0 = afterglow_charge(now.duration_since(self.art_shown_at).as_secs_f32());
+                    self.ghost_at = now;
+                    self.art_ghost = Some(prev);
+                }
+                self.art_shown_at = now;
+            }
             self.art_key = key;
             let pixels = a.art.map_or_else(|| vec![0u8; 4], |art| art.render(tex_size.0, tex_size.1, enlarge));
             let size = wgpu::Extent3d { width: tex_size.0, height: tex_size.1, depth_or_array_layers: 1 };
@@ -1289,20 +1372,41 @@ impl Renderer {
                 size,
             );
             let view = tex.create_view(&Default::default());
+            self.art_cur = Some((tex, view, img));
+            self.art_bg = None;
+        }
+        // The afterglow: building under the picture shown, dying on the one
+        // it replaced (gone once too faint to see).
+        let charge = afterglow_charge(now.duration_since(self.art_shown_at).as_secs_f32());
+        let ghost = self.ghost_l0 * afterglow_left(now.duration_since(self.ghost_at).as_secs_f32());
+        if self.art_ghost.is_some() && ghost < 0.002 {
+            self.art_ghost = None;
+            self.art_bg = None;
+        }
+        if self.art_bg.is_none() {
+            let cur = self.art_cur.as_ref().map_or(&self.blank_view, |c| &c.1);
+            let gv = self.art_ghost.as_ref().map_or(&self.blank_view, |g| &g.1);
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("art"),
-                layout: &self.tex_bgl,
+                layout: &self.art_bgl,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.art_ubuf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(cur) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(gv) },
                 ],
             });
-            self.art_tex = Some((tex, bg));
+            self.art_bg = Some(bg);
         }
         let line_px = ch / 1080.0;
         let has = a.art.is_some() as u32 as f32;
-        self.queue.write_buffer(&self.art_ubuf, 0, bytes(&[rect, img, [has, line_px, 0.0, 0.0]]));
+        let gimg = self.art_ghost.as_ref().map_or([0.0; 4], |g| g.2);
+        let gl = if self.art_ghost.is_some() { ghost } else { 0.0 };
+        self.queue.write_buffer(
+            &self.art_ubuf,
+            0,
+            bytes(&[rect, img, [has, line_px, 0.0, 0.0], gimg, [charge, gl, 0.0, 0.0]]),
+        );
         // The caption: what the picture is, or that there's none.
         let text = match (a.art, a.pending) {
             (Some(art), _) => art.caption.clone(),
@@ -2005,7 +2109,7 @@ impl Renderer {
                 rp.set_bind_group(0, bg, &[]);
                 rp.draw(0..3, 0..1);
             }
-            if let (Some(pipe), Some((_, bg)), true) = (&self.pipes.art, &self.art_tex, art_on) {
+            if let (Some(pipe), Some(bg), true) = (&self.pipes.art, &self.art_bg, art_on) {
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, bg, &[]);
                 rp.draw(0..3, 0..1);
