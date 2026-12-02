@@ -43,6 +43,17 @@ pub struct FileInfo {
     pub artist: Option<String>,
     /// The album, as tagged (never guessed from folder names).
     pub album: Option<String>,
+    /// The year it's tagged with: the release date's (DATE / YEAR, ID3
+    /// TDRC / TYER), else the original date's.
+    pub year: Option<u32>,
+}
+
+/// The year at the head of a date tag ("2024", "2024-03-01"), if it's a
+/// plausible one.
+pub fn tag_year(v: &str) -> Option<u32> {
+    let y: String = v.trim().chars().take(4).collect();
+    let n: u32 = y.parse().ok().filter(|_| y.len() == 4 && y.chars().all(|c| c.is_ascii_digit()))?;
+    (1000..=2999).contains(&n).then_some(n)
 }
 
 impl FileInfo {
@@ -159,6 +170,8 @@ pub fn decode(path: &Path) -> Result<Track, String> {
             Some(K::TrackTitle) => info.title = Some(v),
             Some(K::Artist) => info.artist = Some(v),
             Some(K::Album) => info.album = Some(v),
+            Some(K::Date) => info.year = tag_year(&v).or(info.year),
+            Some(K::OriginalDate) if info.year.is_none() => info.year = tag_year(&v),
             _ => {}
         }
     }
@@ -280,6 +293,8 @@ pub fn probe_entry(path: &Path) -> Option<TapeEntry> {
             Some(K::TrackTitle) => info.title = Some(v),
             Some(K::Artist) => info.artist = Some(v),
             Some(K::Album) => info.album = Some(v),
+            Some(K::Date) => info.year = tag_year(&v).or(info.year),
+            Some(K::OriginalDate) if info.year.is_none() => info.year = tag_year(&v),
             Some(K::TrackNumber) => number = tag_number(&v),
             Some(K::DiscNumber) => disc = tag_number(&v),
             _ => {}
@@ -1231,6 +1246,21 @@ pub fn running_hw_streams() -> Vec<HwStream> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod year_tests {
+    use super::tag_year;
+
+    #[test]
+    fn years_from_date_tags() {
+        assert_eq!(tag_year("2024"), Some(2024));
+        assert_eq!(tag_year("1987-03-01"), Some(1987));
+        assert_eq!(tag_year(" 2001-09 "), Some(2001));
+        assert_eq!(tag_year("87"), None);
+        assert_eq!(tag_year("March 1987"), None);
+        assert_eq!(tag_year("0000"), None);
+    }
 }
 
 #[cfg(test)]

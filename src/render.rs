@@ -326,8 +326,10 @@ pub struct ArtView<'a> {
     /// Still being looked for (the pane stays blank rather than saying
     /// there's none).
     pub pending: bool,
-    /// The playing track's album (its tag), over the picture's facts.
+    /// The playing track's album and year (its tags), over the picture's
+    /// facts.
     pub album: Option<&'a str>,
+    pub year: Option<u32>,
 }
 
 /// Live meter values for the strip (dB / LUFS; -200 = no reading).
@@ -1258,10 +1260,11 @@ impl Renderer {
             (None, false) => "no art".to_string(),
         };
         let crect = if a.art.is_some() { [rect[0], rect[1] + rect[3] - pad - cap_h, rect[2], cap_h] } else { rect };
-        let key = format!("{album:?}{text}{crect:?}");
+        let year = a.year;
+        let key = format!("{album:?}{year:?}{text}{crect:?}");
         if key != self.art_text_key || self.art_text.is_none() {
             self.art_text_key = key;
-            let img = crate::labels::build_art_caption(album, &text, crect, cap_px);
+            let img = crate::labels::build_art_caption(album, year, &text, crect, cap_px);
             let old = self.art_text.take();
             self.art_text = Some(self.upload_text(old, &img, &self.art_text_ubuf));
         }

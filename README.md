@@ -262,7 +262,8 @@ pixels with no smoothing, so a small picture looks small and crisp. The
 caption says what it is, like the card: `1400 × 1400 · JPEG · embedded`,
 `600 × 600 · JPEG · cover.jpg`. JPEG and PNG, with camera rotation flags
 honored. When the track is tagged with its album, the title goes above,
-a shade brighter, as on a sleeve.
+a shade brighter, as on a sleeve, with its year when that's tagged too
+(`Chá Preto · 2024`; the release date's year, else the original's).
 
 ## Pop out
 

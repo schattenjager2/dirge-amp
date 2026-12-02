@@ -242,20 +242,23 @@ pub fn build_band_lanes(rect: [f32; 4], gap: f32, unit: f32, short: Option<f32>)
 /// The album art pane's caption, in the captions' ink: what the picture is,
 /// centered in `rect` (a strip below it), or a quiet "no art" in the middle
 /// of the pane. With the album's title (its tag), that goes above in the
-/// values' ink, as a sleeve's title over the small print (shortened to fit).
+/// values' ink, as a sleeve's title over the small print, with its year
+/// after a dot (the title shortened to fit, never the year).
 /// `px`: the text's size (canvas px).
-pub fn build_art_caption(album: Option<&str>, text: &str, rect: [f32; 4], px: f32) -> TextImage {
+pub fn build_art_caption(album: Option<&str>, year: Option<u32>, text: &str, rect: [f32; 4], px: f32) -> TextImage {
     let (w, h) = (rect[2].ceil().max(1.0) as u32, rect[3].ceil().max(1.0) as u32);
     let mut t = TextCanvas::new(w, h);
     let mid = rect[3] * 0.5;
     match album {
         Some(album) => {
-            let room = rect[2] * 0.92;
+            let tail = year.map_or(String::new(), |y| format!(" \u{00b7} {y}"));
+            let room = rect[2] * 0.92 - t.width_of(&tail, px);
             let mut s = album.to_string();
             while t.width_of(&s, px) > room && s.chars().count() > 1 {
                 let n = s.chars().count();
                 s = s.chars().take(n.saturating_sub(2)).chain(['\u{2026}']).collect();
             }
+            s.push_str(&tail);
             t.draw(&s, rect[2] * 0.5, mid - 0.8 * px, px, Align::Center, 0);
             t.draw(text, rect[2] * 0.5, mid + 0.8 * px, px, Align::Center, 1);
         }

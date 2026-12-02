@@ -2808,6 +2808,7 @@ impl App {
                     art: self.art.as_ref().and_then(|a| a.as_deref()),
                     pending: self.player.is_none() || self.art.is_none(),
                     album: self.player.as_ref().and_then(|p| p.track.info.album.as_deref()),
+                    year: self.player.as_ref().and_then(|p| p.track.info.year),
                 }),
             hist: hist_on.then(|| render::HistView {
                 scale: self.k.hist_scale,
