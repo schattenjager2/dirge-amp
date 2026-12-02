@@ -412,6 +412,9 @@ struct Shared {
     /// lifted off the heads (fast wind: silent).
     wind: AtomicU64,
     lifted: AtomicBool,
+    /// The heads are off the tape (lifted, or still waiting to come down
+    /// until it's slow enough to read): nothing reaches the speakers.
+    heads_up: AtomicBool,
     /// There's a track before this one on the tape: played backwards, the
     /// record waits at its start for it (at the edge) instead of stopping.
     more_behind: AtomicBool,
@@ -453,6 +456,7 @@ impl Shared {
             settle: AtomicBool::new(false),
             wind: AtomicU64::new(0f64.to_bits()),
             lifted: AtomicBool::new(false),
+            heads_up: AtomicBool::new(false),
             more_behind: AtomicBool::new(false),
             edge: AtomicI8::new(0),
             clock: Mutex::new(ClockSnap {
@@ -533,6 +537,12 @@ pub const LIFTED_SPEED: f64 = 60.0;
 /// reel being pulled up; longer for fast wind, as there's more to get going.
 const CUE_LAG_S: f64 = 0.3;
 const LIFTED_LAG_S: f64 = 0.5;
+/// Dropping from fast wind to cue (shift let go, the arrow still held):
+/// the tape brakes this hard (two lags, each this long, s) while the heads
+/// stay lifted, and they come down once it's slowed to HEADS_DOWN_SPEED,
+/// so they never read tape going faster than the cue can play.
+const WIND_BRAKE_LAG_S: f64 = 0.1;
+const HEADS_DOWN_SPEED: f64 = CUE_SPEED * 1.05;
 /// Letting go of a cue: the motor brings the tape back to the set speed
 /// this many times harder than its usual spin-up, so play resumes promptly.
 const CUE_BRAKE: f64 = 4.0;
@@ -736,8 +746,7 @@ impl Player {
     /// end, or the record held (or barely moving) under a hand. The output
     /// fades out below QUIET_SPEED, so that's the line.
     pub fn output_silent(&self) -> bool {
-        let lifted = self.shared.lifted.load(Ordering::Relaxed) && f64::from_bits(self.shared.wind.load(Ordering::Relaxed)) != 0.0;
-        lifted || self.shared.clock.lock().unwrap().speed.abs() < QUIET_SPEED
+        self.shared.heads_up.load(Ordering::Relaxed) || self.shared.clock.lock().unwrap().speed.abs() < QUIET_SPEED
     }
 
     pub fn toggle_pause(&self) {
@@ -1019,8 +1028,12 @@ impl Deck {
                 self.braking = true;
             }
         }
-        let wind_k = 1.0 - (-1.0 / (if lifted { LIFTED_LAG_S } else { CUE_LAG_S } * self.dev_sr)).exp();
-        let heads_to = if lifted { 0.0 } else { 1.0 };
+        // Fast wind to cue: braking (the heads stay up until it's slow).
+        let fast = self.winding && self.wind_v.abs() > HEADS_DOWN_SPEED;
+        let braking = fast && !lifted && wind.abs() < self.wind_v.abs();
+        let lag = if braking { WIND_BRAKE_LAG_S } else if lifted { LIFTED_LAG_S } else { CUE_LAG_S };
+        let wind_k = 1.0 - (-1.0 / (lag * self.dev_sr)).exp();
+        let heads_to = if lifted || fast { 0.0 } else { 1.0 };
         let heads_step = 1.0 / (LIFT_S * self.dev_sr);
         if !grab && !self.spinning_up && !self.winding {
             self.speed = goal;
@@ -1165,6 +1178,7 @@ impl Deck {
             self.edge = 0;
         }
         shared.edge.store(self.edge, Ordering::Relaxed);
+        shared.heads_up.store(self.heads < 0.5, Ordering::Relaxed);
         // (Winding leaves play / pause as it was: it's the wind motor at an
         // end, not the record played out; nor does the wait at a start for
         // the track before.)
@@ -1363,6 +1377,42 @@ mod tests {
         for (k, v) in out.iter().enumerate().skip(settled) {
             assert_eq!(*v, a.frame(at.round() as i64 + k as i64).0, "frame {k}");
         }
+    }
+
+    /// Fast wind, then shift let go with the arrow still held: the tape
+    /// brakes with the heads still up (silent, and never read faster than
+    /// the cue can play), then they come down onto a cue at CUE_SPEED.
+    #[test]
+    fn fast_wind_drops_to_cue_cleanly() {
+        let a = track(|i| ((i % 101) as f32 / 101.0) - 0.5, 900.0);
+        let (mut d, sh) = deck(&a, 1.0);
+        sh.lifted.store(true, Ordering::Relaxed);
+        sh.wind.store(LIFTED_SPEED.to_bits(), Ordering::Relaxed);
+        run(&mut d, &sh, (2.5 * SR) as usize);
+        assert!(d.speed > 40.0);
+        sh.lifted.store(false, Ordering::Relaxed);
+        sh.wind.store(CUE_SPEED.to_bits(), Ordering::Relaxed);
+        // Buffer by buffer: silent while faster than the heads can read;
+        // braking all the way; down to cue speed within a second.
+        let mut buf = vec![0.0f32; 1024];
+        let mut last = d.speed;
+        let mut heard_at = None;
+        for n in 0..((1.5 * SR) as usize / 512) {
+            let fast = d.speed > HEADS_DOWN_SPEED;
+            d.render(&sh, &mut buf, Instant::now(), 0.0);
+            assert!(d.speed <= last + 1e-9, "braking, not climbing");
+            last = d.speed;
+            if fast {
+                assert!(buf.iter().all(|&v| v == 0.0), "heads up above cue speed (buffer {n})");
+                assert!(sh.heads_up.load(Ordering::Relaxed));
+            } else if heard_at.is_none() && buf.iter().any(|&v| v != 0.0) {
+                heard_at = Some(n as f64 * 512.0 / SR);
+            }
+        }
+        let t = heard_at.expect("the heads came down");
+        assert!(t < 1.0, "back on the heads within a second: {t:.2} s");
+        assert!((d.speed - CUE_SPEED).abs() < 0.5, "at cue speed: {}", d.speed);
+        assert!(!sh.heads_up.load(Ordering::Relaxed));
     }
 
     /// Winding into the end of a track: on into the queued one at speed;
