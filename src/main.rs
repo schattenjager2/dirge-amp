@@ -903,6 +903,11 @@ const SCRATCH_S_PER_PX: f64 = 0.006;
 /// The lamp test waits this long after the deck stands empty (s): the
 /// display powering up first.
 const LAMP_TEST_AFTER_S: f32 = 0.5;
+/// When a tape goes in, the lamp test powers down: its light falls (to 1/e
+/// in this, s) as the supply drains, and the scan coasts to a stop (its
+/// speed falling to 1/e in this).
+const LAMP_DOWN_S: f32 = 0.10;
+const LAMP_COAST_S: f32 = 0.12;
 /// Two presses on the overview this close in time and space (logical px)
 /// are a double-click: drop the needle where the second one landed.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -1034,8 +1039,10 @@ struct App {
     /// (None: not warming), and whether it stood cold last frame.
     ov_warm: Option<Instant>,
     /// The overview's lamp test: when it begins (None: a tape's in the deck
-    /// or on its way).
+    /// or on its way), and when a tape went in while it ran (its clock
+    /// then): it powers down.
     lamp_test: Option<Instant>,
+    lamp_off: Option<(Instant, f32)>,
     ov_was_cold: bool,
     /// In compact mode (`C`): the window's size before, and whether it was
     /// maximized, to go back to.
@@ -1150,6 +1157,7 @@ impl App {
             big: None,
             ov_warm: None,
             lamp_test: None,
+            lamp_off: None,
             ov_was_cold: true,
             dim: false,
             mono: false,
@@ -2225,6 +2233,14 @@ impl App {
                 self.wind_stop();
                 self.lift_test = false;
             }
+            // DIRGE_KEYS "tape:PATH": PATH dropped onto the window.
+            c if c.starts_with("tape:") => {
+                self.drops.push(PathBuf::from(&c[5..]));
+                self.drop_at = Instant::now();
+                self.drag_over = false;
+                self.drag_glow = 0.0;
+                self.dropped_at = Some(Instant::now());
+            }
             // DIRGE_KEYS "wheel:N": N notches of the wheel over the overview.
             c if c.starts_with("wheel:") => {
                 if let Ok(n) = c[6..].parse::<f64>() {
@@ -2830,14 +2846,36 @@ impl App {
         // An empty deck (nothing in it, nothing on its way) runs the dot
         // matrix's lamp test, a moment after it stands empty: on and
         // waiting for a tape. A tape played out stays in, and dark.
-        if self.player.is_some() || self.loading.is_some() {
-            self.lamp_test = None;
-        } else if self.lamp_test.is_none() {
-            self.lamp_test = Some(now + Duration::from_secs_f32(LAMP_TEST_AFTER_S));
+        // When a tape goes in, it powers down: the lamp fades as the
+        // supply drains and the scan coasts to a stop, filling the moment
+        // until the tape's own data comes up.
+        let clock = |t: Instant| if now >= t { now.duration_since(t).as_secs_f32() } else { -t.duration_since(now).as_secs_f32() };
+        let empty = self.player.is_none() && self.loading.is_none() && self.drops.is_empty() && self.tape_rx.is_none();
+        if empty {
+            if self.lamp_test.is_none() || self.lamp_off.is_some() {
+                self.lamp_test = Some(now + Duration::from_secs_f32(LAMP_TEST_AFTER_S));
+                self.lamp_off = None;
+            }
+        } else if let (Some(t), None) = (self.lamp_test, self.lamp_off) {
+            // (Not yet begun: nothing to power down.)
+            if clock(t) > 0.0 { self.lamp_off = Some((now, clock(t))) } else { self.lamp_test = None }
         }
-        let lamp_test = self.lamp_test.filter(|_| !ov_bands).map(|t| {
-            if now >= t { now.duration_since(t).as_secs_f32() } else { -t.duration_since(now).as_secs_f32() }
-        });
+        let lamp = match (self.lamp_test, self.lamp_off) {
+            (Some(t), None) => Some((clock(t), 1.0)),
+            (Some(_), Some((at, t0))) => {
+                let d = now.duration_since(at).as_secs_f32();
+                let level = (-d / LAMP_DOWN_S).exp();
+                if level < 0.01 {
+                    self.lamp_test = None;
+                    self.lamp_off = None;
+                    None
+                } else {
+                    Some((t0 + LAMP_COAST_S * (1.0 - (-d / LAMP_COAST_S).exp()), level))
+                }
+            }
+            _ => None,
+        };
+        let lamp_test = lamp.filter(|_| !ov_bands);
         for (c, (cur, pk)) in
             self.spec_cols.iter_mut().zip(self.spectrum.current.iter().zip(&self.spectrum.peak))
         {
@@ -2949,7 +2987,7 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes != Lanes::LeftRight,
             theme: self.k.theme,
-            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm, lamp_test, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
+            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm, lamp_test, hover: self.drag_glow, latch, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
             metro: metro_on.then_some(&self.metro.cols[..]),
             // Not in compact mode: the strobe belongs to the full deck.
             strobe: (!self.k.compact)

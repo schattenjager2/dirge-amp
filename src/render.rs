@@ -265,9 +265,13 @@ pub struct OverviewView<'a> {
     /// Warm-up, 0-1: the lit dots come up over a moment when the overview's
     /// data first arrives (1 once it's running).
     pub warm: f32,
-    /// The lamp test on an empty deck: seconds since it began (None: a
-    /// tape's in, or on its way).
-    pub lamp_test: Option<f32>,
+    /// The lamp test on an empty deck: its clock (s since it began) and
+    /// level (1; falling as it powers down when a tape goes in). None: off.
+    pub lamp_test: Option<(f32, f32)>,
+    /// A file held over the window (0-1, the card's border glow).
+    pub hover: f32,
+    /// A drop's latch (0-1): the card's frame blink, the same value.
+    pub latch: f32,
 }
 
 /// Spectrogram state for this frame (see spectrogram.rs).
@@ -1636,7 +1640,7 @@ impl Renderer {
                     splice_at(0),
                     splice_at(4),
                     [ov.head.unwrap_or(0.0), ov.head.is_some() as u32 as f32, ov.tail.unwrap_or(0.0), ov.tail.is_some() as u32 as f32],
-                    [ov.lamp_test.unwrap_or(0.0), ov.lamp_test.is_some() as u32 as f32, 0.0, 0.0],
+                    [ov.lamp_test.map_or(0.0, |l| l.0), ov.lamp_test.map_or(0.0, |l| l.1), ov.hover, ov.latch],
                 ]),
             );
             if ov.bands {

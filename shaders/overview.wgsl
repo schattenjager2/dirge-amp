@@ -23,7 +23,7 @@ struct OvU {
     s0: vec4<f32>, // splices between tracks, in columns from the needle (r.y of them)
     s1: vec4<f32>,
     e: vec4<f32>, // the tape's head (x, y: known) and tail (z, w: known), in columns from the needle
-    w: vec4<f32>, // the lamp test on a cold deck: x: seconds since it began; y: running
+    w: vec4<f32>, // x: the lamp test's clock (s; on a cold deck), y: its level (0: none); z: a file held over the window (0-1); w: a drop's latch (the card's, 0-1)
 };
 @group(0) @binding(0) var<uniform> u: OvU;
 // Columns from (current - visible/2 - 1): (RMS, peak, stereo position, has audio).
@@ -39,6 +39,14 @@ fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 fn cov(d: f32, hw: f32) -> f32 {
     return clamp(hw + 0.5 - abs(d), 0.0, 1.0);
 }
+
+// A file held over the window lights the tape's two homes, the card and this
+// strip: every lamp warms a little, the driver readying the matrix for a
+// tape. A drop's latch blinks every lamp with the card's frame, on the
+// card's own value (lit, dark, lit, fall), so the two can't drift apart.
+const HOVER_WARM: f32 = 0.06;
+const LATCH_LIT: f32 = 0.85;   // the card frame's own level (a line, as the band baselines are)
+const LATCH_LAMPS: f32 = 0.45; // a whole matrix of lamps: as loud to the eye as that hairline
 
 // The lamp test, while the deck stands empty: one lamp at a time walks the
 // whole matrix, left to right along the top row, back right to left along
@@ -83,7 +91,7 @@ fn walk(col: i32, row: i32, cols: i32, rows: i32) -> f32 {
     let k = f32(row * cols + select(cols - 1 - col, col, row % 2 == 0));
     let down = walk_seen(t - k * on, on);
     let up = walk_seen(t - sweep - (f32(rows * cols) - 1.0 - k) * on, on);
-    return WALK_LEVEL * min(down + up, 1.0);
+    return WALK_LEVEL * u.w.y * min(down + up, 1.0);
 }
 
 // Splices between the tape's tracks: a hairline each, full height, a
@@ -192,6 +200,14 @@ fn band_lanes(px: vec2<f32>) -> vec4<f32> {
             // Baseline and the half-scale (-18 dB) line.
             col = stroke(col, cov(px.y - base + lw * 0.5, lw * 0.5) * 0.18, theme.grid.rgb);
             col = stroke(col, cov(px.y - (base - lane * 0.5), lw * 0.35) * 0.07, theme.grid.rgb);
+            drawn = true;
+        }
+        // A file held over the window, a drop's latch: the baselines
+        // answer, as the card's frame does (its ink and levels).
+        let held = max(0.7 * u.w.z, LATCH_LIT * u.w.w);
+        if (held > 0.0) {
+            let ink = mix(theme.grid.rgb, theme.trace.rgb, u.w.w);
+            col = stroke(col, cov(px.y - base + lw * 0.5, lw * 0.5) * held, ink);
             drawn = true;
         }
         // Level between column centers, linearly interpolated.
@@ -359,7 +375,11 @@ fn fs(@builtin(position) fp: vec4<f32>) -> Out {
             col = stroke(col, c * 0.07, theme.grid.rgb);
             drawn = true;
         }
-        if (u.w.y > 0.5) {
+        if (u.w.z > 0.0) {
+            col = stroke(col, c * HOVER_WARM * u.w.z, theme.trace.rgb);
+            drawn = true;
+        }
+        if (u.w.y > 0.0) {
             // (The whole columns that fit, centered: the ones drawn.)
             let m = i32(floor(r.z * 0.5 / pitch));
             let ci = i32(rel) + m;
@@ -393,6 +413,10 @@ fn fs(@builtin(position) fp: vec4<f32>) -> Out {
         }
     }
 
+    if (c > 0.0 && u.w.w > 0.0) {
+        col = stroke(col, c * LATCH_LAMPS * u.w.w, theme.trace.rgb);
+        drawn = true;
+    }
     let sp = splices(px);
     if (sp > 0.0) {
         col = stroke(col, sp, theme.grid.rgb);
@@ -409,7 +433,7 @@ fn fs(@builtin(position) fp: vec4<f32>) -> Out {
         drawn = true;
     }
     // Playhead (none on an empty deck: there's no tape to be at).
-    let ph = cov(px.x - xc, u.q.x * 0.5) * 0.45 * select(1.0, 0.0, u.w.y > 0.5);
+    let ph = cov(px.x - xc, u.q.x * 0.5) * 0.45 * select(1.0, 0.0, u.w.y > 0.0);
     if (ph > 0.0) {
         col = stroke(col, ph, theme.grid.rgb);
         drawn = true;

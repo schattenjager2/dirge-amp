@@ -452,6 +452,14 @@ to come, gentle to go if you drag away. When you let go, the frame latches:
 it snaps bright and is gone in about 150 ms. It delays nothing; the music
 starts as soon as it's decoded.
 
+The overview answers too, since the tape lives in both places: its label on
+the card, its reel on the strip you handle. While files are held over the
+window every lamp of the dot matrix warms a little (in bands mode, the lane
+baselines brighten), and the drop's latch blinks every lamp with the card's
+frame, from the same value, so the two can't drift apart. On an empty deck
+the lamp test powers down as the tape goes in: the lamp fades and the scan
+coasts to a stop over the moment the tape takes to be read.
+
 Drop several files (or a folder) and they load like a tape: track 1 starts,
 and nothing about the rest is listed (the overview shows the tape running on
 past the splices: see One tape, no cuts). Tracks play through in order and join
