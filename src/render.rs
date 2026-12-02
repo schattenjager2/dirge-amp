@@ -268,6 +268,8 @@ pub struct OverviewView<'a> {
     /// The lamp test on an empty deck: its clock (s since it began) and
     /// level (1; falling as it powers down when a tape goes in). None: off.
     pub lamp_test: Option<(f32, f32)>,
+    /// The lamp test's shuffle (under 2^24: exact as a float).
+    pub lamp_seed: u32,
     /// A file held over the window (0-1, the card's border glow).
     pub hover: f32,
     /// A drop's latch (0-1): the card's frame blink, the same value.
@@ -668,14 +670,14 @@ impl Renderer {
         let meter_ubuf = buf("meter u", 160, uni);
         let sg_ubuf = buf("spectrogram u", 80, uni);
         // (64 bytes: rect, p, q, r; the metronome shares the shader.)
-        let ov_ubuf = buf("overview u", 128, uni);
+        let ov_ubuf = buf("overview u", 144, uni);
         // (48 bytes: rect, rule, tape; only the card sets the last two.)
         let card_ubuf = buf("card u", 48, uni);
         let rmap_ubuf = buf("return map labels u", 48, uni);
         let ov_text_ubuf = buf("band lane labels u", 48, uni);
         let scope_text_ubuf = buf("scope readout u", 48, uni);
-        let metro_ubuf = buf("metronome u", 128, uni);
-        let strobe_ubuf = buf("strobe u", 128, uni);
+        let metro_ubuf = buf("metronome u", 144, uni);
+        let strobe_ubuf = buf("strobe u", 144, uni);
         let strobe_sbuf = buf("strobe data", (STROBE_FLASHES * 16) as u64, wgpu::BufferUsages::STORAGE);
         let strobe_text_ubuf = buf("strobe label u", 48, uni);
         let metro_sbuf = buf("metronome data", (64 * 16) as u64, wgpu::BufferUsages::STORAGE);
@@ -1641,6 +1643,7 @@ impl Renderer {
                     splice_at(4),
                     [ov.head.unwrap_or(0.0), ov.head.is_some() as u32 as f32, ov.tail.unwrap_or(0.0), ov.tail.is_some() as u32 as f32],
                     [ov.lamp_test.map_or(0.0, |l| l.0), ov.lamp_test.map_or(0.0, |l| l.1), ov.hover, ov.latch],
+                    [ov.lamp_seed as f32, 0.0, 0.0, 0.0],
                 ]),
             );
             if ov.bands {

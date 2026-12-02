@@ -24,6 +24,7 @@ struct OvU {
     s1: vec4<f32>,
     e: vec4<f32>, // the tape's head (x, y: known) and tail (z, w: known), in columns from the needle
     w: vec4<f32>, // x: the lamp test's clock (s; on a cold deck), y: its level (0: none); z: a file held over the window (0-1); w: a drop's latch (the card's, 0-1)
+    v: vec4<f32>, // x: the lamp test's shuffle (a whole number under 2^24)
 };
 @group(0) @binding(0) var<uniform> u: OvU;
 // Columns from (current - visible/2 - 1): (RMS, peak, stereo position, has audio).
@@ -48,12 +49,18 @@ const HOVER_WARM: f32 = 0.06;
 const LATCH_LIT: f32 = 0.85;   // the card frame's own level (a line, as the band baselines are)
 const LATCH_LAMPS: f32 = 0.45; // a whole matrix of lamps: as loud to the eye as that hairline
 
-// The lamp test, while the deck stands empty: one lamp at a time walks the
-// whole matrix, left to right along the top row, back right to left along
-// the next, and so on down; at the last lamp it turns and walks the same path
-// back up; then the display rests dark and goes again. The test a dot
+// The lamp test, while the deck stands empty: the test program a dot
 // display's driver runs to show every lamp works, and that the deck is on
-// and waiting for a tape.
+// and waiting for a tape. One lamp at a time (as a driver lights them, to
+// find a dead one and keep within its current), stepping lamp to
+// neighbouring lamp along a path through the whole matrix, then turning at
+// the last lamp and walking the same path back; a rest dark; then the next
+// path: rows (along the top, back along the next, on down),
+// diagonals (the zigzag a JPEG block is scanned in: slanting strokes between
+// the top and bottom edges, working across), a spiral (in, ring by ring, to
+// the middle) and columns (down one, up the next, across), shuffled: each
+// round plays all four in a fresh order, never the same one twice running.
+// Every path has every lamp on it once, so every pattern takes the same time.
 const WALK_ROW_S: f32 = 1.2;    // one row's walk, whatever its length
 const WALK_REST_S: f32 = 1.4;   // dark between passes, at the top
 const WALK_GLOW_S: f32 = 0.010; // a lamp's cooling once the scan moves on (to 1/e)
@@ -81,14 +88,117 @@ fn walk_seen(since: f32, on: f32) -> f32 {
     return (walk_light(since, on) - walk_light(since - WALK_EYE_S, on)) / walk_light(WALK_EYE_S, on);
 }
 
+// Where lamp (x, y) of a w x h matrix comes on each path: its step.
+
+// Rows: left to right along the top, back along the next, and so on down.
+fn path_rows(x: i32, y: i32, w: i32, h: i32) -> i32 {
+    return y * w + select(w - 1 - x, x, y % 2 == 0);
+}
+
+// Columns: down the first, up the next, and so on across.
+fn path_columns(x: i32, y: i32, w: i32, h: i32) -> i32 {
+    return x * h + select(h - 1 - y, y, x % 2 == 0);
+}
+
+// Diagonals: along each diagonal (x + y the same) in turn, up and to the
+// right, then down and to the left, each starting where the last ended (a
+// step along the edge).
+fn path_diagonals(x: i32, y: i32, w: i32, h: i32) -> i32 {
+    let d = x + y;
+    let a = min(w, h);
+    let b = max(w, h);
+    let n = w + h - 1;
+    // The lamps on the diagonals before this one.
+    var before: i32;
+    if (d <= a) {
+        before = d * (d + 1) / 2;
+    } else if (d <= b) {
+        before = a * (a + 1) / 2 + (d - a) * a;
+    } else {
+        before = a * (a + 1) / 2 + (b - a) * a + (n - b) * (n - b + 1) / 2 - (n - d) * (n - d + 1) / 2;
+    }
+    let x0 = max(0, d - (h - 1));
+    let len = min(d, w - 1) - x0 + 1;
+    let along = x - x0;
+    return before + select(len - 1 - along, along, d % 2 == 0);
+}
+
+// Spiral: round the outer ring clockwise from the top left, then each ring
+// inside it, to the middle.
+fn path_spiral(x: i32, y: i32, w: i32, h: i32) -> i32 {
+    let r = min(min(x, y), min(w - 1 - x, h - 1 - y));
+    let before = w * h - (w - 2 * r) * (h - 2 * r);
+    let rw = w - 2 * r;
+    let rh = h - 2 * r;
+    let lx = x - r;
+    let ly = y - r;
+    var at: i32;
+    if (rh == 1) {
+        at = lx;
+    } else if (rw == 1) {
+        at = ly;
+    } else if (ly == 0) {
+        at = lx;
+    } else if (lx == rw - 1) {
+        at = (rw - 1) + ly;
+    } else if (ly == rh - 1) {
+        at = (rw - 1) + (rh - 1) + (rw - 1 - lx);
+    } else {
+        at = 2 * (rw - 1) + (rh - 1) + (rh - 1 - ly);
+    }
+    return before + at;
+}
+
+fn lamp_hash(x: u32) -> u32 {
+    var h = x * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    return (h >> 22u) ^ h;
+}
+
+// Round `r`'s order of the four paths: a shuffle drawn from the seed.
+fn lamp_round(r: i32) -> array<i32, 4> {
+    var order = array<i32, 4>(0, 1, 2, 3);
+    var h = lamp_hash(u32(r) ^ lamp_hash(u32(u.v.x)));
+    for (var i = 3; i > 0; i--) {
+        let k = i32(h % u32(i + 1));
+        h = h / u32(i + 1);
+        let t = order[i];
+        order[i] = order[k];
+        order[k] = t;
+    }
+    return order;
+}
+
+// The path for cycle `n`: every one in each round, and not the one just
+// played (a round opening on the last one's last swaps its first two; the
+// last place is never moved, so each round's ending is its own).
+fn lamp_pattern(n: i32) -> i32 {
+    let r = n / 4;
+    var order = lamp_round(r);
+    if (r > 0 && order[0] == lamp_round(r - 1)[3]) {
+        let t = order[0];
+        order[0] = order[1];
+        order[1] = t;
+    }
+    return order[n % 4];
+}
+
 // The lamp at (`col`, `row`) of `cols` x `rows`: reached once on the way
-// down and once on the way back up (at the bottom the two visits meet, and
-// the last lamp holds on through the turn).
+// out along this cycle's path and once on the way back (at the far end the
+// two visits meet, and the last lamp holds on through the turn).
 fn walk(col: i32, row: i32, cols: i32, rows: i32) -> f32 {
     let on = WALK_ROW_S / f32(cols);
     let sweep = WALK_ROW_S * f32(rows);
-    let t = u.w.x % (2.0 * sweep + WALK_REST_S);
-    let k = f32(row * cols + select(cols - 1 - col, col, row % 2 == 0));
+    let cycle = 2.0 * sweep + WALK_REST_S;
+    let t = u.w.x % cycle;
+    var step: i32;
+    switch (lamp_pattern(i32(floor(u.w.x / cycle)))) {
+        case 1: { step = path_diagonals(col, row, cols, rows); }
+        case 2: { step = path_spiral(col, row, cols, rows); }
+        case 3: { step = path_columns(col, row, cols, rows); }
+        default: { step = path_rows(col, row, cols, rows); }
+    }
+    let k = f32(step);
     let down = walk_seen(t - k * on, on);
     let up = walk_seen(t - sweep - (f32(rows * cols) - 1.0 - k) * on, on);
     return WALK_LEVEL * u.w.y * min(down + up, 1.0);

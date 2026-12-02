@@ -249,12 +249,20 @@ audio, a folder or a playlist); while a drop is being read it reads
 **LOADING**. The instruments stay on, idle, like a deck waiting for a
 cassette: the bars stand dark and the overview shows its unlit dots, cold
 hardware until a signal brings them up. Meanwhile the dot matrix runs its
-lamp test, the check a display's driver makes that every lamp works: one
-lamp at a time walks the whole grid, along the top row and back along the
-next (1.2 s a row, however wide), each lamp cooling for an instant as the
-scan moves on, so the eye sees a quick spark with a short tail. At the last
-lamp it turns and walks the same path back up; then the display rests dark
-for a moment and goes again. No needle is drawn: there's
+lamp test, the program a display's driver runs to show every lamp works.
+One lamp at a time (as a driver lights them, to find a dead one and stay
+within its current) steps from lamp to neighbouring lamp along a path
+through the whole grid, at 1.2 s a row's worth of lamps however wide, each
+lamp cooling for an instant as the scan moves on, so the eye sees a quick
+spark with a short tail. At the last lamp it turns and walks the same path
+back; the display rests dark for a moment; then the next path. There are
+four, shuffled: each round plays all of them in a fresh order (never the
+same one twice running), drawn anew whenever the deck stands empty:
+rows (along the top, back along the next, on down), diagonals (the zigzag a
+JPEG block is scanned in: slanting strokes ricocheting between the top and
+bottom edges, working across), a spiral (ring by ring to the middle, and
+unwinding) and columns (down one, up the next, across). Every path has every
+lamp on it once, so each takes the same time. No needle is drawn: there's
 no tape to be at. It stops the moment a tape is on its way, and runs only
 on an empty deck: a tape played out stays in, dark. When a tape goes in it plays at
 once, and the overview comes up as soon as its envelope is measured (about

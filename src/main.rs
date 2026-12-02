@@ -24,7 +24,7 @@ mod theme;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -1043,6 +1043,8 @@ struct App {
     /// then): it powers down.
     lamp_test: Option<Instant>,
     lamp_off: Option<(Instant, f32)>,
+    /// The lamp test's shuffle of its four paths, drawn when it starts.
+    lamp_seed: u32,
     ov_was_cold: bool,
     /// In compact mode (`C`): the window's size before, and whether it was
     /// maximized, to go back to.
@@ -1158,6 +1160,7 @@ impl App {
             ov_warm: None,
             lamp_test: None,
             lamp_off: None,
+            lamp_seed: 0,
             ov_was_cold: true,
             dim: false,
             mono: false,
@@ -2233,6 +2236,12 @@ impl App {
                 self.wind_stop();
                 self.lift_test = false;
             }
+            // DIRGE_KEYS "lamp:S": the lamp test's clock wound on S s.
+            c if c.starts_with("lamp:") => {
+                if let (Ok(d), Some(t)) = (c[5..].parse::<f32>(), self.lamp_test) {
+                    self.lamp_test = t.checked_sub(Duration::from_secs_f32(d));
+                }
+            }
             // DIRGE_KEYS "tape:PATH": PATH dropped onto the window.
             c if c.starts_with("tape:") => {
                 self.drops.push(PathBuf::from(&c[5..]));
@@ -2855,6 +2864,9 @@ impl App {
             if self.lamp_test.is_none() || self.lamp_off.is_some() {
                 self.lamp_test = Some(now + Duration::from_secs_f32(LAMP_TEST_AFTER_S));
                 self.lamp_off = None;
+                // A fresh shuffle each time (the clock's nanoseconds, mixed).
+                let ns = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+                self.lamp_seed = (ns.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as u32;
             }
         } else if let (Some(t), None) = (self.lamp_test, self.lamp_off) {
             // (Not yet begun: nothing to power down.)
@@ -2987,7 +2999,7 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes != Lanes::LeftRight,
             theme: self.k.theme,
-            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm, lamp_test, hover: self.drag_glow, latch, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
+            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm, lamp_test, lamp_seed: self.lamp_seed, hover: self.drag_glow, latch, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
             metro: metro_on.then_some(&self.metro.cols[..]),
             // Not in compact mode: the strobe belongs to the full deck.
             strobe: (!self.k.compact)
