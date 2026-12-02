@@ -37,11 +37,12 @@ const MORE: &str = "[+]";
 pub const ROW_HEIGHT: f32 = 66.0;
 
 /// `fields` are (caption, value) columns, left to right; `more`: the tape
-/// goes on after this track; `rows`: 1, or 2 to fold the fields into two
-/// rows (compact mode: a narrower card); `unit` is canvas px per 4K px.
-pub fn build(title: &str, more: bool, fields: &[(String, String)], rows: usize, unit: f32) -> CardImage {
+/// goes on after this track; `fold`: fold the fields into two rows, the
+/// second starting at this field (compact mode: a narrower card; the
+/// file's facts over the playback path's); `unit` is canvas px per 4K px.
+pub fn build(title: &str, more: bool, fields: &[(String, String)], fold: Option<usize>, unit: f32) -> CardImage {
     let u = unit;
-    let rows = rows.max(1);
+    let rows = if fold.is_some() { 2 } else { 1 };
     let title: String = if title.chars().count() > MAX_TITLE_CHARS {
         title.chars().take(MAX_TITLE_CHARS - 1).collect::<String>() + "…"
     } else {
@@ -53,14 +54,11 @@ pub fn build(title: &str, more: bool, fields: &[(String, String)], rows: usize, 
         let n = s.chars().count();
         m.width_of(s, px) + TRACKING * u * n.saturating_sub(1) as f32
     };
-    // Fields fill rows left to right, the last row taking any extra (so
-    // seven fold as the file's three over the playback path's four, and
-    // eight, with the mark, over its five); a column is as wide as its
-    // widest field in any row.
-    let base = (fields.len().saturating_sub(1) / rows).max(1);
-    let place = |i: usize| {
-        let r = (i / base).min(rows - 1);
-        (r, i - r * base)
+    // Fields fill rows left to right; a column is as wide as its widest
+    // field in any row.
+    let place = |i: usize| match fold {
+        Some(k) if i >= k => (1, i - k),
+        _ => (0, i),
     };
     let ncols = (0..fields.len()).map(|i| place(i).1 + 1).max().unwrap_or(1);
     let mut cols = vec![0.0f32; ncols];

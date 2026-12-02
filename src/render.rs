@@ -188,8 +188,9 @@ pub struct ScopeText {
 /// The file card's content (see card.rs).
 pub struct CardView<'a> {
     pub title: &'a str,
-    /// Fields folded into two rows (compact mode).
-    pub fold: bool,
+    /// Fields folded into two rows, the second from this field (compact
+    /// mode).
+    pub fold: Option<usize>,
     /// The tape goes on after this track ("[+]").
     pub more: bool,
     /// (caption, value) columns.
@@ -1378,14 +1379,14 @@ impl Renderer {
 
     /// Re-rasterize the file card when its content changes.
     fn update_card(&mut self, c: &CardView, scale: f32) {
-        let key = format!("{}{}{}{:?}{scale}", c.title, c.more, c.fold, c.fields);
+        let key = format!("{}{}{:?}{:?}{scale}", c.title, c.more, c.fold, c.fields);
         if key == self.card_key && self.card_text.is_some() {
             return;
         }
         self.card_key = key;
         self.card_scale = scale;
         let unit = self.canvas_size.1 as f32 / 2160.0 * scale;
-        let card = crate::card::build(c.title, c.more, c.fields, if c.fold { 2 } else { 1 }, unit);
+        let card = crate::card::build(c.title, c.more, c.fields, c.fold, unit);
         self.card_geom = ([card.image.width as f32, card.image.height as f32], card.rule);
         let old = self.card_text.take();
         self.card_text = Some(self.upload_text(old, &card.image, &self.card_ubuf));

@@ -1,5 +1,6 @@
 mod analysis;
 mod art;
+mod lame;
 mod survey;
 mod hist;
 mod card;
@@ -1035,6 +1036,9 @@ struct App {
     /// File card: title and (caption, value) columns.
     card_title: String,
     card_fields: Vec<(String, String)>,
+    /// How many of the card's fields are the file's own facts (the rest
+    /// are the playback path's): where a folded card starts its second row.
+    card_file_fields: usize,
     /// The tape goes on after this track, and how much of it has played.
     card_more: bool,
     card_tape: Option<f32>,
@@ -1146,6 +1150,7 @@ impl App {
             readouts_at: Instant::now(),
             card_title: String::new(),
             card_fields: Vec::new(),
+            card_file_fields: 1,
             card_more: false,
             card_tape: None,
             hw: Vec::new(),
@@ -2753,6 +2758,11 @@ impl App {
                 ("TEMPO".into(), self.tempo.as_ref().map_or("\u{00b7}\u{00b7}\u{00b7}".into(), |r| r.0.text())),
                 ("TIME".into(), card::counter(pos, t.duration_secs())),
             ];
+            // An MP3's encoder, as its info tag says, beside the format.
+            if let Some(e) = &i.encoder {
+                self.card_fields.insert(1, ("ENCODER".into(), e.text()));
+            }
+            self.card_file_fields = if i.encoder.is_some() { 4 } else { 3 };
             if let Some(v) = self.mark_text() {
                 self.card_fields.push(("MARK".into(), v));
             }
@@ -2765,9 +2775,11 @@ impl App {
             if reading {
                 self.card_title = "LOADING".into();
                 self.card_fields = vec![("TAPE".into(), "reading\u{2026}".into())];
+                self.card_file_fields = 1;
             } else {
                 self.card_title = "NO TAPE".into();
                 self.card_fields = vec![("LOAD".into(), "drop audio, a folder or a playlist".into())];
+                self.card_file_fields = 1;
             }
         }
         self.sync_help();
@@ -2818,7 +2830,7 @@ impl App {
             bars: bars_on.then(|| BarsView { res: self.k.bars_res, bands: &self.rta_cols }),
             scope_text: (self.k.right == RightPanel::Scope && !self.k.compact).then(|| self.scope_readout()),
             card: self.k.card
-                .then(|| CardView { title: &self.card_title, fold: self.k.compact, more: self.card_more, fields: &self.card_fields, tape: self.card_tape, drag: self.drag_glow, latch }),
+                .then(|| CardView { title: &self.card_title, fold: self.k.compact.then_some(self.card_file_fields), more: self.card_more, fields: &self.card_fields, tape: self.card_tape, drag: self.drag_glow, latch }),
             spectrogram: sg_pos.map(|(pos, sr)| {
                 let (head, frac) = self.sg.head(pos);
                 SpectrogramView {

@@ -46,6 +46,8 @@ pub struct FileInfo {
     /// The year it's tagged with: the release date's (DATE / YEAR, ID3
     /// TDRC / TYER), else the original date's.
     pub year: Option<u32>,
+    /// MP3: the encoder and its settings, from the info tag (see lame.rs).
+    pub encoder: Option<crate::lame::Encoder>,
 }
 
 /// The year at the head of a date tag ("2024", "2024-03-01"), if it's a
@@ -157,6 +159,9 @@ pub fn decode(path: &Path) -> Result<Track, String> {
         codec,
         ..Default::default()
     };
+    if info.container == "MP3" {
+        info.encoder = crate::lame::read(path);
+    }
     // Later tags (the container's own) win over earlier ones.
     for t in &tags {
         use symphonia::core::meta::StandardTagKey as K;

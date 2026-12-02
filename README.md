@@ -208,7 +208,8 @@ the upper lanes nearly empty.
 
 A small spec block in the bottom-right margin, like the label on a tape: the
 title (from the file's artist/title tags when present, else the file name),
-a hairline rule, then FORMAT, RATE, CHANNELS, OUTPUT, TEMPO and TIME.
+a hairline rule, then FORMAT, ENCODER (MP3s with an encoder's info tag),
+RATE, CHANNELS, OUTPUT, LEVEL, TEMPO and TIME (and MARK, when one's set).
 Everything except TEMPO is read from the file, the hardware or the playback
 clock:
 
@@ -217,6 +218,13 @@ clock:
 - Lossy files show the average bitrate over all audio packets, measured while
   decoding. `VBR` is shown when packet sizes vary by more than a CBR stream's
   padding byte (middle 90% of packets).
+- ENCODER is what an MP3's info tag (the Xing / Info header and LAME's
+  extension in its first frame) says about how it was made: the encoder,
+  its mode (`CBR`, `ABR 192`, `V0`, `preset standard`) and its lowpass
+  filter, e.g. `LAME 3.100 · V0 · lowpass 22.1 kHz`. The lowpass is the
+  shelf the spectrum shows, where the encoder cut everything above it.
+  Only what the tag says: FFmpeg writes the tag with the settings empty,
+  so it reads just `FFmpeg`; with no tag there's no field.
 - CHANNELS is the file's own count; playback uses the first two, and mono is
   played on both sides.
 
