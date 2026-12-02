@@ -88,6 +88,22 @@ fn walk_seen(since: f32, on: f32) -> f32 {
     return (walk_light(since, on) - walk_light(since - WALK_EYE_S, on)) / walk_light(WALK_EYE_S, on);
 }
 
+// The metronome's and strobe's strips run their own test at power-on, with
+// the matrix's: one lamp along the strip and back, once, quickly; then they
+// stand dark and leave the idling to the matrix.
+const STRIP_S: f32 = 0.45; // across the strip, each way
+
+fn strip_walk(i: i32, n: i32) -> f32 {
+    let t = u.w.x;
+    if (u.w.y <= 0.0 || t <= 0.0 || t > 2.0 * STRIP_S + 0.2) {
+        return 0.0;
+    }
+    let on = STRIP_S / f32(n);
+    let there = walk_seen(t - f32(i) * on, on);
+    let back = walk_seen(t - STRIP_S - f32(n - 1 - i) * on, on);
+    return WALK_LEVEL * u.w.y * min(there + back, 1.0);
+}
+
 // Where lamp (x, y) of a w x h matrix comes on each path: its step.
 
 // Rows: left to right along the top, back along the next, and so on down.
@@ -390,9 +406,13 @@ fn metronome(px: vec2<f32>) -> vec4<f32> {
     if (ri == rows / 2) {
         lit = max(v.x, v.z * 0.4);
     }
-    if (ci == 0 || ci == n - 1) {
+    // (q.z: powered, a tape in: the walls stand faintly lit.)
+    if ((ci == 0 || ci == n - 1) && u.q.z > 0.5) {
         lit = max(lit, 0.14 + 0.86 * v.y);
         tint = mix(theme.trace.rgb, theme.hot.rgb, v.y);
+    }
+    if (ri == rows / 2) {
+        lit = max(lit, strip_walk(ci, n));
     }
     if (lit > 0.0) {
         col = stroke(col, c * lit, tint);
@@ -440,6 +460,15 @@ fn strobe(px: vec2<f32>) -> vec4<f32> {
     col = stroke(col, c * 0.07, theme.grid.rgb);
     if (u.p.w > 0.5) {
         col = stroke(col, min(lit, 1.0) * 0.75, theme.trace.rgb);
+    }
+    // The power-on test, on the dots as they stand (the platter at rest).
+    let off = select(0.0, 2.0 * cols[0].x, k > 0);
+    let wi = floor((px.x - r.x) / pitch - off);
+    let wt = strip_walk(i32(wi), i32(n));
+    if (wt > 0.0) {
+        let center = vec2<f32>(r.x + (wi + 0.5 + off) * pitch, cy);
+        let cw = clamp(pitch * 0.34 + 0.5 - length(px - center), 0.0, 1.0);
+        col = stroke(col, cw * wt, theme.trace.rgb);
     }
     return vec4<f32>(col, 1.0);
 }

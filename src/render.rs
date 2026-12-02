@@ -337,8 +337,12 @@ pub struct FrameParams<'a> {
     pub meters: Option<MeterView<'a>>,
     pub spectrogram: Option<SpectrogramView<'a>>,
     pub overview: Option<OverviewView<'a>>,
-    /// Metronome columns (see main.rs Metro), drawn in the bottom-left margin.
-    pub metro: Option<&'a [[f32; 4]]>,
+    /// Metronome columns (see main.rs Metro), drawn in the bottom-left margin,
+    /// and whether it's powered (a tape in: its walls stand faintly lit).
+    pub metro: Option<(&'a [[f32; 4]], bool)>,
+    /// The power-on lamp test's clock and level (see OverviewView), for the
+    /// metronome and strobe strips' own quick test; None: off.
+    pub lamp_test: Option<(f32, f32)>,
     pub card: Option<CardView<'a>>,
     /// The waveform scope's readout (lane names, settings, trigger lanes).
     pub scope_text: Option<ScopeText>,
@@ -1666,6 +1670,8 @@ impl Renderer {
         });
         // Strobe: under the overview's left end, centered in the gap above
         // the panels (the lit arc of the platter's edge, by the lamp).
+        // The power-on lamp test, for the metronome's and strobe's strips.
+        let lamp_w = [p.lamp_test.map_or(0.0, |l| l.0), p.lamp_test.map_or(0.0, |l| l.1), 0.0, 0.0];
         let strobe_rect = match (&p.strobe, ov_rect) {
             (Some(sv), Some(ov)) => {
                 let ch = self.canvas_size.1 as f32;
@@ -1685,6 +1691,10 @@ impl Renderer {
                         [STROBE_DOTS as f32, k.max(1) as f32, pitch, sv.lamp as u32 as f32],
                         [line_px, p.grid as u32 as f32, 0.0, 3.0],
                         [1.0, 0.0, 0.0, 0.0],
+                        [0.0; 4],
+                        [0.0; 4],
+                        [0.0; 4],
+                        lamp_w,
                     ]),
                 );
                 // The pitch readout: in the margin to its left, in line with
@@ -1705,7 +1715,7 @@ impl Renderer {
         };
         // Metronome: bottom margin, flush with the left margin, centered on
         // the same line as the card.
-        let metro_rect = p.metro.and_then(|cols| {
+        let metro_rect = p.metro.and_then(|(cols, powered)| {
             let ch = self.canvas_size.1 as f32;
             let unit = ch / 2160.0;
             let bottom = [gonio_rect, Some(bar_rect), spec_rect, strip_rect]
@@ -1727,7 +1737,16 @@ impl Renderer {
             self.queue.write_buffer(
                 &self.metro_ubuf,
                 0,
-                bytes(&[rect, [n as f32, 0.0, pitch, rows], [line_px, p.grid as u32 as f32, 0.0, 2.0]]),
+                bytes(&[
+                    rect,
+                    [n as f32, 0.0, pitch, rows],
+                    [line_px, p.grid as u32 as f32, powered as u32 as f32, 2.0],
+                    [0.0; 4],
+                    [0.0; 4],
+                    [0.0; 4],
+                    [0.0; 4],
+                    lamp_w,
+                ]),
             );
             Some(rect)
         });

@@ -262,7 +262,10 @@ rows (along the top, back along the next, on down), diagonals (the zigzag a
 JPEG block is scanned in: slanting strokes ricocheting between the top and
 bottom edges, working across), a spiral (ring by ring to the middle, and
 unwinding) and columns (down one, up the next, across). Every path has every
-lamp on it once, so each takes the same time. No needle is drawn: there's
+lamp on it once, so each takes the same time. The metronome and the strobe's
+strip stand cold too (unlit dots, the metronome's walls dark), and at power-on
+each runs a quick test of its own alongside the matrix's first pass: one lamp
+across the strip and back, then dark, leaving the idling to the matrix. No needle is drawn: there's
 no tape to be at. It stops the moment a tape is on its way, and runs only
 on an empty deck: a tape played out stays in, dark. When a tape goes in it plays at
 once, and the overview comes up as soon as its envelope is measured (about

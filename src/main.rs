@@ -510,6 +510,8 @@ type TempoResult = (tempo::Reading, Option<tempo::BeatMap>);
 
 /// Metronome display: a single row of dots, a wall at each end.
 const METRO_COLS: usize = 41;
+/// The metronome with no tape: every lamp dark.
+const METRO_COLD: [[f32; 4]; METRO_COLS] = [[0.0; 4]; METRO_COLS];
 /// How long the ball's trail and a wall's flash take to fade (s).
 const METRO_TRAIL_S: f32 = 0.07;
 const METRO_FLASH_S: f32 = 0.16;
@@ -3000,7 +3002,16 @@ impl App {
             mid_side: self.k.lanes != Lanes::LeftRight,
             theme: self.k.theme,
             overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm, lamp_test, lamp_seed: self.lamp_seed, hover: self.drag_glow, latch, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
-            metro: metro_on.then_some(&self.metro.cols[..]),
+            // With no tape the metronome stands cold: unlit dots, its walls
+            // and resting ball dark, as the strobe's lamp and the bars are.
+            metro: if metro_on {
+                Some((&self.metro.cols[..], true))
+            } else if self.k.metronome && self.player.is_none() {
+                Some((&METRO_COLD[..], false))
+            } else {
+                None
+            },
+            lamp_test: lamp,
             // Not in compact mode: the strobe belongs to the full deck.
             strobe: (!self.k.compact)
                 .then(|| render::StrobeView { phases: &self.strobe.phases, lamp: self.player.is_some(), label: &strobe_label }),
