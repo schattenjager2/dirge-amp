@@ -43,7 +43,7 @@ is supersampled and the look doesn't change with window size.
 | A | average / envelope depth: 4 / 16 / 64 / 256 sweeps |
 | m | scope lanes: L/R or mid/side |
 | e | band focus: full / low / mid / high / stack (both panels and the correlation meter) |
-| c | scope CRT phosphor: physical beam with persistence (uses `p`) |
+| c | scope CRT phosphor: physical beam, as sharply focused as the vector trace, brightness from dwell time, with persistence (uses `p`) |
 | h | theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter |
 | v | meter strip on/off |
 | n / N | overview: dot matrix / frequency bands / off; N cycles its span: 15 s / 30 s / 1 min / 2 min |

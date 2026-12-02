@@ -84,6 +84,12 @@ struct Compact {
 pub const BAND_COLS: usize = 1024;
 /// Waveform scope: full scale as a fraction of each lane's half-height.
 pub const WAVE_HEADROOM: f32 = 0.88;
+/// Waveform phosphor: the beam's focus, as its spot's Gaussian sigma in
+/// line widths: its full width at half maximum (2.355 sigma) is the
+/// vector trace's stroke (two line widths), so the phosphor trace is as
+/// sharp, and differs only in what the phosphor adds (brightness from
+/// dwell time, and persistence).
+const WAVE_SPOT_SIGMA: f32 = 2.0 / 2.355;
 /// Waveform phosphor: beam energy per pixel of horizontal sweep.
 const WAVE_BEAM_ENERGY: f32 = 0.6;
 
@@ -1752,7 +1758,7 @@ impl Renderer {
         let g_size = GONIO_SIZE as f32;
         q.write_buffer(&self.beam_ubuf, 0, bytes(&[g_size, p.sigma, 1.0, g_size]));
         let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
-        q.write_buffer(&self.scope_beam_ubuf, 0, bytes(&[cw, 1.1 * line_px, 1.0, ch]));
+        q.write_buffer(&self.scope_beam_ubuf, 0, bytes(&[cw, WAVE_SPOT_SIGMA * line_px, 1.0, ch]));
         let g = gonio_rect.unwrap_or([0.0; 4]);
         q.write_buffer(
             &self.gonio_ubuf,
