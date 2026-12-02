@@ -19,7 +19,7 @@ struct OvU {
     rect: vec4<f32>,
     p: vec4<f32>, // x: visible columns, y: fraction past the current column, z: dot pitch, w: rows (odd)
     q: vec4<f32>, // x: line width, y: grid on, z: upcoming intensity, w: bands mode
-    r: vec4<f32>, // x: warm-up 0-1 (the display coming up when its data arrives); y: splices
+    r: vec4<f32>, // x: warm-up 0-1 (the display coming up when its data arrives); y: splices; z: the mark, in columns from the needle (w: set)
     s0: vec4<f32>, // splices between tracks, in columns from the needle (r.y of them)
     s1: vec4<f32>,
 };
@@ -52,6 +52,26 @@ fn splices(px: vec2<f32>) -> f32 {
         c = max(c, cov(px.x - (xc + s * u.p.z), u.q.x * 0.5));
     }
     return c * 0.2;
+}
+
+// The mark (the listener's own, not the tape's): a small notch at the top
+// and bottom edges, pointing in, like the index on a tape counter, so it
+// never reads as a splice.
+fn mark(px: vec2<f32>) -> f32 {
+    if (u.r.w < 0.5) {
+        return 0.0;
+    }
+    let r = u.rect;
+    let x = r.x + r.z * 0.5 + u.r.z * u.p.z;
+    let h = max(u.p.z * 1.2, 4.0 * u.q.x);
+    let dx = abs(px.x - x);
+    // Depth into the panel from the nearer edge.
+    let d = min(px.y - r.y, r.y + r.w - px.y);
+    if (d < 0.0 || d > h) {
+        return 0.0;
+    }
+    let hw = 0.6 * h * (1.0 - d / h);
+    return clamp(hw - dx + 0.5, 0.0, 1.0) * 0.6;
 }
 
 fn band_color(b: i32) -> vec3<f32> {
@@ -117,6 +137,11 @@ fn band_lanes(px: vec2<f32>) -> vec4<f32> {
     let sp = splices(px);
     if (sp > 0.0) {
         col = stroke(col, sp, theme.grid.rgb);
+        drawn = true;
+    }
+    let mk = mark(px);
+    if (mk > 0.0) {
+        col = stroke(col, mk, theme.grid.rgb);
         drawn = true;
     }
     // Playhead.
@@ -278,6 +303,11 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     let sp = splices(px);
     if (sp > 0.0) {
         col = stroke(col, sp, theme.grid.rgb);
+        drawn = true;
+    }
+    let mk = mark(px);
+    if (mk > 0.0) {
+        col = stroke(col, mk, theme.grid.rgb);
         drawn = true;
     }
     // Playhead.

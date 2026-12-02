@@ -216,6 +216,8 @@ pub struct OverviewView<'a> {
     /// Splices between tracks in view, in columns from the needle (+:
     /// ahead), each drawn as a hairline (up to OV_SPLICES).
     pub splices: &'a [f32],
+    /// The mark (`Q`), in columns from the needle, when it's on the panel.
+    pub mark: Option<f32>,
     /// Warm-up, 0-1: the lit dots come up over a moment when the overview's
     /// data first arrives (1 once it's running).
     pub warm: f32,
@@ -1462,7 +1464,7 @@ impl Renderer {
                     rect,
                     [cols as f32, ov.frac, pitch, if ov.bands { gap } else { rows.max(1) as f32 }],
                     [ov_line, p.grid as u32 as f32, 0.35, ov.bands as u32 as f32],
-                    [ov.warm, ov.splices.len().min(OV_SPLICES) as f32, 0.0, 0.0],
+                    [ov.warm, ov.splices.len().min(OV_SPLICES) as f32, ov.mark.unwrap_or(0.0), ov.mark.is_some() as u32 as f32],
                     splice_at(0),
                     splice_at(4),
                 ]),

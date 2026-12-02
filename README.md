@@ -25,6 +25,7 @@ is supersampled and the look doesn't change with window size.
 | space | play / pause (tap); hold for the tape: ↑ ↓ cue, release to drop the needle, esc cancels |
 | left / right | jog 5 s along the tape (shift: 30 s), across splices into the next or last track |
 | home | back to start |
+| q / Q | back to the mark / mark this place (one mark, anywhere on the tape) |
 | mouse | hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts, playing or paused) |
 | double-click | on the overview: drop the needle there (past a splice: on that track) |
 | , . < > | varispeed −/+0.1%, −/+1% (±8% range) |
@@ -134,6 +135,22 @@ nearest the needle first (an album in about 3 s; the same pass measures
 the tape's loudness for level matching). Before and after the tape, the
 strip is empty leader. Tracks at different sample rates still splice in
 time (their join in playback isn't gapless: the stream reopens).
+
+### The mark
+
+`Q` marks the place under the needle and `q` goes back to it, like the
+counter memory on a cassette deck or return-to-zero on a reel-to-reel: a
+passage to hear again, a transition to study. There is one mark, never a
+bank of cues: this is for listening, not performance. It's a place on the
+tape (a track and a frame in it), so it holds through varispeed, platter
+speed and reverse, and going back to it crosses splices the way a
+double-click does (instantly, for the track just left). Going back moves
+the tape, not the transport: playing, it plays on from the mark; stopped,
+the needle waits there. The overview shows it as a small notch at the top
+and bottom edges (the listener's own mark, not the tape's, so never a
+hairline like a splice), and the J-card as MARK, with the track when it's
+on another. It lasts as long as the tape: a new drop clears it, and it's
+never saved.
 
 ### Frequency bands
 

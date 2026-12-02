@@ -54,9 +54,10 @@ pub fn build(title: &str, more: bool, fields: &[(String, String)], rows: usize, 
         m.width_of(s, px) + TRACKING * u * n.saturating_sub(1) as f32
     };
     // Fields fill rows left to right, the last row taking any extra (so
-    // seven fold as the file's three over the playback path's four); a
-    // column is as wide as its widest field in any row.
-    let base = (fields.len() / rows).max(1);
+    // seven fold as the file's three over the playback path's four, and
+    // eight, with the mark, over its five); a column is as wide as its
+    // widest field in any row.
+    let base = (fields.len().saturating_sub(1) / rows).max(1);
     let place = |i: usize| {
         let r = (i / base).min(rows - 1);
         (r, i - r * base)
@@ -101,6 +102,18 @@ pub fn build(title: &str, more: bool, fields: &[(String, String)], rows: usize, 
         t.draw(value, x, value_y + dy, VALUE_PX * u, Align::Left, 0);
     }
     CardImage { image: t.image, rule: [right - w, rule_y, w] }
+}
+
+/// The mark's place: "2:14.3" in this track, "track 3 · 2:14.3" in
+/// another (to the tenth: it's for finding a place again).
+pub fn mark(track: Option<usize>, secs: f64) -> String {
+    let d = (secs.max(0.0) * 10.0) as u64;
+    let (s, tenth) = (d / 10, d % 10);
+    let t = if s >= 3600 { format!("{}:{:02}:{:02}.{tenth}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}.{tenth}", s / 60, s % 60) };
+    match track {
+        Some(n) => format!("track {n} \u{00b7} {t}"),
+        None => t,
+    }
 }
 
 /// "44.1 kHz", "48 kHz".
@@ -172,6 +185,8 @@ mod tests {
         assert_eq!(rate(96000), "96 kHz");
         assert_eq!(counter(187.9, 402.0), "3:07 / 6:42");
         assert_eq!(counter(724.0, 3733.0), "0:12:04 / 1:02:13");
+        assert_eq!(mark(None, 134.37), "2:14.3");
+        assert_eq!(mark(Some(3), 3725.0), "track 3 \u{00b7} 1:02:05.0");
         let wav = FileInfo { codec: "pcm_s24le".into(), bits: Some(24), ..Default::default() };
         assert_eq!(wav.encoding(), "24-bit PCM");
         let f32w = FileInfo { codec: "pcm_f32le".into(), bits: Some(32), ..Default::default() };

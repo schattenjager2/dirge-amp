@@ -49,6 +49,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   space        play / pause; hold for the tape (↑↓ cue, release to drop the needle, esc cancels)
                left/right   jog 5 s along the tape, across splices (shift: 30 s)
   home         back to start         tab          layout: both / left / right
+  q / Q        back to the mark / mark this place (one mark, anywhere on the tape)
   l            left panel: goniometer / polar / phase portrait / sample histogram / cycle return map / album art
   d            phase portrait delay 0.5 / 1 / 2 / 5 / 10 ms; histogram window 0.5 / 2 / 10 s / whole file
   s            histogram scale: linear / log (dBFS)
@@ -936,8 +937,12 @@ struct App {
     /// Last frame's tape around the needle, for a double-click past a
     /// splice.
     ov_tape: Option<OvTape>,
-    /// A needle drop waiting for its track to load: (tape index, frame).
-    needle_to: Option<(usize, f64)>,
+    /// A needle drop waiting for its track to load: (tape index, frame,
+    /// whether the record was turning: a drop doesn't start or stop it).
+    needle_to: Option<(usize, f64, bool)>,
+    /// The mark (`Q` sets it, `q` returns to it): one place on the tape, as
+    /// (tape index, frame), like a deck's counter memory. Gone with the tape.
+    mark: Option<(usize, f64)>,
     /// The overview's warm-up: when its data arrived after it stood cold
     /// (None: not warming), and whether it stood cold last frame.
     ov_warm: Option<Instant>,
@@ -1055,6 +1060,7 @@ impl App {
             ov_anchor: None,
             ov_tape: None,
             needle_to: None,
+            mark: None,
             gain_db: 0.0,
             gain_ramp: LEVEL_RAMP_S,
             drag_over: false,
@@ -1221,6 +1227,7 @@ impl App {
                     self.survey = Some(survey::Survey::start(paths, 0, self.k.crossover()));
                     self.ov_anchor = None;
                     self.needle_to = None;
+                    self.mark = None;
                     // The tracks kept or decoded ahead were the old tape's.
                     self.prev = None;
                     self.cur_track = None;
@@ -1357,7 +1364,7 @@ impl App {
         let prep = self.loading.take().unwrap();
         eprintln!("{}: {} Hz, {:.1} s", track.name, track.sample_rate, track.duration_secs());
         // Dropped onto this track past a splice: the needle goes down there.
-        let from = self.needle_to.take().filter(|&(i, _)| i == prep.index).map_or(0.0, |(_, f)| f);
+        let (from, playing) = self.needle_to.take().filter(|&(i, ..)| i == prep.index).map_or((0.0, true), |(_, f, pl)| (f, pl));
         // At the stream's rate, the record changes under the needle without
         // stopping the stream (adopted when the callback takes it up).
         if let Some(p) = &mut self.player {
@@ -1370,7 +1377,7 @@ impl App {
         self.player = None; // stop the old stream before opening a new one
         // A queued track belonged to the old stream; decode ahead again.
         self.next = None;
-        match Player::new(track, self.varispeed(), 10f64.powf(self.gain_db / 20.0), from) {
+        match Player::new(track, self.varispeed(), 10f64.powf(self.gain_db / 20.0), from, playing) {
             Ok(p) => {
                 self.player = Some(p);
                 self.adopt(prep);
@@ -1462,10 +1469,56 @@ impl App {
         });
         match at {
             Some((i, f)) if i != self.tape_pos => {
-                self.needle_to = Some((i, f));
+                self.needle_to = Some((i, f, p.is_playing()));
                 self.load(i);
             }
             _ => p.seek_to(p.audible_pos() + off * p.track.sample_rate as f64),
+        }
+    }
+
+    /// Where the mark is, for the card and the help pane: its time in this
+    /// track, or its track and time (just the track while that one's rate
+    /// isn't known yet).
+    fn mark_text(&self) -> Option<String> {
+        let (i, f) = self.mark?;
+        let here = i == self.tape_pos;
+        let rate = if here {
+            self.player.as_ref().map(|p| p.track.sample_rate)
+        } else {
+            match self.survey.as_ref().map(|sv| sv.get(i)) {
+                Some(survey::Slot::Ready { rate, .. }) => Some(rate),
+                _ => None,
+            }
+        };
+        Some(rate.map_or(format!("track {}", i + 1), |r| card::mark((!here).then_some(i + 1), f / r as f64)))
+    }
+
+    /// `Q`: mark the place under the needle (replacing any mark).
+    fn set_mark(&mut self) {
+        // Not mid-change: the needle is between records.
+        if self.loading.is_some() || self.dropping.is_some() {
+            return;
+        }
+        if let Some(p) = &self.player {
+            self.mark = Some((self.tape_pos, p.audible_pos()));
+        }
+    }
+
+    /// `q`: back to the mark, in this track or past a splice, playing or
+    /// stopped as the record was (a locate moves the tape, not the
+    /// transport), with the platter settled on the motor: a throw's coast
+    /// doesn't carry on from the mark. Nothing without a mark.
+    fn to_mark(&mut self) {
+        let (Some((i, f)), Some(p)) = (self.mark, &self.player) else { return };
+        if self.loading.is_some() || self.dropping.is_some() {
+            return;
+        }
+        p.settle();
+        if i == self.tape_pos {
+            p.seek_to(f);
+        } else {
+            self.needle_to = Some((i, f, p.is_playing()));
+            self.load(i);
         }
     }
 
@@ -1977,6 +2030,8 @@ impl App {
             "n" => self.k.overview = self.k.overview.next(),
             "j" => self.k.card = !self.k.card,
             "k" => self.keep(),
+            "q" => self.to_mark(),
+            "Q" => self.set_mark(),
             "x" => self.k.metronome = !self.k.metronome,
             "N" => self.k.overview_span = (self.k.overview_span + 1) % OVERVIEW_S.len(),
             // Named-key tokens for DIRGE_KEYS (never produced by typing).
@@ -2192,6 +2247,7 @@ impl App {
         let mut sg_pos: Option<(f64, f64)> = None;
         let mut ov_frac: Option<f32> = None;
         let mut ov_splices: Vec<f32> = Vec::new();
+        let mut ov_mark: Option<f32> = None;
         let mut ov_bands = false;
         let mut ov_n = 0;
         let mut metro_on = false;
@@ -2336,6 +2392,14 @@ impl App {
                     .filter(|&&(i, s, _)| i > 0 && ((s - t) / dt).abs() < (n / 2 + 1) as f64)
                     .map(|&(_, s, _)| ((s - t) / dt) as f32)
                     .collect();
+                // The mark, in columns from the needle, where it's on the
+                // panel (its track's place on the tape known).
+                ov_mark = self.mark.and_then(|(mi, mf)| {
+                    let &(_, s, l) = all.iter().find(|&&(i, ..)| i == mi)?;
+                    let (_, rate) = l?;
+                    let c = (s + mf / rate as f64 - t) / dt;
+                    (c.abs() < (n / 2 + 1) as f64).then_some(c as f32)
+                });
                 ov_frac = Some((t / dt - k_now) as f32);
                 ov_bands = bands;
                 ov_n = n;
@@ -2490,6 +2554,9 @@ impl App {
                 ("TEMPO".into(), self.tempo.as_ref().map_or("\u{00b7}\u{00b7}\u{00b7}".into(), |r| r.0.text())),
                 ("TIME".into(), card::counter(pos, t.duration_secs())),
             ];
+            if let Some(v) = self.mark_text() {
+                self.card_fields.push(("MARK".into(), v));
+            }
         } else if self.k.card {
             // No tape in the deck: the card says so, and what it takes. While
             // a drop is being read, it says that instead.
@@ -2532,7 +2599,7 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes != Lanes::LeftRight,
             theme: self.k.theme,
-            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm, splices: &ov_splices }),
+            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm, splices: &ov_splices, mark: ov_mark }),
             metro: metro_on.then_some(&self.metro.cols[..]),
             // Not in compact mode: the strobe belongs to the full deck.
             strobe: (!self.k.compact)
@@ -2647,6 +2714,7 @@ impl App {
             ("space", "play / pause  (hold: tape; ↑↓ cue, release to drop)".to_string()),
             ("← →", "jog 5 s along the tape  (shift: 30 s)".into()),
             ("home", "back to start".into()),
+            ("q Q", format!("mark          {}", self.mark_text().unwrap_or("none  (Q: mark here, q: back to it)".into()))),
             ("mouse", "hold the overview: hand on the record".into()),
             ("", "double-click it: drop the needle there".into()),
             (", .", format!("speed         {} {:+.1}%  (< > ±1%, / reverse, ; reset)", if self.reverse { "◀" } else { "▶" }, (self.speed - 1.0) * 100.0)),

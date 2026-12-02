@@ -399,6 +399,9 @@ struct Shared {
     gain_ramp: AtomicU64,
     /// Pending seek target as f64 bits; u64::MAX means none.
     seek: AtomicU64,
+    /// Set: the platter goes straight to the motor's speed at the next
+    /// buffer (a locate: whatever a throw left it doing is cancelled).
+    settle: AtomicBool,
     clock: Mutex<ClockSnap>,
     /// Track to continue into, sample-for-sample, when the current one ends
     /// (same sample rate only).
@@ -425,6 +428,7 @@ impl Shared {
             gain: AtomicU64::new(gain.to_bits()),
             gain_ramp: AtomicU64::new(0f64.to_bits()),
             seek: AtomicU64::new(u64::MAX),
+            settle: AtomicBool::new(false),
             clock: Mutex::new(ClockSnap {
                 pos: 0.0,
                 at: Instant::now(),
@@ -522,7 +526,9 @@ pub enum Advance {
 impl Player {
     /// `varispeed`: the set speed and direction to start at (see
     /// set_varispeed); `from`: where the needle goes down (frames).
-    pub fn new(track: Arc<Track>, varispeed: f64, gain: f64, from: f64) -> Result<Self, String> {
+    /// `playing`: whether the motor runs from the start (false: the needle
+    /// goes down on a stopped record, as after a locate while paused).
+    pub fn new(track: Arc<Track>, varispeed: f64, gain: f64, from: f64, playing: bool) -> Result<Self, String> {
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or("no audio output device")?;
 
@@ -534,6 +540,7 @@ impl Player {
             buffer_size: cpal::BufferSize::Default,
         };
         let shared = Arc::new(Shared::new(track.clone(), varispeed, gain));
+        shared.playing.store(playing, Ordering::Relaxed);
         if from > 0.0 {
             // Taken up by the first callback, before a sample is played.
             shared.seek.store(from.clamp(0.0, track.frames() as f64).to_bits(), Ordering::Relaxed);
@@ -685,6 +692,13 @@ impl Player {
         self.shared.playing.load(Ordering::Relaxed)
     }
 
+    /// Stop whatever the platter is coasting at (a throw) and put it on the
+    /// motor's speed at once: the set speed playing, standing still paused.
+    /// (A hand still on the record keeps it.)
+    pub fn settle(&self) {
+        self.shared.settle.store(true, Ordering::Relaxed);
+    }
+
     pub fn seek_to(&self, frames: f64) {
         let f = frames.clamp(0.0, self.track.frames() as f64);
         self.shared.seek.store(f.to_bits(), Ordering::Relaxed);
@@ -766,13 +780,15 @@ struct Deck {
 impl Deck {
     fn new(track: Arc<Track>, shared: &Shared, dev_sr: f64, channels: usize) -> Self {
         let vs = f64::from_bits(shared.varispeed.load(Ordering::Relaxed));
+        let playing = shared.playing.load(Ordering::Relaxed);
         Self {
             total: track.frames() as f64,
             step: track.sample_rate as f64 / dev_sr,
             track,
             pos: 0.0,
             generation: 0,
-            speed: vs,
+            // Paused from the start: the platter is standing still.
+            speed: if playing { vs } else { 0.0 },
             spinning_up: false,
             was_grabbed: false,
             was_playing: shared.playing.load(Ordering::Relaxed),
@@ -826,6 +842,9 @@ impl Deck {
         self.was_playing = playing;
         self.was_vs = vs;
         let goal = if motor { vs } else { 0.0 };
+        if shared.settle.swap(false, Ordering::Relaxed) && !grab {
+            self.spinning_up = false;
+        }
         if !grab && !self.spinning_up {
             self.speed = goal;
         }
@@ -1032,6 +1051,36 @@ mod tests {
         let (out, _) = run(&mut d, &sh, (3.0 * SR) as usize);
         assert_eq!(*out.last().unwrap(), 0.0);
         assert_eq!(sh.current.lock().unwrap().0, 1);
+    }
+
+    /// A locate (seek and settle) mid-throw: the coast stops there and the
+    /// record plays on from the place at the set speed (or stands still,
+    /// paused), at the next buffer.
+    #[test]
+    fn settle_cancels_a_throw() {
+        let a = track(|i| (i % 97) as f32 / 97.0, 2.0);
+        let (mut d, sh) = deck(&a, 1.0);
+        run(&mut d, &sh, 4096);
+        // Thrown: coasting fast, the motor still pulling it back.
+        d.speed = 3.0;
+        d.spinning_up = true;
+        sh.seek.store(20000f64.to_bits(), Ordering::Relaxed);
+        sh.settle.store(true, Ordering::Relaxed);
+        let (out, speeds) = run(&mut d, &sh, 2048);
+        assert!(speeds.iter().all(|&v| v == 1.0));
+        for (k, v) in out.iter().enumerate() {
+            assert_eq!(*v, a.frame(20000 + k as i64).0, "frame {k}");
+        }
+        // Paused, thrown backwards: it stands at the place.
+        sh.playing.store(false, Ordering::Relaxed);
+        run(&mut d, &sh, 2048);
+        d.speed = -2.0;
+        d.spinning_up = true;
+        sh.seek.store(30000f64.to_bits(), Ordering::Relaxed);
+        sh.settle.store(true, Ordering::Relaxed);
+        let (_, speeds) = run(&mut d, &sh, 2048);
+        assert!(speeds.iter().all(|&v| v == 0.0));
+        assert_eq!(d.pos, 30000.0);
     }
 
     /// Experiment: bars and momentary loudness through a direction flip and
