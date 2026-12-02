@@ -241,12 +241,26 @@ pub fn build_band_lanes(rect: [f32; 4], gap: f32, unit: f32, short: Option<f32>)
 
 /// The album art pane's caption, in the captions' ink: what the picture is,
 /// centered in `rect` (a strip below it), or a quiet "no art" in the middle
-/// of the pane.
+/// of the pane. With the album's title (its tag), that goes above in the
+/// values' ink, as a sleeve's title over the small print (shortened to fit).
 /// `px`: the text's size (canvas px).
-pub fn build_art_caption(text: &str, rect: [f32; 4], px: f32) -> TextImage {
+pub fn build_art_caption(album: Option<&str>, text: &str, rect: [f32; 4], px: f32) -> TextImage {
     let (w, h) = (rect[2].ceil().max(1.0) as u32, rect[3].ceil().max(1.0) as u32);
     let mut t = TextCanvas::new(w, h);
-    t.draw(text, rect[2] * 0.5, rect[3] * 0.5, px, Align::Center, 1);
+    let mid = rect[3] * 0.5;
+    match album {
+        Some(album) => {
+            let room = rect[2] * 0.92;
+            let mut s = album.to_string();
+            while t.width_of(&s, px) > room && s.chars().count() > 1 {
+                let n = s.chars().count();
+                s = s.chars().take(n.saturating_sub(2)).chain(['\u{2026}']).collect();
+            }
+            t.draw(&s, rect[2] * 0.5, mid - 0.8 * px, px, Align::Center, 0);
+            t.draw(text, rect[2] * 0.5, mid + 0.8 * px, px, Align::Center, 1);
+        }
+        None => t.draw(text, rect[2] * 0.5, mid, px, Align::Center, 1),
+    }
     t.image
 }
 

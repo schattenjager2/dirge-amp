@@ -326,6 +326,8 @@ pub struct ArtView<'a> {
     /// Still being looked for (the pane stays blank rather than saying
     /// there's none).
     pub pending: bool,
+    /// The playing track's album (its tag), over the picture's facts.
+    pub album: Option<&'a str>,
 }
 
 /// Live meter values for the strip (dB / LUFS; -200 = no reading).
@@ -1198,7 +1200,9 @@ impl Renderer {
         let pad = 36.0 * unit;
         // The caption at least COMPACT_LABEL_PX on screen.
         let cap_px = (22.0 * unit).max(COMPACT_LABEL_PX / self.shown());
-        let cap_h = 2.4 * cap_px;
+        // (Two lines with an album: its title over the picture's facts.)
+        let album = a.album.filter(|_| !a.pending);
+        let cap_h = if album.is_some() { 4.0 * cap_px } else { 2.4 * cap_px };
         let area = [rect[0] + pad, rect[1] + pad, rect[2] - 2.0 * pad, rect[3] - 2.0 * pad - cap_h];
         let (img, tex_size, enlarge) = match a.art {
             Some(art) => {
@@ -1254,10 +1258,10 @@ impl Renderer {
             (None, false) => "no art".to_string(),
         };
         let crect = if a.art.is_some() { [rect[0], rect[1] + rect[3] - pad - cap_h, rect[2], cap_h] } else { rect };
-        let key = format!("{text}{crect:?}");
+        let key = format!("{album:?}{text}{crect:?}");
         if key != self.art_text_key || self.art_text.is_none() {
             self.art_text_key = key;
-            let img = crate::labels::build_art_caption(&text, crect, cap_px);
+            let img = crate::labels::build_art_caption(album, &text, crect, cap_px);
             let old = self.art_text.take();
             self.art_text = Some(self.upload_text(old, &img, &self.art_text_ubuf));
         }

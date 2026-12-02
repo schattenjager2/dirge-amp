@@ -828,6 +828,22 @@ fn latch_at(t: f32) -> Option<f32> {
     (v >= 0.01).then_some(v)
 }
 
+/// The tape list's heading, from each track's (artist, album) tags: the
+/// album when every track is tagged with the same one ("Artist — Album"
+/// when they share an artist too); with any doubt (a track untagged, or two
+/// albums), none.
+fn tape_heading(tags: &[(Option<&str>, Option<&str>)]) -> Option<String> {
+    let (&(artist, album), rest) = tags.split_first()?;
+    let album = album?;
+    if rest.iter().any(|&(_, b)| b != Some(album)) {
+        return None;
+    }
+    Some(match artist {
+        Some(a) if rest.iter().all(|&(r, _)| r == Some(a)) => format!("{a} \u{2014} {album}"),
+        _ => album.to_string(),
+    })
+}
+
 /// Level matching: the loudness a tape is brought to (LUFS: the ReplayGain
 /// 2.0 reference), the true peak no boost may take it past (dBTP), and the
 /// dim switch (dB). Changes ramp: a key press over LEVEL_RAMP_S, the
@@ -1910,12 +1926,16 @@ impl App {
             .collect();
         let w = titles.iter().map(|t| t.chars().count()).max().unwrap_or(0).min(56);
         let start = cue.saturating_sub(TAPE_ROWS / 2).min(self.tape.len().saturating_sub(TAPE_ROWS));
-        self.tape
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(TAPE_ROWS)
-            .map(|(i, e)| {
+        // The album heads the list, as on a J-card, when the tape is one.
+        let heading = tape_heading(&self.tape.iter().map(|e| (e.artist.as_deref(), e.album.as_deref())).collect::<Vec<_>>());
+        let head = heading.map(|h| {
+            // (Its own width, the pane widening for it, up to a card title's.)
+            let h: String = if h.chars().count() > 64 { h.chars().take(63).chain(['…']).collect() } else { h };
+            [(String::new(), h), (String::new(), String::new())]
+        });
+        head.into_iter()
+            .flatten()
+            .chain(self.tape.iter().enumerate().skip(start).take(TAPE_ROWS).map(|(i, e)| {
                 let t = &titles[i];
                 let title: String = if t.chars().count() > w { t.chars().take(w - 1).chain(['…']).collect() } else { t.clone() };
                 let mark = if i == cue { '▸' } else { ' ' };
@@ -1925,7 +1945,7 @@ impl App {
                     format!("{mark} {:02}", i + 1),
                     format!("{title:<w$}  {:>5} {now} {kept}", e.secs.map(mmss).unwrap_or_default()),
                 )
-            })
+            }))
             .collect()
     }
 
@@ -2726,7 +2746,11 @@ impl App {
             strobe: (!self.k.compact)
                 .then(|| render::StrobeView { phases: &self.strobe.phases, lamp: self.player.is_some(), label: &strobe_label }),
             art: (self.k.left == LeftPanel::Art && self.k.layout != LayoutMode::Right && !self.k.compact)
-                .then(|| render::ArtView { art: self.art.as_ref().and_then(|a| a.as_deref()), pending: self.player.is_none() || self.art.is_none() }),
+                .then(|| render::ArtView {
+                    art: self.art.as_ref().and_then(|a| a.as_deref()),
+                    pending: self.player.is_none() || self.art.is_none(),
+                    album: self.player.as_ref().and_then(|p| p.track.info.album.as_deref()),
+                }),
             hist: hist_on.then(|| render::HistView {
                 scale: self.k.hist_scale,
                 rows: &self.hist_rows,
@@ -3225,6 +3249,24 @@ fn main() {
     el.set_control_flow(ControlFlow::Poll);
     let mut app = App::new(canvas, paths);
     el.run_app(&mut app).expect("run");
+}
+
+#[cfg(test)]
+mod heading_tests {
+    use super::*;
+
+    #[test]
+    fn one_album_or_nothing() {
+        let a = |ar: Option<&'static str>, al: Option<&'static str>| (ar, al);
+        assert_eq!(tape_heading(&[a(Some("Tom Waits"), Some("Rain Dogs")), a(Some("Tom Waits"), Some("Rain Dogs"))]).as_deref(), Some("Tom Waits \u{2014} Rain Dogs"));
+        // A compilation: one album, many artists.
+        assert_eq!(tape_heading(&[a(Some("A"), Some("Comp")), a(Some("B"), Some("Comp"))]).as_deref(), Some("Comp"));
+        // Any doubt: nothing.
+        assert_eq!(tape_heading(&[a(Some("A"), Some("X")), a(Some("A"), Some("Y"))]), None);
+        assert_eq!(tape_heading(&[a(Some("A"), Some("X")), a(Some("A"), None)]), None);
+        assert_eq!(tape_heading(&[a(Some("A"), None)]), None);
+        assert_eq!(tape_heading(&[]), None);
+    }
 }
 
 #[cfg(test)]

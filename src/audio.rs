@@ -41,6 +41,8 @@ pub struct FileInfo {
     pub kbps: Option<(f64, bool)>,
     pub title: Option<String>,
     pub artist: Option<String>,
+    /// The album, as tagged (never guessed from folder names).
+    pub album: Option<String>,
 }
 
 impl FileInfo {
@@ -156,6 +158,7 @@ pub fn decode(path: &Path) -> Result<Track, String> {
         match t.std_key {
             Some(K::TrackTitle) => info.title = Some(v),
             Some(K::Artist) => info.artist = Some(v),
+            Some(K::Album) => info.album = Some(v),
             _ => {}
         }
     }
@@ -224,6 +227,7 @@ pub struct TapeEntry {
     /// Title from tags, else the file name without extension.
     pub title: String,
     pub artist: Option<String>,
+    pub album: Option<String>,
     pub secs: Option<f64>,
     disc: Option<u32>,
     number: Option<u32>,
@@ -275,6 +279,7 @@ pub fn probe_entry(path: &Path) -> Option<TapeEntry> {
         match t.std_key {
             Some(K::TrackTitle) => info.title = Some(v),
             Some(K::Artist) => info.artist = Some(v),
+            Some(K::Album) => info.album = Some(v),
             Some(K::TrackNumber) => number = tag_number(&v),
             Some(K::DiscNumber) => disc = tag_number(&v),
             _ => {}
@@ -282,7 +287,7 @@ pub fn probe_entry(path: &Path) -> Option<TapeEntry> {
     }
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let title = if info.title.is_some() { info.title.clone().unwrap() } else { stem };
-    Some(TapeEntry { path: path.to_path_buf(), title, artist: info.artist, secs, disc, number })
+    Some(TapeEntry { path: path.to_path_buf(), title, artist: info.artist, album: info.album, secs, disc, number })
 }
 
 /// Compare strings with runs of digits compared as numbers ("2" < "10").

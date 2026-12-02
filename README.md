@@ -255,7 +255,8 @@ doesn't darken); smaller, it's enlarged by whole multiples of the screen's
 pixels with no smoothing, so a small picture looks small and crisp. The
 caption says what it is, like the card: `1400 × 1400 · JPEG · embedded`,
 `600 × 600 · JPEG · cover.jpg`. JPEG and PNG, with camera rotation flags
-honored.
+honored. When the track is tagged with its album, the title goes above,
+a shade brighter, as on a sleeve.
 
 ## Pop out
 
@@ -446,7 +447,9 @@ albums often carry one that only repeats their files.
 
 To change tracks, hold **space**: the track list appears (titles and lengths;
 the artist only when it differs between tracks), ▸ on the cue and • on the
-track playing. **↑ / ↓** move the cue while the music keeps playing;
+track playing. When every track is tagged with the same album, it heads the
+list as on a J-card (with the artist, when that's shared too); with any
+doubt (an untagged track, a second album) there's no heading. **↑ / ↓** move the cue while the music keeps playing;
 **releasing space drops the needle** on the cued track (the current one plays
 on until the new one is decoded, then cuts over). **Esc** while holding
 cancels. A quick tap of space is still play / pause (it acts on release, once
