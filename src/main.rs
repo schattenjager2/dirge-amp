@@ -808,14 +808,24 @@ const POP_OUT_EDGE: f64 = 8.0;
 /// and to fade (s).
 const DRAG_GLOW_IN_S: f32 = 0.04;
 const DRAG_GLOW_OUT_S: f32 = 0.12;
-/// A drop's acknowledgement: the card's border latches, snapping bright and
-/// falling with LATCH_S (gone in about 150 ms). It delays nothing.
-const LATCH_S: f32 = 0.05;
+/// A drop's acknowledgement: the card's border latches with a blink, like
+/// a catch going home: lit (LATCH_ON_S), dark (LATCH_GAP_S), lit again,
+/// then falling with LATCH_S. Hard edges, so it reads as an event, not a
+/// fade (about a third of a second in all). It delays nothing.
+const LATCH_ON_S: f32 = 0.06;
+const LATCH_GAP_S: f32 = 0.05;
+const LATCH_S: f32 = 0.06;
 
-/// The latch's level, 0-1, `t` s after a drop.
-fn latch_at(t: f32) -> f32 {
-    let v = (-t / LATCH_S).exp();
-    if v < 0.01 { 0.0 } else { v }
+/// The latch's level, 0-1, `t` s after a drop; None once it's over.
+fn latch_at(t: f32) -> Option<f32> {
+    if t < LATCH_ON_S {
+        return Some(1.0);
+    }
+    if t < LATCH_ON_S + LATCH_GAP_S {
+        return Some(0.0);
+    }
+    let v = (-(t - LATCH_ON_S - LATCH_GAP_S - LATCH_ON_S).max(0.0) / LATCH_S).exp();
+    (v >= 0.01).then_some(v)
 }
 
 /// Level matching: the loudness a tape is brought to (LUFS: the ReplayGain
@@ -2600,10 +2610,11 @@ impl App {
         if self.drop_hold {
             self.dropped_at = Some(now);
         }
-        let latch = self.dropped_at.map_or(0.0, |t| latch_at(now.duration_since(t).as_secs_f32()));
-        if latch == 0.0 {
+        let latch = self.dropped_at.and_then(|t| latch_at(now.duration_since(t).as_secs_f32()));
+        if latch.is_none() {
             self.dropped_at = None;
         }
+        let latch = latch.unwrap_or(0.0);
 
         let tau = if self.drag_over { DRAG_GLOW_IN_S } else { DRAG_GLOW_OUT_S };
         self.drag_glow += (self.drag_over as u32 as f32 - self.drag_glow) * (1.0 - (-dt / tau).exp());
@@ -3214,6 +3225,23 @@ fn main() {
     el.set_control_flow(ControlFlow::Poll);
     let mut app = App::new(canvas, paths);
     el.run_app(&mut app).expect("run");
+}
+
+#[cfg(test)]
+mod latch_tests {
+    use super::*;
+
+    #[test]
+    fn latch_blinks() {
+        assert_eq!(latch_at(0.0), Some(1.0));
+        assert_eq!(latch_at(0.05), Some(1.0));
+        assert_eq!(latch_at(0.08), Some(0.0)); // the dark beat: still on
+        assert_eq!(latch_at(0.12), Some(1.0));
+        assert_eq!(latch_at(0.17), Some(1.0));
+        let fall = latch_at(0.25).unwrap();
+        assert!(fall > 0.05 && fall < 0.5);
+        assert_eq!(latch_at(0.6), None);
+    }
 }
 
 #[cfg(test)]

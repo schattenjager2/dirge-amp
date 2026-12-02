@@ -34,7 +34,8 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     // border lights a pad (tape.z px) outside its text: a hairline frame
     // and the faintest wash, the tape's label ready to be replaced.
     let g = u.tape.y;
-    // A drop's latch (tape.w): the frame snaps bright, then falls.
+    // A drop's latch (tape.w): the frame blinks bright (lit, dark, lit),
+    // the label's wash with it, then falls.
     let latch = u.tape.w;
     let pad = select(0.0, u.tape.z, g > 0.002 || latch > 0.002);
     let e = vec4<f32>(r.x - pad, r.y - pad, r.z + 2.0 * pad, r.w + 2.0 * pad);
@@ -45,10 +46,10 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     if (pad > 0.0) {
         let lw = max(u.rule.w, 1.0);
         let d = min(min(px.x - e.x, e.x + e.z - px.x), min(px.y - e.y, e.y + e.w - px.y));
-        acc = over(acc, theme.trace.rgb, 0.035 * g + 0.02 * latch);
+        acc = over(acc, theme.trace.rgb, 0.035 * g + 0.045 * latch);
         let frame = clamp(lw * 0.5 + 0.5 - abs(d - lw * 0.5), 0.0, 1.0);
         let ink = mix(theme.grid.rgb, theme.trace.rgb, latch);
-        acc = over(acc, ink, frame * max(0.7 * g, latch));
+        acc = over(acc, ink, frame * max(0.7 * g, 0.85 * latch));
     }
 
     let rl = u.rule;
