@@ -41,7 +41,7 @@ use render::{BarsView, CardView, MeterView, OverviewView, SpectrogramView};
 use rta::{Resolution, Response, Rta};
 use spectrogram::Spectrogram;
 use render::{FrameParams, LayoutMode, LeftPanel, Renderer, RightPanel, Segment};
-use scope::{Acquisition, Band, Lanes, Scope, ScopeParams};
+use scope::{Acquisition, Band, Lanes, Scope, ScopeParams, Trigger};
 use theme::Theme;
 
 const HELP: &str = "\
@@ -57,7 +57,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   s            histogram scale: linear / log (dBFS)
   w            right panel: spectrum / waveform scope / spectrogram / bars (RTA)
   b            scope timebase 5 / 10 / 20 / 50 / 100 ms; spectrogram span 5 / 10 / 20 / 60 s
-  r            scope trigger: free-run / triggered
+  r            scope trigger: free-run / triggered / triggered on the low band
                bars: b = ⅓ octave / octave bands, r = fast / slow response
   a / A        acquisition: sample / average / envelope; A: depth 4-256 sweeps
   m            scope lanes: L/R or mid/side
@@ -175,7 +175,7 @@ struct Knobs {
     right: RightPanel,
     timebase: usize,
     span: usize,
-    trigger: bool,
+    trigger: Trigger,
     acquisition: Acquisition,
     depth: usize,
     lanes: Lanes,
@@ -237,7 +237,10 @@ impl Knobs {
             if k.compact_wave {
                 k.right = RightPanel::Scope;
                 k.timebase = 2;
-                k.trigger = true;
+                // (Always triggered here; on the low band if that's chosen.)
+                if k.trigger == Trigger::Free {
+                    k.trigger = Trigger::Trace;
+                }
                 k.band = Band::Full;
                 k.acquisition = Acquisition::Sample;
                 k.lanes = Lanes::Mono;
@@ -273,7 +276,11 @@ impl Knobs {
             format!("depth {}", DEPTH[self.depth]),
             format!("timebase_ms {}", TIMEBASE_MS[self.timebase]),
             format!("span_s {}", SPAN_S[self.span]),
-            format!("trigger {}", on(self.trigger)),
+            format!("trigger {}", match self.trigger {
+                Trigger::Free => "off",
+                Trigger::Trace => "on",
+                Trigger::Low => "low",
+            }),
             format!("phosphor {}", on(self.phosphor)),
             format!("persistence_ms {}", (PERSISTENCE[self.persistence] * 1000.0).round()),
             format!("zoom {}", ZOOM[self.zoom]),
@@ -336,7 +343,13 @@ impl Knobs {
             "depth" => self.depth = index_of(&DEPTH, v).unwrap_or(self.depth),
             "timebase_ms" => self.timebase = index_of(&TIMEBASE_MS, v).unwrap_or(self.timebase),
             "span_s" => self.span = index_of(&SPAN_S, v).unwrap_or(self.span),
-            "trigger" => self.trigger = flag(v),
+            "trigger" => {
+                self.trigger = match v {
+                    "on" => Trigger::Trace,
+                    "low" => Trigger::Low,
+                    _ => Trigger::Free,
+                }
+            }
             "phosphor" => self.phosphor = flag(v),
             "persistence_ms" => {
                 let ms: Vec<f32> = PERSISTENCE.iter().map(|p| (p * 1000.0).round()).collect();
@@ -1188,7 +1201,7 @@ impl App {
                 right: RightPanel::Spectrum,
                 timebase: 2,
                 span: 1,
-                trigger: false,
+                trigger: Trigger::Free,
                 acquisition: Acquisition::Sample,
                 depth: 1,
                 lanes: Lanes::LeftRight,
@@ -1798,12 +1811,19 @@ impl App {
             Acquisition::Average => parts.push(format!("avg {}", DEPTH[k.depth])),
             Acquisition::Envelope => parts.push(format!("env {}", DEPTH[k.depth])),
         }
-        parts.push(if k.trigger { "trig".into() } else { "free run".into() });
+        parts.push(match k.trigger {
+            Trigger::Free => "free run".into(),
+            Trigger::Trace => "trig".into(),
+            Trigger::Low => format!("trig low < {}", hz(xo.low_hz)),
+        });
+        // (▸: the lanes whose sweep starts rising through zero. Triggered
+        // on the low band, that's only a lane showing the low band.)
         let trig = match (k.trigger, k.band, k.lanes) {
-            (false, ..) => vec![],
-            (true, Band::Stack, _) => vec![2],
-            (true, _, Lanes::MidSide | Lanes::Mono) => vec![0],
-            (true, _, Lanes::LeftRight) => vec![0, 1],
+            (Trigger::Free, ..) => vec![],
+            (_, Band::Stack, _) => vec![2],
+            (Trigger::Low, Band::Full | Band::Mid | Band::High, _) => vec![],
+            (_, _, Lanes::MidSide | Lanes::Mono) => vec![0],
+            (_, _, Lanes::LeftRight) => vec![0, 1],
         };
         render::ScopeText { lanes, readout: parts.join("   ·   "), trig }
     }
@@ -2187,8 +2207,12 @@ impl App {
                         Response::Fast => Response::Slow,
                         Response::Slow => Response::Fast,
                     };
+                } else if self.k.compact && self.k.compact_wave {
+                    // Compact's waveform is always triggered: on the trace
+                    // or the low band.
+                    self.k.trigger = if self.k.view().trigger == Trigger::Low { Trigger::Trace } else { Trigger::Low };
                 } else {
-                    self.k.trigger = !self.k.trigger;
+                    self.k.trigger = self.k.trigger.next();
                 }
             }
             "a" => self.k.acquisition = self.k.acquisition.next(),
@@ -2993,7 +3017,11 @@ impl App {
                     Response::Slow => "slow  1 s",
                 })
             } else {
-                format!("trigger       {}", if k.trigger { "on" } else { "free-run" })
+                format!("trigger       {}", match k.trigger {
+                    Trigger::Free => "free-run",
+                    Trigger::Trace => "triggered",
+                    Trigger::Low => "triggered on the low band",
+                })
             }),
             ("a A", format!("acquisition   {}", match k.acquisition {
                 Acquisition::Sample => "sample".to_string(),
@@ -3078,7 +3106,11 @@ impl App {
                     RightPanel::Scope => format!(
                         "scope {} ms/div · {}",
                         TIMEBASE_MS[self.k.timebase] / 10.0,
-                        if self.k.trigger { "triggered" } else { "free-run" }
+                        match self.k.trigger {
+                            Trigger::Free => "free-run",
+                            Trigger::Trace => "triggered",
+                            Trigger::Low => "triggered on the low band",
+                        }
                     ),
                     RightPanel::Spectrogram => format!(
                         "spectrogram {} s · tilt {} dB/oct",

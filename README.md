@@ -38,7 +38,7 @@ is supersampled and the look doesn't change with window size.
 | s | histogram scale: linear / log (dBFS) |
 | w | right panel: spectrum / waveform scope / spectrogram / bars (RTA) |
 | b | scope timebase 5 / 10 / 20 / 50 / 100 ms across the screen; spectrogram span 5 / 10 / 20 / 60 s; bars: ⅓ octave / octave |
-| r | scope trigger: free-run / triggered; bars: response fast (125 ms) / slow (1 s) |
+| r | scope trigger: free-run / triggered / triggered on the low band; bars: response fast (125 ms) / slow (1 s) |
 | a | acquisition: sample / average / envelope |
 | A | average / envelope depth: 4 / 16 / 64 / 256 sweeps |
 | m | scope lanes: L/R or mid/side |
@@ -632,12 +632,18 @@ error is reported in the terminal and the last working version stays on screen.
   returns they carry on from there, at the record's real position.
 - Waveform scope: lane centers are zero, outer lines full scale, inner -6 dBFS.
   Triggered mode locks to the steepest rising zero crossing of the low-passed
-  mid signal within the previous 30 ms.
+  mid signal within the previous 30 ms. Triggered on the low band (`trig
+  low`), the crossing is found on the low band (below the crossover, 246 Hz)
+  whatever's shown: the bass cycle holds the frame still and the rest of the
+  sound rides on it, in its relation to the bass (as a scope's external
+  trigger would, fed the bass). Shown full range, triggering on the trace
+  instead lets the upper parts' crossings pull the start around.
 - The scope reads out its settings like a real one: each lane's name (L / R,
   M / S, or HIGH / MID / LOW), and along the bottom the time per division,
   vertical gain, band, acquisition and trigger mode (`2 ms/div · ×1 · trig`).
   A ▸ just outside the frame marks the zero line of each lane the trigger
-  watches; the sweep starts there, rising through zero. The graticule has two
+  watches; the sweep starts there, rising through zero (on the low band,
+  only a lane showing it gets one). The graticule has two
   weights: frame, zero and full-scale lines at full weight, the divisions and
   -6 dBFS lines quieter, so the trace leads. Both hide with the grid (g).
 - Acquisition modes follow digital storage scopes. Average is a cumulative

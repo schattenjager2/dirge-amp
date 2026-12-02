@@ -3,6 +3,29 @@
 
 use crate::analysis::{self, Audio, Crossover, Frames};
 
+/// Where each sweep starts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Trigger {
+    /// Wherever the clock says: the latest stretch, ending at the needle.
+    Free,
+    /// At the steepest rising zero crossing of the signal shown (its mid,
+    /// lightly smoothed), so a repeating wave stands still.
+    Trace,
+    /// The same, found on the low band (below the crossover), whatever's
+    /// shown: the bass holds the frame, and the rest rides on it.
+    Low,
+}
+
+impl Trigger {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Free => Self::Trace,
+            Self::Trace => Self::Low,
+            Self::Low => Self::Free,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Acquisition {
     /// The latest sweep, as captured.
@@ -64,7 +87,7 @@ impl Band {
 pub struct ScopeParams {
     pub span: f64,
     pub points: usize,
-    pub trigger: bool,
+    pub trigger: Trigger,
     pub lanes: Lanes,
     pub band: Band,
     pub crossover: Crossover,
@@ -139,8 +162,9 @@ impl Scope {
         let sr = track.rate();
         let step = p.span / (p.points - 1) as f64;
 
-        if p.band == Band::Full {
-            let start = analysis::sweep_start(track, sr, pos, p.span, p.trigger);
+        let trig = p.trigger != Trigger::Free;
+        if p.band == Band::Full && p.trigger != Trigger::Low {
+            let start = analysis::sweep_start(track, sr, pos, p.span, trig);
             self.sweep_stereo(track, start, step, p);
         } else {
             // Filter a padded excerpt covering the trigger search and sweep, so
@@ -152,7 +176,7 @@ impl Scope {
             let [low, mid, high] = analysis::split_bands(track, from, to, p.crossover);
             match p.band {
                 Band::Stack => {
-                    let start = analysis::sweep_start(&low, sr, pos, p.span, p.trigger);
+                    let start = analysis::sweep_start(&low, sr, pos, p.span, trig);
                     for i in 0..p.points {
                         let t = start + i as f64 * step;
                         for band in [&high, &mid, &low] {
@@ -161,13 +185,20 @@ impl Scope {
                         }
                     }
                 }
+                Band::Full => {
+                    // Shown whole, the sweep starting on the low band's
+                    // crossing.
+                    let start = analysis::sweep_start(&low, sr, pos, p.span, trig);
+                    self.sweep_stereo(track, start, step, p);
+                }
                 _ => {
                     let src = match p.band {
                         Band::Low => &low,
                         Band::Mid => &mid,
                         _ => &high,
                     };
-                    let start = analysis::sweep_start(src, sr, pos, p.span, p.trigger);
+                    let by = if p.trigger == Trigger::Low { &low } else { src };
+                    let start = analysis::sweep_start(by, sr, pos, p.span, trig);
                     self.sweep_stereo(src, start, step, p);
                 }
             }
@@ -227,7 +258,7 @@ mod tests {
         let p = ScopeParams {
             span: 960.0,
             points: 960,
-            trigger: false,
+            trigger: Trigger::Free,
             lanes: Lanes::MidSide,
             band: Band::Full,
             crossover: Crossover { low_hz: 246.0, high_hz: 2484.0 },
@@ -251,6 +282,60 @@ mod tests {
         assert!(fu > 10 * fd && bd > 10 * bu);
     }
 
+    /// Triggered on the low band, the bass holds the frame: a 60 Hz sine
+    /// under louder, unrelated upper tones starts every sweep at nearly the
+    /// same bass phase (rising through zero), with the full mix shown;
+    /// triggered on the trace, the upper tones' crossings pull the start
+    /// around.
+    #[test]
+    fn low_trigger_locks_to_the_bass() {
+        let sr = 48000u32;
+        let w = |f: f64, i: usize| (2.0 * std::f64::consts::PI * f * i as f64 / sr as f64).sin();
+        let samples = (0..sr as usize)
+            .flat_map(|i| {
+                let v = (0.3 * w(60.0, i) + 0.3 * w(731.0, i) + 0.25 * w(1173.0, i) + 0.2 * w(1619.0, i)) as f32;
+                [v, v]
+            })
+            .collect();
+        let t = Track { name: "t".into(), sample_rate: sr, samples, info: Default::default() };
+        let heard = Heard { track: &t, end: i64::MAX, rate: sr as f64, limit: f64::INFINITY };
+        // The 60 Hz phase at each sweep's start: the trace projected on one
+        // period of sine and cosine.
+        let spread = |trigger: Trigger| {
+            let p = ScopeParams {
+                span: 960.0,
+                points: 961,
+                trigger,
+                lanes: Lanes::Mono,
+                band: Band::Full,
+                crossover: Crossover { low_hz: 246.0, high_hz: 2484.0 },
+                acquisition: Acquisition::Sample,
+                depth: 1,
+            };
+            let phases: Vec<f64> = (0..20)
+                .map(|k| {
+                    let mut s = Scope::default();
+                    s.update(&heard, 20000.0 + k as f64 * 137.3, &p);
+                    let (mut si, mut co) = (0.0, 0.0);
+                    for (i, o) in s.out.iter().take(800).enumerate() {
+                        let a = 2.0 * std::f64::consts::PI * i as f64 / 800.0;
+                        si += o[0] as f64 * a.sin();
+                        co += o[0] as f64 * a.cos();
+                    }
+                    co.atan2(si)
+                })
+                .collect();
+            // Circular spread: how far the phases stray from their mean.
+            let (ms, mc) = phases.iter().fold((0.0, 0.0), |(s, c), p| (s + p.sin(), c + p.cos()));
+            let mean = ms.atan2(mc);
+            phases.iter().map(|p| (p - mean).sin().abs()).fold(0.0f64, f64::max)
+        };
+        let (low, trace) = (spread(Trigger::Low), spread(Trigger::Trace));
+        println!("60 Hz phase spread: low {low:.3}, trace {trace:.3}");
+        assert!(low < 0.1, "locked to the bass: {low}");
+        assert!(trace > 0.3, "the loud tone pulls the trace trigger around: {trace}");
+    }
+
     /// Mono: one lane, the mid signal.
     #[test]
     fn mono_is_one_mid_lane() {
@@ -261,7 +346,7 @@ mod tests {
         let p = ScopeParams {
             span: 960.0,
             points: 256,
-            trigger: false,
+            trigger: Trigger::Free,
             lanes: Lanes::Mono,
             band: Band::Full,
             crossover: Crossover { low_hz: 246.0, high_hz: 2484.0 },

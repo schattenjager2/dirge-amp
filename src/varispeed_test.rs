@@ -108,7 +108,7 @@ fn compare(track: &Arc<Track>, speed: f64, from: f64, tones: bool) -> Worst {
     let params = ScopeParams {
         span: 0.02 * sr,
         points: 1024,
-        trigger: false,
+        trigger: crate::scope::Trigger::Free,
         lanes: Lanes::MidSide,
         band: Band::Full,
         crossover: crate::analysis::Crossover { low_hz: 246.0, high_hz: 2484.0 },
