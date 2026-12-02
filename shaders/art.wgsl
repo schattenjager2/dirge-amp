@@ -38,7 +38,21 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     if (u.q.x > 0.5 && px.x >= m.x && px.y >= m.y && px.x < m.x + m.z && px.y < m.y + m.w) {
         // One texel per canvas pixel: exactly the pixels art.rs drew.
         let t = textureLoad(pic, vec2<i32>(floor(px - m.xy)), 0);
-        col = mix(col, t.rgb, t.a);
+        var c = t.rgb;
+        if (theme.mode.w > 0.5) {
+            // A monochrome display: only the picture's brightness, in the
+            // phosphor's light: the trace color up to its own luminance, then
+            // whitening toward the hot color, as a bright beam does.
+            let lw = vec3<f32>(0.2126, 0.7152, 0.0722);
+            let y = dot(c, lw);
+            let ty = dot(theme.trace.rgb, lw);
+            c = select(
+                mix(theme.trace.rgb, theme.hot.rgb, (y - ty) / (1.0 - ty)),
+                theme.trace.rgb * (y / ty),
+                y <= ty,
+            );
+        }
+        col = mix(col, c, t.a);
     }
     return vec4<f32>(col, 1.0);
 }

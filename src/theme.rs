@@ -237,6 +237,12 @@ impl Theme {
         }
     }
 
+    /// A monochrome display: the album art shows as its brightness in the
+    /// phosphor's own light, as a green-screen monitor showed any picture.
+    pub fn mono_art(self) -> bool {
+        self == Theme::P31
+    }
+
     /// 1-bit: pixels set fully on or off at presentation (see Bitmap).
     pub fn one_bit(self) -> bool {
         self == Theme::Bitmap
@@ -257,7 +263,7 @@ impl Theme {
             v(s.right, 0.0),
             v(s.peak, 0.0),
             v(s.neg, 0.0),
-            [s.ink as u32 as f32, s.stereo_hue as u32 as f32, self.one_bit() as u32 as f32, 0.0],
+            [s.ink as u32 as f32, s.stereo_hue as u32 as f32, self.one_bit() as u32 as f32, self.mono_art() as u32 as f32],
             v(s.bands[0], 0.0),
             v(s.bands[1], 0.0),
             v(s.bands[2], 0.0),

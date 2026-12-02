@@ -13,7 +13,7 @@ struct Theme {
     right: vec4<f32>,
     peak: vec4<f32>,
     neg: vec4<f32>,
-    mode: vec4<f32>,  // x: ink (1) or emissive (0); y: stereo hue; z: 1-bit
+    mode: vec4<f32>,  // x: ink (1) or emissive (0); y: stereo hue; z: 1-bit; w: monochrome art
     band_lo: vec4<f32>, // band overview lane colors
     band_mid: vec4<f32>,
     band_hi: vec4<f32>,

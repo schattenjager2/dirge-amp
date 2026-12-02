@@ -74,7 +74,7 @@ noise, flicker, chromatic aberration).
 | theme | reference | behavior |
 | --- | --- | --- |
 | Ice | modern lab analyzer | cool, neutral; hot traces go white |
-| P31 | green phosphor of classic analog scopes | stays green when hot; green is where the eye resolves most detail in dim light |
+| P31 | green phosphor of classic analog scopes | stays green when hot; green is where the eye resolves most detail in dim light; a monochrome display, so album art shows as its brightness in the phosphor's light, as on a green-screen monitor |
 | P7 | two-layer radar phosphor | fast blue-white flash plus slow yellow-green afterglow (4x the persistence time): hue shows the signal's age |
 | Stereo Pair | channel color coding, RCA convention | right red, left blue; goniometer beam hue follows stereo position; mid/side lanes: mid neutral, side between |
 | Sodium | amber gas discharge | narrow-band amber that deepens rather than whitening |
