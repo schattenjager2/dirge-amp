@@ -17,7 +17,7 @@ use crate::analysis::{Audio, Frames};
 use crate::audio::Track;
 
 /// Block size for stored K-weighted energies (10 ms resolution).
-const BLOCK_SECS: f64 = 0.010;
+pub const BLOCK_SECS: f64 = 0.010;
 /// Absolute gate for integrated loudness and LRA.
 const ABS_GATE_LUFS: f64 = -70.0;
 

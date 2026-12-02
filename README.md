@@ -46,7 +46,7 @@ is supersampled and the look doesn't change with window size.
 | c | scope CRT phosphor: physical beam with persistence (uses `p`) |
 | h | theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter |
 | v | meter strip on/off |
-| n / N | overview: dot matrix / frequency bands / off; N cycles its span: 30 s / 1 min / 2 min |
+| n / N | overview: dot matrix / frequency bands / off; N cycles its span: 15 s / 30 s / 1 min / 2 min |
 | j | file card on/off |
 | x | metronome on/off: a ball meeting a wall on every beat of the measured grid |
 | k | keep: add / remove the track on today's shortlist (M3U8) |
@@ -192,6 +192,10 @@ the upper lanes nearly empty.
   and 2.5 kHz), computed for the whole file in the background pass.
 - Each column is the loudest 10 ms RMS of that band within its slice of
   track time, so transients stay sharp at the 2-minute span.
+- No column is finer than three of those 10 ms blocks: at the 15 s span the
+  lanes draw fewer, wider columns (about 500 across), since finer ones
+  would hold one block or two by the arithmetic, a texture that isn't the
+  music's. The dot matrix (about 60 ms a column at 15 s) is unaffected.
 - Fixed scale, -36 to 0 dBFS RMS, with no per-track gain: quiet music looks
   quiet. With the grid on, each lane shows its baseline and the -18 dB line.
 - Lanes are told apart by position, so every theme reads; color is a second

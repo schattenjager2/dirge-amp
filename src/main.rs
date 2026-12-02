@@ -64,7 +64,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   c            scope CRT phosphor (beam + persistence)
   h            theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter
   v            meter strip on/off
-  n / N        overview: dot matrix / frequency bands / off; N: span 30 s / 1 min / 2 min
+  n / N        overview: dot matrix / frequency bands / off; N: span 15 s / 30 s / 1 min / 2 min
   mouse        hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts)
                double-click the overview: drop the needle there (past a splice: on that track)
   , . < > / ;  varispeed -/+0.1%, -/+1% (within ±8%); / reverse; ; back to 1x
@@ -89,7 +89,12 @@ const ZOOM: [f32; 3] = [1.0, 2.0, 4.0];
 const TIMEBASE_MS: [f64; 5] = [5.0, 10.0, 20.0, 50.0, 100.0];
 const DEPTH: [u32; 4] = [4, 16, 64, 256];
 const SPAN_S: [f64; 4] = [5.0, 10.0, 20.0, 60.0];
-const OVERVIEW_S: [f64; 3] = [30.0, 60.0, 120.0];
+const OVERVIEW_S: [f64; 4] = [15.0, 30.0, 60.0, 120.0];
+/// The overview's columns never get finer than this many of the
+/// analysis's blocks (meters::BLOCK_SECS) each: finer, neighbouring columns
+/// would hold one block or two by the arithmetic, a texture that isn't the
+/// music's. (It binds the band lanes at 15 s: fewer, wider columns.)
+const OV_MIN_BLOCKS: f64 = 3.0;
 
 /// Top-margin overview: the dot-matrix level display, the analytical
 /// three-band lanes, or nothing.
@@ -1189,7 +1194,7 @@ impl App {
                 theme: Theme::Ice,
                 meters: true,
                 overview: OverviewMode::Dots,
-                overview_span: 1,
+                overview_span: 2,
                 card: true,
                 metronome: true,
                 bars_res: Resolution::Third,
@@ -1638,6 +1643,14 @@ impl App {
                 eprintln!("wind off at {:.2} s ({})", p.audible_pos() / p.track.sample_rate as f64, p.track.name);
             }
         }
+    }
+
+    /// The overview's columns: as many as fit the panel, but none finer
+    /// than OV_MIN_BLOCKS analysis blocks.
+    fn ov_cols(&self, bands: bool) -> usize {
+        let fit = self.renderer.as_ref().map_or(if bands { render::BAND_COLS } else { render::OVERVIEW_COLS }, |r| r.overview_cols(bands));
+        let finest = (OVERVIEW_S[self.k.overview_span] / (OV_MIN_BLOCKS * meters::BLOCK_SECS)).floor() as usize;
+        fit.min(finest).max(16)
     }
 
     /// `Q`: mark the place under the needle (replacing any mark).
@@ -2530,7 +2543,7 @@ impl App {
                 // mid-panel.
                 let bands = mode == OverviewMode::Bands;
                 // Fewer, longer columns in a small window (same span).
-                let n = self.renderer.as_ref().map_or(if bands { render::BAND_COLS } else { render::OVERVIEW_COLS }, |r| r.overview_cols(bands));
+                let n = self.ov_cols(bands);
                 // (Whole seconds, so column edges are exact; see tape_columns.)
                 let span_s = OVERVIEW_S[self.k.overview_span] as u32;
                 let dt = span_s as f64 / n as f64;
@@ -2656,7 +2669,7 @@ impl App {
         let ov_waiting = ov_frac.is_none();
         if ov_waiting && self.k.overview != OverviewMode::Off {
             let bands = self.k.overview == OverviewMode::Bands;
-            let n = self.renderer.as_ref().map_or(if bands { render::BAND_COLS } else { render::OVERVIEW_COLS }, |r| r.overview_cols(bands));
+            let n = self.ov_cols(bands);
             self.ov_cols.clear();
             self.ov_cols.resize(n + 3, [0.0; 4]);
             ov_frac = Some(0.0);
