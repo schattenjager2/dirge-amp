@@ -69,6 +69,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   mouse        hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts)
                double-click the overview: drop the needle there (past a splice: on that track)
                wheel over the overview: jog 1 s of tape a notch (down: forward, up: back)
+               right-click the overview: its span, as N
   , . < > / ;  varispeed -/+0.1%, -/+1% (within ±8%); / reverse; ; back to 1x
   '            platter: normal / 45 played at 33 (-25.9%) / half speed (the pitch works around it)
   j            file card on/off (format, rate, channels, output, tempo, time)
@@ -1655,14 +1656,28 @@ impl App {
     /// The mouse wheel turned over the overview: `notches` (down positive:
     /// forward, as through a page; fractions add up), a thumb on the reel.
     fn wheel_turned(&mut self, notches: f64) {
-        let (Some(r), Some(_)) = (&self.renderer, &self.player) else { return };
-        let (Some([x, y]), Some(rect)) = (r.window_to_canvas(self.cursor[0], self.cursor[1]), r.overview_rect()) else {
-            return;
-        };
-        if x < rect[0] || x > rect[0] + rect[2] || y < rect[1] || y > rect[1] + rect[3] {
-            return;
+        if self.player.is_some() && self.over_overview() {
+            self.wheel += notches;
         }
-        self.wheel += notches;
+    }
+
+    /// Whether the cursor is over the overview strip.
+    fn over_overview(&self) -> bool {
+        let Some(r) = &self.renderer else { return false };
+        let (Some([x, y]), Some(rect)) = (r.window_to_canvas(self.cursor[0], self.cursor[1]), r.overview_rect()) else {
+            return false;
+        };
+        x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
+    }
+
+    /// A right click on the overview: its next span (15 s, 30 s, 1 min,
+    /// 2 min, round again), as `N` does: wider for the shape of the tape,
+    /// closer for a beat, without leaving the mouse. Not while a hand is on
+    /// the record.
+    fn span_click(&mut self) {
+        if self.grab.is_none() && self.over_overview() {
+            self.k.overview_span = (self.k.overview_span + 1) % OVERVIEW_S.len();
+        }
     }
 
     /// Each frame: the wheel's whole notches, all of this frame's in one
@@ -3199,6 +3214,7 @@ impl App {
             ("mouse", "hold the overview: hand on the record".into()),
             ("", "double-click it: drop the needle there".into()),
             ("", "wheel over it: jog 1 s a notch".into()),
+            ("", "right-click it: span, as N".into()),
             (", .", format!("speed         {} {:+.1}%  (< > ±1%, / reverse, ; reset)", if self.reverse { "◀" } else { "▶" }, (self.speed - 1.0) * 100.0)),
             ("'", format!("platter       {}", match self.platter {
                 Platter::Normal => "normal",
@@ -3496,6 +3512,7 @@ impl ApplicationHandler for App {
                     -p.y / (WHEEL_PX * self.window.as_ref().map_or(1.0, |w| w.scale_factor()))
                 }
             }),
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => self.span_click(),
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
                 ElementState::Pressed => self.mouse_down(),
                 ElementState::Released => self.hand_up(),
