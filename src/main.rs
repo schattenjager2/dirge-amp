@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId, WindowLevel};
@@ -68,6 +68,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   n / N        overview: dot matrix / frequency bands / off; N: span 15 s / 30 s / 1 min / 2 min
   mouse        hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts)
                double-click the overview: drop the needle there (past a splice: on that track)
+               wheel over the overview: jog 1 s of tape a notch (down: forward, up: back)
   , . < > / ;  varispeed -/+0.1%, -/+1% (within ±8%); / reverse; ; back to 1x
   '            platter: normal / 45 played at 33 (-25.9%) / half speed (the pitch works around it)
   j            file card on/off (format, rate, channels, output, tempo, time)
@@ -902,6 +903,15 @@ const SCRATCH_S_PER_PX: f64 = 0.006;
 /// are a double-click: drop the needle where the second one landed.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const DOUBLE_CLICK_PX: f32 = 8.0;
+/// The mouse wheel over the overview: a second of tape per notch (tape
+/// time, as the arrows' jogs and the overview's span are).
+const WHEEL_NOTCH_S: f64 = 1.0;
+/// A pixel-scrolling device (touchpad, free-spinning wheel): logical px of
+/// travel per notch.
+const WHEEL_PX: f64 = 40.0;
+/// How long the wheel's last jog counts as where the needle is, while the
+/// heard position catches up with it.
+const WHEEL_AIM_FOR: Duration = Duration::from_millis(300);
 
 /// How long space must be held before the tape pane appears (shorter is a
 /// tap: play / pause).
@@ -961,6 +971,12 @@ struct App {
     /// The last press on the overview (when, window px): a second one soon
     /// after, nearby, drops the needle there.
     last_press: Option<(Instant, [f32; 2])>,
+    /// The mouse wheel over the overview: notches turned, not yet jogged
+    /// (fractions from fine wheels and touchpads wait for a whole one).
+    wheel: f64,
+    /// Where the wheel's last jog was headed on the tape (s), and when: the
+    /// next notch counts from there while the heard position catches up.
+    wheel_aim: Option<(f64, Instant)>,
     /// Fullscreen hides the cursor; moving the mouse shows it until it's
     /// been still for CURSOR_HIDE (never while a hand is on the record).
     cursor_shown_at: Option<Instant>,
@@ -1113,6 +1129,8 @@ impl App {
             grab: None,
             scratch_pending: false,
             last_press: None,
+            wheel: 0.0,
+            wheel_aim: None,
             speed: 1.0,
             platter: Platter::default(),
             reverse: false,
@@ -1562,11 +1580,20 @@ impl App {
         true
     }
 
+    /// Tape time (s) under the needle, as heard: None while the overview's
+    /// tape isn't this track's yet.
+    fn tape_time(&self) -> Option<f64> {
+        let p = self.player.as_ref()?;
+        let ov = self.ov_tape.as_ref().filter(|ov| ov.cur == self.tape_pos)?;
+        Some(ov.start + p.audible_pos() / p.track.sample_rate as f64)
+    }
+
     /// Drop the needle `off` s of tape from where it is: in this track, or
     /// past a splice, that track, loaded with the needle there. A jump past
     /// the tape's ends stops at them (as far as the tracks are measured).
-    fn drop_needle(&mut self, off: f64) {
-        let Some(p) = &self.player else { return };
+    /// Returns the tape time it went to, where that's known.
+    fn drop_needle(&mut self, off: f64) -> Option<f64> {
+        let p = self.player.as_ref()?;
         let at = self.ov_tape.as_ref().filter(|ov| ov.cur == self.tape_pos).and_then(|ov| {
             let t = ov.start + p.audible_pos() / p.track.sample_rate as f64 + off;
             // No further than the known tape's ends: its first frame, or
@@ -1576,16 +1603,63 @@ impl App {
             let &(_, s_end, f_end, r_end) = known.last()?;
             let t = t.clamp(lo, s_end + (f_end as f64 - 1.0) / r_end as f64);
             known.iter().find_map(|&(i, s, f, r)| {
-                (t >= s && t < s + f as f64 / r as f64).then_some((i, ((t - s) * r as f64).min(f as f64 - 1.0)))
+                (t >= s && t < s + f as f64 / r as f64).then_some((i, ((t - s) * r as f64).min(f as f64 - 1.0), t))
             })
         });
         match at {
-            Some((i, f)) if i != self.tape_pos => {
+            Some((i, f, t)) if i != self.tape_pos => {
                 self.needle_to = Some((i, f, p.is_playing()));
                 self.load(i);
+                Some(t)
             }
-            _ => p.seek_to(p.audible_pos() + off * p.track.sample_rate as f64),
+            Some((_, _, t)) => {
+                p.seek_to(p.audible_pos() + off * p.track.sample_rate as f64);
+                Some(t)
+            }
+            None => {
+                p.seek_to(p.audible_pos() + off * p.track.sample_rate as f64);
+                None
+            }
         }
+    }
+
+    /// The mouse wheel turned over the overview: `notches` (down positive:
+    /// forward, as through a page; fractions add up), a thumb on the reel.
+    fn wheel_turned(&mut self, notches: f64) {
+        let (Some(r), Some(_)) = (&self.renderer, &self.player) else { return };
+        let (Some([x, y]), Some(rect)) = (r.window_to_canvas(self.cursor[0], self.cursor[1]), r.overview_rect()) else {
+            return;
+        };
+        if x < rect[0] || x > rect[0] + rect[2] || y < rect[1] || y > rect[1] + rect[3] {
+            return;
+        }
+        self.wheel += notches;
+    }
+
+    /// Each frame: the wheel's whole notches, all of this frame's in one
+    /// jog of a second of tape each (a quick spin is one clean jump, not a
+    /// stutter). Not while a hand holds the tape (the record, the held
+    /// space bar, a winding arrow); held back while a track loads.
+    fn wheel_jog(&mut self) {
+        if self.grab.is_some() || self.space_at.is_some() || self.cue.is_some() || self.hold.is_some() {
+            self.wheel = 0.0;
+            return;
+        }
+        let n = self.wheel.trunc();
+        if n == 0.0 || self.loading.is_some() || self.needle_to.is_some() {
+            return;
+        }
+        let Some(heard) = self.tape_time() else { return };
+        self.wheel -= n;
+        // A jog takes a moment to be heard: from the last one's aim (carried
+        // on by the tape running since) while that's recent.
+        let run = self.player.as_ref().map_or(0.0, |p| if p.is_playing() { self.varispeed() } else { 0.0 });
+        let from = match self.wheel_aim {
+            Some((t, at)) if at.elapsed() < WHEEL_AIM_FOR => t + at.elapsed().as_secs_f64() * run,
+            _ => heard,
+        };
+        let to = self.drop_needle(from + n * WHEEL_NOTCH_S - heard);
+        self.wheel_aim = to.map(|t| (t, Instant::now()));
     }
 
     /// Where the mark is, for the card and the help pane: its time in this
@@ -2139,6 +2213,12 @@ impl App {
                 self.wind_stop();
                 self.lift_test = false;
             }
+            // DIRGE_KEYS "wheel:N": N notches of the wheel over the overview.
+            c if c.starts_with("wheel:") => {
+                if let Ok(n) = c[6..].parse::<f64>() {
+                    self.wheel += n;
+                }
+            }
             c if c.starts_with("drop:") => {
                 if let Ok(off) = c[5..].parse() {
                     self.drop_needle(off);
@@ -2417,6 +2497,7 @@ impl App {
             self.run_pending_keys();
         }
         self.wind();
+        self.wheel_jog();
         self.apply_level();
         let view = self.k.view();
         let real = std::mem::replace(&mut self.k, view);
@@ -2957,6 +3038,7 @@ impl App {
             ("q Q", format!("mark          {}", self.mark_text().unwrap_or("none  (Q: mark here, q: back to it)".into()))),
             ("mouse", "hold the overview: hand on the record".into()),
             ("", "double-click it: drop the needle there".into()),
+            ("", "wheel over it: jog 1 s a notch".into()),
             (", .", format!("speed         {} {:+.1}%  (< > ±1%, / reverse, ; reset)", if self.reverse { "◀" } else { "▶" }, (self.speed - 1.0) * 100.0)),
             ("'", format!("platter       {}", match self.platter {
                 Platter::Normal => "normal",
@@ -3245,6 +3327,14 @@ impl ApplicationHandler for App {
                     self.steer();
                 }
             }
+            // Up (away): back; down: forward. A pixel-scrolling device's
+            // travel counts in notches of WHEEL_PX px.
+            WindowEvent::MouseWheel { delta, .. } => self.wheel_turned(match delta {
+                MouseScrollDelta::LineDelta(_, y) => -y as f64,
+                MouseScrollDelta::PixelDelta(p) => {
+                    -p.y / (WHEEL_PX * self.window.as_ref().map_or(1.0, |w| w.scale_factor()))
+                }
+            }),
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
                 ElementState::Pressed => self.mouse_down(),
                 ElementState::Released => self.hand_up(),

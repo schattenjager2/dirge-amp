@@ -28,6 +28,7 @@ is supersampled and the look doesn't change with window size.
 | q / Q | back to the mark / mark this place (one mark, anywhere on the tape) |
 | mouse | hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts, playing or paused) |
 | double-click | on the overview: drop the needle there (past a splice: on that track) |
+| wheel | on the overview: jog 1 s of tape per notch (down: forward, up: back; across splices) |
 | , . < > | varispeed −/+0.1%, −/+1% (±8% range) |
 | / | reverse |
 | ; | back to 1x |
