@@ -1301,7 +1301,8 @@ impl App {
         // done; winding back, the track behind is made ready the same way,
         // in place of the one kept.)
         let winding = self.hold.is_some_and(|_| self.winding.is_some());
-        if winding && self.hold.is_some_and(|(d, _)| d < 0.0) {
+        let backwards = self.player.as_ref().is_some_and(|p| p.is_playing() && p.speed() < 0.0);
+        if (winding && self.hold.is_some_and(|(d, _)| d < 0.0)) || (backwards && !winding) {
             if let Some(behind) = self.tape_pos.checked_sub(1) {
                 if self.prev.as_ref().is_none_or(|p| p.index != behind) {
                     self.prev = Some(Prep::spawn(behind, &self.tape[behind].path, self.k.crossover()));
@@ -1554,11 +1555,14 @@ impl App {
     /// track with nothing queued (the start, winding back), the needle goes
     /// down on the next (the previous one's end) and the wind runs on.
     fn wind(&mut self) {
-        let Some((dir, at)) = self.hold else { return };
-        if at.elapsed().as_secs_f64() < WIND_HOLD_S {
-            return;
-        }
         let Some(p) = &self.player else { return };
+        // Played backwards, the record runs on into the track before (the
+        // deck waits at this one's start for it), as winding back does.
+        p.set_more_behind(self.tape_pos > 0);
+        let Some((dir, _)) = self.hold.filter(|(_, at)| at.elapsed().as_secs_f64() >= WIND_HOLD_S) else {
+            self.cross_splice();
+            return;
+        };
         let lifted = self.mods.shift_key() || self.lift_test;
         if self.winding != Some(lifted) {
             eprintln!("{} {} at {:.2} s ({})", if lifted { "fast wind" } else { "cue" }, if dir > 0.0 { "\u{25b6}" } else { "\u{25c0}" }, p.audible_pos() / p.track.sample_rate as f64, p.track.name);
@@ -1567,6 +1571,14 @@ impl App {
             self.winding = Some(lifted);
         }
         p.set_wind(dir * if lifted { audio::LIFTED_SPEED } else { audio::CUE_SPEED }, lifted);
+        self.cross_splice();
+    }
+
+    /// The deck run up against this track's edge (winding, or played
+    /// backwards to its start) with the tape going on past it: the needle
+    /// goes down on the next track's start (the previous one's end).
+    fn cross_splice(&mut self) {
+        let Some(p) = &self.player else { return };
         if self.loading.is_some() || self.dropping.is_some() {
             return;
         }

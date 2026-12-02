@@ -412,6 +412,9 @@ struct Shared {
     /// lifted off the heads (fast wind: silent).
     wind: AtomicU64,
     lifted: AtomicBool,
+    /// There's a track before this one on the tape: played backwards, the
+    /// record waits at its start for it (at the edge) instead of stopping.
+    more_behind: AtomicBool,
     /// Where winding has run the tape up against the end of its track with
     /// nothing queued past it: -1 at the start, +1 at the end, 0 not.
     edge: AtomicI8,
@@ -444,6 +447,7 @@ impl Shared {
             settle: AtomicBool::new(false),
             wind: AtomicU64::new(0f64.to_bits()),
             lifted: AtomicBool::new(false),
+            more_behind: AtomicBool::new(false),
             edge: AtomicI8::new(0),
             clock: Mutex::new(ClockSnap {
                 pos: 0.0,
@@ -541,8 +545,12 @@ pub struct Player {
     pub resampled: bool,
     pub device_rate: u32,
     generation: u64,
-    /// A needle drop sent (drop_on) and not yet taken up.
+    /// A needle drop sent (drop_on) and not yet taken up, and where the
+    /// needle was in this track when it was sent: until the drop is taken
+    /// up here (poll_advance), that's where the needle reads, as the
+    /// engine's position by then belongs to the new track.
     dropping: bool,
+    drop_from: f64,
     shared: Arc<Shared>,
     _stream: cpal::Stream,
 }
@@ -608,7 +616,7 @@ impl Player {
             eprintln!("output: {device_rate} Hz (resampled)");
         }
         let resampled = device_rate != track.sample_rate;
-        Ok(Self { track, resampled, device_rate, generation: 0, dropping: false, shared, _stream: stream })
+        Ok(Self { track, resampled, device_rate, generation: 0, dropping: false, drop_from: 0.0, shared, _stream: stream })
     }
 
     /// Continue into `next` without a gap when the current track ends. Only
@@ -632,6 +640,7 @@ impl Player {
             return false;
         }
         *self.shared.next.lock().unwrap() = None;
+        self.drop_from = self.audible_pos();
         *self.shared.drop.lock().unwrap() = Some((track, from));
         self.dropping = true;
         true
@@ -688,6 +697,9 @@ impl Player {
     /// latency: the record's position under the needle as the engine sees it.
     pub fn engine_pos(&self) -> f64 {
         let snap = *self.shared.clock.lock().unwrap();
+        if snap.generation != self.generation && self.dropping {
+            return self.drop_from;
+        }
         snap.pos + self.elapsed(&snap) * self.track.sample_rate as f64 * snap.speed
     }
 
@@ -736,6 +748,11 @@ impl Player {
         self.shared.wind.store(speed.to_bits(), Ordering::Relaxed);
     }
 
+    /// Whether there's a track before this one (see Shared::more_behind).
+    pub fn set_more_behind(&self, more: bool) {
+        self.shared.more_behind.store(more, Ordering::Relaxed);
+    }
+
     /// Where winding has run up against the end of this track with nothing
     /// queued past it: -1 the start, +1 the end, 0 not (see set_wind).
     pub fn wind_edge(&self) -> i8 {
@@ -758,8 +775,13 @@ impl Player {
     pub fn audible_pos(&self) -> f64 {
         let snap = *self.shared.clock.lock().unwrap();
         let sr = self.track.sample_rate as f64;
+        if snap.generation != self.generation && self.dropping {
+            // The engine's on the dropped-on track already; this one's
+            // needle is where it was lifted.
+            return self.drop_from;
+        }
         let mut p = snap.pos + (self.elapsed(&snap) - snap.latency) * sr * snap.speed;
-        if snap.generation != self.generation && !self.dropping {
+        if snap.generation != self.generation {
             // The callback has moved on to the queued track, but its first
             // samples haven't reached the speakers yet: still the old tail.
             p += self.track.frames() as f64;
@@ -1044,12 +1066,19 @@ impl Deck {
                     if held != self.pos && !grab {
                         self.speed = 0.0;
                         self.spinning_up = false;
+                        if self.pos < 0.0 && goal < 0.0 && shared.more_behind.load(Ordering::Relaxed) {
+                            self.edge = -1;
+                        }
                     }
                     self.pos = held;
                 } else if self.pos < 0.0 {
-                    // Reverse: the record stops at the start.
+                    // Reverse: the record stops at the start; with a track
+                    // before it, it waits there for that one (the edge).
                     self.pos = 0.0;
                     self.speed = 0.0;
+                    if shared.more_behind.load(Ordering::Relaxed) {
+                        self.edge = -1;
+                    }
                 } else if self.pos >= self.total {
                     // Gapless: carry straight on into the queued track.
                     if let Some(n) = shared.next.try_lock().ok().and_then(|mut n| n.take()) {
@@ -1081,10 +1110,16 @@ impl Deck {
                 *x = 0.0;
             }
         }
+        // (A wait at a start for the track before ends if the record's
+        // turned forwards, held or stopped.)
+        if !self.winding && self.edge != 0 && (vs >= 0.0 || grab || !playing) {
+            self.edge = 0;
+        }
         shared.edge.store(self.edge, Ordering::Relaxed);
         // (Winding leaves play / pause as it was: it's the wind motor at an
-        // end, not the record played out.)
-        if !self.winding && (self.pos >= self.total || (vs < 0.0 && self.pos <= 0.0 && !grab)) {
+        // end, not the record played out; nor does the wait at a start for
+        // the track before.)
+        if !self.winding && self.edge == 0 && (self.pos >= self.total || (vs < 0.0 && self.pos <= 0.0 && !grab)) {
             shared.playing.store(false, Ordering::Relaxed);
         }
     }
@@ -1310,6 +1345,32 @@ mod tests {
         run(&mut d, &sh, (2.0 * SR) as usize);
         assert_eq!(sh.edge.load(Ordering::Relaxed), -1);
         assert_eq!(d.pos, 0.0);
+    }
+
+    /// Played backwards into a track's start: with a track before it, the
+    /// record waits there (silent, still playing) for that one, and runs on
+    /// backwards from its end; at the tape's head it stops as before.
+    #[test]
+    fn reverse_runs_on_into_the_track_before() {
+        let a = track(|i| ((i % 101) as f32 / 101.0) - 0.5, 0.5);
+        let b = track(|i| ((i % 89) as f32 / 89.0) - 0.4, 1.0);
+        let (mut d, sh) = deck(&b, -1.0);
+        sh.more_behind.store(true, Ordering::Relaxed);
+        sh.seek.store(4000f64.to_bits(), Ordering::Relaxed);
+        let (out, _) = run(&mut d, &sh, 8192);
+        assert_eq!(sh.edge.load(Ordering::Relaxed), -1);
+        assert!(sh.playing.load(Ordering::Relaxed));
+        assert!(out.iter().rev().take(1024).all(|&v| v == 0.0));
+        // The track before goes on at its end: backwards from there at once.
+        *sh.drop.lock().unwrap() = Some((a.clone(), f64::INFINITY));
+        let (_, speeds) = run(&mut d, &sh, 2048);
+        assert!(speeds.iter().all(|&v| v == -1.0));
+        assert_eq!(sh.edge.load(Ordering::Relaxed), 0);
+        // The tape's head: it stops, as before.
+        sh.more_behind.store(false, Ordering::Relaxed);
+        run(&mut d, &sh, (0.6 * SR) as usize);
+        assert_eq!(sh.edge.load(Ordering::Relaxed), 0);
+        assert!(!sh.playing.load(Ordering::Relaxed));
     }
 
     /// Experiment: bars and momentary loudness through a direction flip and
