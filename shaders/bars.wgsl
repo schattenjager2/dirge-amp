@@ -23,7 +23,9 @@ fn labels_over(col: vec3<f32>, px: vec2<f32>, origin: vec2<f32>) -> vec3<f32> {
     if (p.x < 0 || p.y < 0 || p.x >= size.x || p.y >= size.y) {
         return col;
     }
-    return stroke(col, textureLoad(labels, p, 0).r * 0.8, theme.grid.rgb);
+    let t = textureLoad(labels, p, 0).r;
+    smooth_cov = max(smooth_cov, t);
+    return stroke(col, t * 0.8, theme.grid.rgb);
 }
 
 @vertex
@@ -38,11 +40,11 @@ fn cov(d: f32, hw: f32) -> f32 {
 }
 
 @fragment
-fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs(@builtin(position) fp: vec4<f32>) -> Out {
     let px = fp.xy;
     let r = u.rect;
     if (px.x < r.x || px.y < r.y || px.x >= r.x + r.z || px.y >= r.y + r.w) {
-        return vec4<f32>(0.0);
+        return out(vec4<f32>(0.0));
     }
     let lw = u.q.y;
     let grid = u.q.x > 0.5;
@@ -94,5 +96,5 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     if (grid) {
         col = labels_over(col, px, r.xy);
     }
-    return vec4<f32>(col, 1.0);
+    return out(vec4<f32>(col, 1.0));
 }

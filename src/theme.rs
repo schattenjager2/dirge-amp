@@ -23,10 +23,14 @@ pub enum Theme {
     /// Pen plotter on slate-grey chart paper: ink absorbs instead of emitting, so
     /// overlapping strokes darken. Peak hold is drawn with a red pen.
     Plotter,
+    /// A 1-bit bitmap display, white on black: every pixel fully on or off,
+    /// greys shown as the share of pixels lit (ordered dithering, its pixel
+    /// a 1080-line display's), the way such screens showed them.
+    Bitmap,
 }
 
-pub const ALL: [Theme; 6] =
-    [Theme::Ice, Theme::P31, Theme::P7, Theme::StereoPair, Theme::Sodium, Theme::Plotter];
+pub const ALL: [Theme; 7] =
+    [Theme::Ice, Theme::P31, Theme::P7, Theme::StereoPair, Theme::Sodium, Theme::Plotter, Theme::Bitmap];
 
 struct Spec {
     bg: [f32; 3],
@@ -68,6 +72,7 @@ impl Theme {
             Theme::StereoPair => "Stereo Pair",
             Theme::Sodium => "Sodium",
             Theme::Plotter => "Plotter",
+            Theme::Bitmap => "Bitmap",
         }
     }
 
@@ -204,7 +209,37 @@ impl Theme {
                     bands: [[0.85, 0.22, 0.18], ink, [0.16, 0.34, 0.85]],
                 }
             }
+            Theme::Bitmap => {
+                // Rendered in greys like a single-color phosphor (bands and
+                // levels by brightness), then each pixel set on or off at
+                // presentation. Panels share the black: a faint panel tint
+                // would dither to stray dots.
+                let white = [1.0, 1.0, 1.0];
+                Spec {
+                    bg: none,
+                    panel: none,
+                    grid: [0.70, 0.70, 0.70],
+                    trace: white,
+                    hot: white,
+                    hot_start: 1.0,
+                    after: none,
+                    after_weight: 0.0,
+                    after_decay: 1.0,
+                    left: white,
+                    right: white,
+                    peak: [0.42, 0.42, 0.42],
+                    neg: white,
+                    ink: false,
+                    stereo_hue: false,
+                    bands: [[0.40, 0.40, 0.40], [0.70, 0.70, 0.70], white],
+                }
+            }
         }
+    }
+
+    /// 1-bit: pixels set fully on or off at presentation (see Bitmap).
+    pub fn one_bit(self) -> bool {
+        self == Theme::Bitmap
     }
 
     /// Theme uniform for the shaders (matches `Theme` in shaders/common.wgsl).
@@ -222,7 +257,7 @@ impl Theme {
             v(s.right, 0.0),
             v(s.peak, 0.0),
             v(s.neg, 0.0),
-            [s.ink as u32 as f32, s.stereo_hue as u32 as f32, 0.0, 0.0],
+            [s.ink as u32 as f32, s.stereo_hue as u32 as f32, self.one_bit() as u32 as f32, 0.0],
             v(s.bands[0], 0.0),
             v(s.bands[1], 0.0),
             v(s.bands[2], 0.0),

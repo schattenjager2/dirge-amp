@@ -3,7 +3,7 @@
 
 struct OverlayU {
     rect: vec4<f32>, // panel in window px (x, y, w, h)
-    p: vec4<f32>,    // x: surface needs manual sRGB (colors here are display values)
+    p: vec4<f32>,    // x: surface needs manual sRGB (colors here are display values); y: 1-bit theme
 };
 @group(0) @binding(0) var<uniform> u: OverlayU;
 @group(0) @binding(1) var tex: texture_2d<f32>;
@@ -46,6 +46,10 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
         col = mix(col, DESC, t.g);
         col = mix(col, KEY, t.r);
         a = max(a, max(t.r, t.g));
+    }
+    if (u.p.y > 0.5) {
+        // The 1-bit theme: no hue, just grey.
+        col = vec3<f32>(dot(col, vec3<f32>(0.2126, 0.7152, 0.0722)));
     }
     if (u.p.x < 0.5) {
         col = pow(col, vec3<f32>(2.2)); // surface will encode to sRGB for us

@@ -272,20 +272,23 @@ fn strobe(px: vec2<f32>) -> vec4<f32> {
 }
 
 @fragment
-fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs(@builtin(position) fp: vec4<f32>) -> Out {
     let px = fp.xy;
     let r = u.rect;
     if (px.x < r.x || px.y < r.y || px.x >= r.x + r.z || px.y >= r.y + r.w) {
-        return vec4<f32>(0.0);
+        return out(vec4<f32>(0.0));
     }
+    if (u.q.w > 0.5 && u.q.w < 1.5) {
+        return out(band_lanes(px));
+    }
+    // The dot displays (overview, metronome, strobe) are lamps, not ink:
+    // left smooth by the 1-bit theme, where a dither of moving dots shimmers.
+    smooth_cov = 1.0;
     if (u.q.w > 2.5) {
-        return strobe(px);
+        return out(strobe(px));
     }
     if (u.q.w > 1.5) {
-        return metronome(px);
-    }
-    if (u.q.w > 0.5) {
-        return band_lanes(px);
+        return out(metronome(px));
     }
     let pitch = u.p.z;
     let n = i32(u.p.x);
@@ -353,7 +356,7 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
         drawn = true;
     }
     if (!drawn) {
-        return vec4<f32>(0.0);
+        return out(vec4<f32>(0.0));
     }
-    return vec4<f32>(col, 1.0);
+    return out(vec4<f32>(col, 1.0));
 }

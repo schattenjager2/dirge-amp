@@ -63,7 +63,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   m            scope lanes: L/R or mid/side
   e            scope band: full / low / mid / high / stack (crossover 246 / 2484 Hz)
   c            scope CRT phosphor (beam + persistence)
-  h            theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter
+  h            theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter / Bitmap
   v            meter strip on/off
   n / N        overview: dot matrix / frequency bands / off; N: span 15 s / 30 s / 1 min / 2 min
   mouse        hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts)

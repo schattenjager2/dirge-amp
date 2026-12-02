@@ -48,11 +48,11 @@ fn seg_dist(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
 }
 
 @fragment
-fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs(@builtin(position) fp: vec4<f32>) -> Out {
     let px = fp.xy;
     let r = u.rect;
     if (px.x < r.x || px.y < r.y || px.x >= r.x + r.z || px.y >= r.y + r.w) {
-        return vec4<f32>(0.0);
+        return out(vec4<f32>(0.0));
     }
     let lw = u.q.x;
     let grid = u.p.w > 0.5;
@@ -136,8 +136,10 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
         let size = vec2<i32>(textureDimensions(labels));
         let p = vec2<i32>(floor(px - r.xy));
         if (p.x >= 0 && p.y >= 0 && p.x < size.x && p.y < size.y) {
-            col = stroke(col, textureLoad(labels, p, 0).r * 0.8, theme.grid.rgb);
+            let t = textureLoad(labels, p, 0).r;
+            smooth_cov = t;
+            col = stroke(col, t * 0.8, theme.grid.rgb);
         }
     }
-    return vec4<f32>(col, 1.0);
+    return out(vec4<f32>(col, 1.0));
 }

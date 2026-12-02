@@ -44,7 +44,7 @@ is supersampled and the look doesn't change with window size.
 | m | scope lanes: L/R or mid/side |
 | e | band focus: full / low / mid / high / stack (both panels and the correlation meter) |
 | c | scope CRT phosphor: physical beam, as sharply focused as the vector trace, brightness from dwell time, with persistence (uses `p`) |
-| h | theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter |
+| h | theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter / Bitmap |
 | v | meter strip on/off |
 | n / N | overview: dot matrix / frequency bands / off; N cycles its span: 15 s / 30 s / 1 min / 2 min |
 | j | file card on/off |
@@ -79,6 +79,7 @@ noise, flicker, chromatic aberration).
 | Stereo Pair | channel color coding, RCA convention | right red, left blue; goniometer beam hue follows stereo position; mid/side lanes: mid neutral, side between |
 | Sodium | amber gas discharge | narrow-band amber that deepens rather than whitening |
 | Plotter | pen plotter on slate-grey chart paper (the light theme, kept well below white to avoid glare) | ink absorbs light (Beer-Lambert): slow pen movement pools darker, crossings darken; peak hold in red pen |
+| Bitmap | 1-bit bitmap display, white on black | every pixel fully on or off; greys are the share of pixels lit (8x8 ordered dither on the perceptual scale, fixed to the screen, so a still picture never crawls); its pixel is a 1080-line display's, so a sharper screen draws it in blocks; levels by brightness as a single-color phosphor (no hue: stereo position isn't colored); two exceptions, drawn in smooth grey: text, at the screen's resolution so the small type stays legible (axis labels knocked out of what's under them), and the dot displays (dot-matrix overview, metronome, strobe), where dithered moving dots would shimmer |
 
 ## Meter strip
 

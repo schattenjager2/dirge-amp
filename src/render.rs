@@ -84,6 +84,11 @@ struct Compact {
 pub const BAND_COLS: usize = 1024;
 /// Waveform scope: full scale as a fraction of each lane's half-height.
 pub const WAVE_HEADROOM: f32 = 0.88;
+/// The 1-bit theme's pixel: as big as a 1080-line display's (blocks of
+/// screen pixels on a sharper one, each wholly on or off), so the dither's
+/// grain and the text's legibility are the same on any screen. (Coarser,
+/// the card's small text and the overview's dots break up.)
+const BITMAP_LINES: f32 = 1080.0;
 /// Waveform phosphor: the beam's focus, as its spot's Gaussian sigma in
 /// line widths: its full width at half maximum (2.355 sigma) is the
 /// vector trace's stroke (two line widths), so the phosphor trace is as
@@ -94,6 +99,17 @@ const WAVE_SPOT_SIGMA: f32 = 2.0 / 2.355;
 const WAVE_BEAM_ENERGY: f32 = 0.6;
 
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// The canvas's smooth mask (see Renderer::smooth_view).
+const SMOOTH_MASK: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+
+/// What a pipeline does with the canvas's smooth mask: draws elsewhere (not a
+/// canvas pipeline), leaves it alone, or marks what it draws (text, dots).
+#[derive(Clone, Copy, PartialEq)]
+enum Mask {
+    Off,
+    Keep,
+    Smooth,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -388,6 +404,9 @@ pub struct Renderer {
     manual_srgb: bool,
     canvas_size: (u32, u32),
     canvas_view: wgpu::TextureView,
+    /// What the 1-bit theme leaves smooth, undithered: text (the text
+    /// layers and axis labels) and the dot displays.
+    smooth_view: wgpu::TextureView,
     gonio_view: wgpu::TextureView,
     scope_view: wgpu::TextureView,
     instance_buf: wgpu::Buffer,
@@ -491,6 +510,7 @@ pub struct Renderer {
     spec_layout: wgpu::PipelineLayout,
     wave_layout: wgpu::PipelineLayout,
     present_layout: wgpu::PipelineLayout,
+    overlay_layout: wgpu::PipelineLayout,
     pipes: Pipelines,
     shaders: Vec<Watched>, // beam, gonio, spectrum, present, wave, overlay, common, meters, spectrogram, overview
     frame_no: u32,
@@ -551,7 +571,7 @@ impl Renderer {
         };
         surface.configure(&device, &config);
 
-        let tex = |label, w, h| {
+        let tex_as = |label, w, h, format| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
@@ -559,14 +579,16 @@ impl Renderer {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: HDR,
+                    format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 })
                 .create_view(&Default::default())
         };
+        let tex = |label, w, h| tex_as(label, w, h, HDR);
         let canvas_view = tex("canvas", canvas_size.0, canvas_size.1);
+        let smooth_view = tex_as("smooth mask", canvas_size.0, canvas_size.1, SMOOTH_MASK);
         let gonio_view = tex("gonio", GONIO_SIZE, GONIO_SIZE);
         // Waveform phosphor accumulates in canvas pixels.
         let scope_view = tex("scope", canvas_size.0, canvas_size.1);
@@ -603,7 +625,7 @@ impl Renderer {
         let wave_ubuf = buf("wave u", 64, uni);
         let wave_sbuf =
             buf("wave data", (WAVE_MAX_POINTS * MAX_WAVE_LANES * 16) as u64, wgpu::BufferUsages::STORAGE);
-        let present_ubuf = buf("present u", 32, uni);
+        let present_ubuf = buf("present u", 48, uni);
         let overlay_ubuf = buf("overlay u", 32, uni);
         let theme_ubuf = buf("theme u", 224, uni);
         let meter_ubuf = buf("meter u", 160, uni);
@@ -729,7 +751,9 @@ impl Renderer {
         let strobe_bg = bg(&spec_bgl, &[e_buf(0, &strobe_ubuf), e_buf(1, &strobe_sbuf)]);
         let bars_bg = bg(&spec_bgl, &[e_buf(0, &bars_ubuf), e_buf(1, &bars_sbuf)]);
         let hist_bg = bg(&spec_bgl, &[e_buf(0, &hist_ubuf), e_buf(1, &hist_sbuf)]);
-        let present_bg = bg(&tex_bgl, &[e_buf(0, &present_ubuf), e_tex(1, &canvas_view), e_samp(2)]);
+        let present_bgl = bgl("present", &[uniform_entry(0, S::FRAGMENT), tex_entry(1), samp_entry(2), tex_entry(3)]);
+        let present_bg =
+            bg(&present_bgl, &[e_buf(0, &present_ubuf), e_tex(1, &canvas_view), e_samp(2), e_tex(3, &smooth_view)]);
 
         let pl = |layouts: &[&wgpu::BindGroupLayout]| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -754,7 +778,8 @@ impl Renderer {
         let art_layout = pl(&[&tex_bgl, &theme_bgl]);
         let meters_layout = pl(&[&tex_bgl, &theme_bgl]);
         let card_layout = pl(&[&tex_bgl, &theme_bgl]);
-        let present_layout = pl(&[&tex_bgl]);
+        let present_layout = pl(&[&present_bgl]);
+        let overlay_layout = pl(&[&tex_bgl]);
 
         let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common", "meters", "spectrogram", "overview", "card", "bars", "hist", "art"]
             .iter()
@@ -769,6 +794,7 @@ impl Renderer {
             manual_srgb,
             canvas_size,
             canvas_view,
+            smooth_view,
             gonio_view,
             scope_view,
             instance_buf,
@@ -860,6 +886,7 @@ impl Renderer {
             spec_layout,
             wave_layout,
             present_layout,
+            overlay_layout,
             pipes: Pipelines::default(),
             shaders,
             frame_no: 0,
@@ -950,7 +977,23 @@ impl Renderer {
                   fs: &str,
                   format: wgpu::TextureFormat,
                   blend: Option<wgpu::BlendState>,
-                  buffers: &[wgpu::VertexBufferLayout]| {
+                  buffers: &[wgpu::VertexBufferLayout],
+                  mask: Mask| {
+            // The most any layer marked the pixel.
+            let most = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            };
+            let targets = [
+                Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL }),
+                (mask != Mask::Off).then_some(wgpu::ColorTargetState {
+                    format: SMOOTH_MASK,
+                    blend: Some(wgpu::BlendState { color: most, alpha: most }),
+                    write_mask: if mask == Mask::Smooth { wgpu::ColorWrites::RED } else { wgpu::ColorWrites::empty() },
+                }),
+            ];
+            let targets = if mask == Mask::Off { &targets[..1] } else { &targets[..] };
             d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(fs),
                 layout: Some(layout),
@@ -967,11 +1010,7 @@ impl Renderer {
                     module: &module,
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    targets,
                 }),
                 multiview: None,
                 cache: None,
@@ -985,27 +1024,31 @@ impl Renderer {
         }
         let built: Vec<wgpu::RenderPipeline> = match which {
             0 => vec![
-                mk(&self.beam_layout, "vs_beam", "fs_beam", HDR, Some(additive), &[seg_layout]),
-                mk(&self.empty_layout, "vs_full", "fs_decay", HDR, Some(decay), &[]),
+                mk(&self.beam_layout, "vs_beam", "fs_beam", HDR, Some(additive), &[seg_layout], Mask::Off),
+                mk(&self.empty_layout, "vs_full", "fs_decay", HDR, Some(decay), &[], Mask::Off),
             ],
-            1 => vec![mk(&self.gonio_layout, "vs_full", "fs", HDR, Some(over), &[])],
-            2 => vec![mk(&self.spec_layout, "vs_full", "fs", HDR, Some(over), &[])],
-            3 => vec![mk(&self.present_layout, "vs_full", "fs", surface_fmt, None, &[])],
-            4 => vec![mk(&self.wave_layout, "vs_full", "fs", HDR, Some(over), &[])],
-            7 => vec![mk(&self.meters_layout, "vs_full", "fs", HDR, Some(over), &[])],
-            8 => vec![mk(&self.sg_layout, "vs_full", "fs", HDR, Some(over), &[])],
-            9 => vec![mk(&self.ov_layout, "vs_full", "fs", HDR, Some(over), &[])],
-            10 => vec![mk(&self.card_layout, "vs_full", "fs", HDR, Some(over), &[])],
-            11 => vec![mk(&self.bars_layout, "vs_full", "fs", HDR, Some(over), &[])],
-            12 => vec![mk(&self.hist_layout, "vs_full", "fs", HDR, Some(over), &[])],
-            13 => vec![mk(&self.art_layout, "vs_full", "fs", HDR, Some(over), &[])],
+            // On the canvas: the card's text layers, the panels with axis
+            // labels, and the dot displays mark the smooth mask; the rest
+            // leave it alone.
+            1 => vec![mk(&self.gonio_layout, "vs_full", "fs", HDR, Some(over), &[], Mask::Keep)],
+            2 => vec![mk(&self.spec_layout, "vs_full", "fs", HDR, Some(over), &[], Mask::Smooth)],
+            3 => vec![mk(&self.present_layout, "vs_full", "fs", surface_fmt, None, &[], Mask::Off)],
+            4 => vec![mk(&self.wave_layout, "vs_full", "fs", HDR, Some(over), &[], Mask::Keep)],
+            7 => vec![mk(&self.meters_layout, "vs_full", "fs", HDR, Some(over), &[], Mask::Smooth)],
+            8 => vec![mk(&self.sg_layout, "vs_full", "fs", HDR, Some(over), &[], Mask::Smooth)],
+            9 => vec![mk(&self.ov_layout, "vs_full", "fs", HDR, Some(over), &[], Mask::Smooth)],
+            10 => vec![mk(&self.card_layout, "vs_full", "fs", HDR, Some(over), &[], Mask::Smooth)],
+            11 => vec![mk(&self.bars_layout, "vs_full", "fs", HDR, Some(over), &[], Mask::Smooth)],
+            12 => vec![mk(&self.hist_layout, "vs_full", "fs", HDR, Some(over), &[], Mask::Smooth)],
+            13 => vec![mk(&self.art_layout, "vs_full", "fs", HDR, Some(over), &[], Mask::Keep)],
             _ => vec![mk(
-                &self.present_layout,
+                &self.overlay_layout,
                 "vs_full",
                 "fs",
                 surface_fmt,
                 Some(wgpu::BlendState::ALPHA_BLENDING),
                 &[],
+                Mask::Off,
             )],
         };
         if let Some(err) = pollster::block_on(d.pop_error_scope()) {
@@ -1847,6 +1890,7 @@ impl Renderer {
                     self.canvas_size.0 as f32,
                     self.canvas_size.1 as f32,
                 ],
+                [p.theme.one_bit() as u32 as f32, (vh / BITMAP_LINES).floor().max(1.0), 0.0, 0.0],
             ]),
         );
 
@@ -1855,7 +1899,7 @@ impl Renderer {
             q.write_buffer(
                 &self.overlay_ubuf,
                 0,
-                bytes(&[[m, m, *w as f32, *h as f32], [self.manual_srgb as u32 as f32, 0.0, 0.0, 0.0]]),
+                bytes(&[[m, m, *w as f32, *h as f32], [self.manual_srgb as u32 as f32, p.theme.one_bit() as u32 as f32, 0.0, 0.0]]),
             );
         }
 
@@ -1927,7 +1971,29 @@ impl Renderer {
 
         // 2. Canvas.
         {
-            let mut rp = pass(&mut enc, &self.canvas_view, Some(clear_bg));
+            let mut rp = enc
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &self.canvas_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear_bg), store: wgpu::StoreOp::Store },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &self.smooth_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                })
+                .forget_lifetime();
             rp.set_bind_group(1, &self.theme_bg, &[]);
             if let (Some(pipe), true) = (&self.pipes.gonio, gonio_rect.is_some()) {
                 rp.set_pipeline(pipe);

@@ -19,7 +19,9 @@ fn labels_over(col: vec3<f32>, px: vec2<f32>, origin: vec2<f32>, halo: f32) -> v
         return col;
     }
     let t = textureLoad(labels, p, 0).rg;
-    let c = mix(col, theme.panel.rgb, t.y * halo);
+    smooth_cov = max(smooth_cov, t.x);
+    // 1-bit: the label knocked clean out of whatever is under it.
+    let c = mix(col, theme.panel.rgb, t.y * select(halo, 1.0, theme.mode.z > 0.5));
     return stroke(c, t.x * 0.8, theme.grid.rgb);
 }
 
@@ -60,11 +62,11 @@ fn freq_x(f: f32) -> f32 {
 }
 
 @fragment
-fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs(@builtin(position) fp: vec4<f32>) -> Out {
     let px = fp.xy;
     let r = u.rect;
     if (px.x < r.x || px.y < r.y || px.x >= r.x + r.z || px.y >= r.y + r.w) {
-        return vec4<f32>(0.0);
+        return out(vec4<f32>(0.0));
     }
     let lw = u.q.z;
     var col = theme.panel.rgb;
@@ -121,5 +123,5 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     if (u.p.w > 0.5) {
         col = labels_over(col, px, r.xy, 0.5);
     }
-    return vec4<f32>(col, 1.0);
+    return out(vec4<f32>(col, 1.0));
 }

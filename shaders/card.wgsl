@@ -27,7 +27,7 @@ fn over(acc: vec4<f32>, color: vec3<f32>, a: f32) -> vec4<f32> {
 }
 
 @fragment
-fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs(@builtin(position) fp: vec4<f32>) -> Out {
     let px = fp.xy;
     let r = u.rect;
     // While a file is dragged over the window (tape.y: 0-1), the card's
@@ -40,7 +40,7 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     let pad = select(0.0, u.tape.z, g > 0.002 || latch > 0.002);
     let e = vec4<f32>(r.x - pad, r.y - pad, r.z + 2.0 * pad, r.w + 2.0 * pad);
     if (px.x < e.x || px.y < e.y || px.x >= e.x + e.z || px.y >= e.y + e.w) {
-        return vec4<f32>(0.0);
+        return out(vec4<f32>(0.0));
     }
     var acc = vec4<f32>(0.0);
     if (pad > 0.0) {
@@ -70,8 +70,9 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     let tp = vec2<i32>(floor(px - r.xy));
     if (tp.x >= 0 && tp.y >= 0 && tp.x < size.x && tp.y < size.y) {
         let t = textureLoad(text, tp, 0).rg;
+        smooth_cov = max(t.x, t.y);
         acc = over(acc, theme.grid.rgb * 0.9, t.y);
         acc = over(acc, theme.trace.rgb, t.x * 0.85);
     }
-    return acc;
+    return out(acc);
 }

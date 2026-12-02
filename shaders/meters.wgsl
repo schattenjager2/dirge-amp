@@ -88,11 +88,11 @@ fn bar(col_in: vec3<f32>, py: f32, lw: f32, fill: f32, ghost: f32, hold: f32, ti
 }
 
 @fragment
-fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs(@builtin(position) fp: vec4<f32>) -> Out {
     let px = fp.xy;
     let r = u.rect;
     if (!inside(px, r)) {
-        return vec4<f32>(0.0);
+        return out(vec4<f32>(0.0));
     }
     let lw = u.v2.w;
     var col = theme.panel.rgb;
@@ -144,8 +144,9 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     let tp = vec2<i32>(floor(px - r.xy));
     if (tp.x >= 0 && tp.y >= 0 && tp.x < size.x && tp.y < size.y) {
         let t = textureLoad(text, tp, 0).rg;
+        smooth_cov = max(t.x, t.y);
         col = stroke(col, t.y, theme.grid.rgb * 0.9);
         col = stroke(col, t.x, theme.trace.rgb);
     }
-    return vec4<f32>(col, 1.0);
+    return out(vec4<f32>(col, 1.0));
 }

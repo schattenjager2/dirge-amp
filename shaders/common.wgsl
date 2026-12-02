@@ -13,7 +13,7 @@ struct Theme {
     right: vec4<f32>,
     peak: vec4<f32>,
     neg: vec4<f32>,
-    mode: vec4<f32>,  // x: ink (1) or emissive (0); y: stereo hue
+    mode: vec4<f32>,  // x: ink (1) or emissive (0); y: stereo hue; z: 1-bit
     band_lo: vec4<f32>, // band overview lane colors
     band_mid: vec4<f32>,
     band_hi: vec4<f32>,
@@ -77,4 +77,16 @@ fn level(col: vec3<f32>, v: f32, tint: vec3<f32>) -> vec3<f32> {
         return col * pow(tint, vec3<f32>(v * 1.6));
     }
     return col + mix(tint * v, theme.hot.rgb * v, smoothstep(theme.hot.w, 1.0, v));
+}
+
+// Canvas output: color, and how much of it the 1-bit theme leaves smooth,
+// undithered (text, and the dot displays: see present.wgsl). Shaders that
+// draw those set `smooth_cov` and return out(color).
+var<private> smooth_cov: f32 = 0.0;
+struct Out {
+    @location(0) color: vec4<f32>,
+    @location(1) smooth_cov: f32,
+};
+fn out(c: vec4<f32>) -> Out {
+    return Out(c, smooth_cov);
 }
