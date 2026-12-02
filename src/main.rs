@@ -81,6 +81,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   F            pop out: small window on top in the corner (drag to move, edges to resize); again to return
   C            compact: overview, one instrument (w: bars / waveform) and the folded card, for a small window
   u / U        listening level: raw / tape matched to -18 LUFS (never past -1 dBTP); U: dim -20 dB
+  y            output: stereo / mono (both speakers (L + R) / 2: a mono PA, one speaker)
   [ / ]        visual sync -/+ 5 ms  esc          quit
   i            show / hide on-screen help
 ";
@@ -996,6 +997,9 @@ struct App {
     /// measurement in progress (tagged with the tape it's for), the gain
     /// last sent to the player (dB) and how fast the next change goes (s).
     dim: bool,
+    /// The mode switch: mono (both speakers the channels' average). Like
+    /// dim, never saved: a forgotten switch would mishear every album.
+    mono: bool,
     tape_level: Option<Option<(f64, f64)>>,
     gain_db: f64,
     gain_ramp: f64,
@@ -1141,6 +1145,7 @@ impl App {
             ov_warm: None,
             ov_was_cold: true,
             dim: false,
+            mono: false,
             tape_level: None,
             survey: None,
             ov_anchor: None,
@@ -1507,7 +1512,7 @@ impl App {
         if let Some(b) = &mut self.behind {
             b.queued = None;
         }
-        match Player::new(track, self.varispeed(), 10f64.powf(self.gain_db / 20.0), from, playing) {
+        match Player::new(track, self.varispeed(), 10f64.powf(self.gain_db / 20.0), self.mono, from, playing) {
             Ok(p) => {
                 self.player = Some(p);
                 self.adopt(prep);
@@ -2263,6 +2268,13 @@ impl App {
                 self.dim = !self.dim;
                 self.gain_ramp = LEVEL_RAMP_S;
             }
+            // The mode switch: stereo / mono.
+            "y" => {
+                self.mono = !self.mono;
+                if let Some(p) = &self.player {
+                    p.set_mono(self.mono);
+                }
+            }
             "w" if self.k.compact => self.k.compact_wave = !self.k.compact_wave,
             "w" => self.k.right = self.k.right.next(),
             // b and r act on the instrument on screen (compact mode shows
@@ -2858,7 +2870,11 @@ impl App {
                 ("FORMAT".into(), format!("{} \u{00b7} {}", i.container, i.encoding())),
                 ("RATE".into(), card::rate(t.sample_rate)),
                 ("CHANNELS".into(), i.channel_name()),
-                ("OUTPUT".into(), card::output(&self.hw, t.sample_rate, p.resampled, self.speed, self.reverse, self.platter.name())),
+                ("OUTPUT".into(), {
+                    let out = card::output(&self.hw, t.sample_rate, p.resampled, self.speed, self.reverse, self.platter.name());
+                    // (A mono file is mono either way.)
+                    if self.mono && i.channels > 1 { out + " \u{00b7} mono" } else { out }
+                }),
                 ("LEVEL".into(), self.level().1),
                 ("TEMPO".into(), self.tempo.as_ref().map_or("\u{00b7}\u{00b7}\u{00b7}".into(), |r| r.0.text())),
                 ("TIME".into(), card::counter(pos, t.duration_secs())),
@@ -3046,6 +3062,7 @@ impl App {
                 Platter::Half => "half speed",
             })),
             ("u U", format!("level         {}{}  (U: dim)", if k.level_match { "matched to -18 LUFS" } else { "raw" }, if self.dim { ", dimmed" } else { "" })),
+            ("y", format!("output        {}", if self.mono { "mono" } else { "stereo" })),
             ("C", format!("compact       {}", match (k.compact, k.compact_wave) {
                 (false, _) => "off",
                 (true, false) => "on: bars  (w: waveform)",

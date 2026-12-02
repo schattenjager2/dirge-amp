@@ -422,6 +422,8 @@ struct Shared {
     /// bits). See Deck::gain.
     gain: AtomicU64,
     gain_ramp: AtomicU64,
+    /// The mode switch: both speakers get (L + R) / 2. See Deck::mono.
+    mono: AtomicBool,
     /// Pending seek target as f64 bits; u64::MAX means none.
     seek: AtomicU64,
     /// Set: the platter goes straight to the motor's speed at the next
@@ -466,12 +468,13 @@ struct Shared {
 
 
 impl Shared {
-    fn new(track: Arc<Track>, varispeed: f64, gain: f64) -> Self {
+    fn new(track: Arc<Track>, varispeed: f64, gain: f64, mono: bool) -> Self {
         Shared {
             playing: AtomicBool::new(true),
             varispeed: AtomicU64::new(varispeed.to_bits()),
             gain: AtomicU64::new(gain.to_bits()),
             gain_ramp: AtomicU64::new(0f64.to_bits()),
+            mono: AtomicBool::new(mono),
             seek: AtomicU64::new(u64::MAX),
             settle: AtomicBool::new(false),
             wind: AtomicU64::new(0f64.to_bits()),
@@ -504,7 +507,7 @@ impl Shared {
 /// For `--varispeed-test`.
 pub fn record_deck(track: Arc<Track>, speed: f64, from: f64, secs: f64) -> (Track, f64) {
     let sr = track.sample_rate as f64;
-    let shared = Shared::new(track.clone(), 1.0, 1.0);
+    let shared = Shared::new(track.clone(), 1.0, 1.0, false);
     shared.seek.store(from.to_bits(), Ordering::Relaxed);
     let mut deck = Deck::new(track.clone(), &shared, sr, 2);
     let mut buf = vec![0.0f32; 1024];
@@ -540,6 +543,9 @@ const HAND_SMOOTH_S: f64 = 0.008;
 /// Under the hand, the record closes any gap to where the hand holds it
 /// within about this long (s), on top of matching the hand's velocity.
 const HAND_CATCH_S: f64 = 0.02;
+/// The mono switch's crossfade (s): quick as a switch, slow enough not to
+/// click.
+const MONO_RAMP_S: f64 = 0.02;
 /// The hand's position is extrapolated at most this far (s) past its last
 /// reading.
 const HAND_AHEAD_S: f64 = 0.05;
@@ -610,7 +616,7 @@ impl Player {
     /// set_varispeed); `from`: where the needle goes down (frames).
     /// `playing`: whether the motor runs from the start (false: the needle
     /// goes down on a stopped record, as after a locate while paused).
-    pub fn new(track: Arc<Track>, varispeed: f64, gain: f64, from: f64, playing: bool) -> Result<Self, String> {
+    pub fn new(track: Arc<Track>, varispeed: f64, gain: f64, mono: bool, from: f64, playing: bool) -> Result<Self, String> {
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or("no audio output device")?;
 
@@ -621,7 +627,7 @@ impl Player {
             sample_rate: cpal::SampleRate(track.sample_rate),
             buffer_size: cpal::BufferSize::Default,
         };
-        let shared = Arc::new(Shared::new(track.clone(), varispeed, gain));
+        let shared = Arc::new(Shared::new(track.clone(), varispeed, gain, mono));
         shared.playing.store(playing, Ordering::Relaxed);
         if from > 0.0 {
             // Taken up by the first callback, before a sample is played.
@@ -783,6 +789,11 @@ impl Player {
         self.shared.gain.store(gain.to_bits(), Ordering::Relaxed);
     }
 
+    /// The mode switch: stereo, or mono (both speakers (L + R) / 2).
+    pub fn set_mono(&self, on: bool) {
+        self.shared.mono.store(on, Ordering::Relaxed);
+    }
+
     pub fn set_varispeed(&self, v: f64) {
         self.shared.varispeed.store(v.to_bits(), Ordering::Relaxed);
     }
@@ -923,6 +934,10 @@ struct Deck {
     gain: f64,
     gain_target: f64,
     gain_step: f64,
+    /// The mode switch, last of all: how far toward mono (0 stereo, 1 mono),
+    /// moving over MONO_RAMP_S so the switch never clicks. At 0 the stage
+    /// steps aside (bit-exact).
+    mono: f64,
 }
 
 impl Deck {
@@ -956,6 +971,7 @@ impl Deck {
             gain: f64::from_bits(shared.gain.load(Ordering::Relaxed)),
             gain_target: f64::from_bits(shared.gain.load(Ordering::Relaxed)),
             gain_step: 0.0,
+            mono: if shared.mono.load(Ordering::Relaxed) { 1.0 } else { 0.0 },
         }
     }
 
@@ -1068,6 +1084,7 @@ impl Deck {
         let (step, torque) = (self.step, self.torque);
         // A new listening level: a straight ramp to it over the time asked
         // (a whole frame's worth at least, so even "now" doesn't click).
+        let mono_target = if shared.mono.load(Ordering::Relaxed) { 1.0 } else { 0.0 };
         let target = f64::from_bits(shared.gain.load(Ordering::Relaxed));
         if target != self.gain_target {
             let ramp = f64::from_bits(shared.gain_ramp.load(Ordering::Relaxed)).max(0.005);
@@ -1183,6 +1200,19 @@ impl Deck {
                 self.gain = if d.abs() <= self.gain_step { self.gain_target } else { self.gain + self.gain_step.copysign(d) };
             }
             let (l, r) = if self.gain == 1.0 { (l, r) } else { ((l as f64 * self.gain) as f32, (r as f64 * self.gain) as f32) };
+            // Mono: the two channels' average (centered sound keeps its
+            // level, the sum never clips), faded in or out over MONO_RAMP_S.
+            if self.mono != mono_target {
+                let step = 1.0 / (MONO_RAMP_S * self.dev_sr);
+                self.mono = if (mono_target - self.mono).abs() <= step { mono_target } else { self.mono + step.copysign(mono_target - self.mono) };
+            }
+            let (l, r) = if self.mono == 0.0 {
+                (l, r)
+            } else {
+                let m = 0.5 * (l + r);
+                let k = self.mono as f32;
+                (l + k * (m - l), r + k * (m - r))
+            };
             let (l, r) = if self.mute { (0.0, 0.0) } else { (l, r) };
             frame[0] = l;
             if self.channels > 1 {
@@ -1304,7 +1334,7 @@ mod tests {
     }
 
     fn deck(t: &Arc<Track>, vs: f64) -> (Deck, Shared) {
-        let shared = Shared::new(t.clone(), vs, 1.0);
+        let shared = Shared::new(t.clone(), vs, 1.0, false);
         (Deck::new(t.clone(), &shared, SR, 2), shared)
     }
 
@@ -1661,7 +1691,7 @@ mod tests {
     /// Play `t` through the deck at listening gain `db`, all of it; the
     /// recording.
     fn play_at(t: &Arc<Track>, db: f64) -> Track {
-        let shared = Shared::new(t.clone(), 1.0, 10f64.powf(db / 20.0));
+        let shared = Shared::new(t.clone(), 1.0, 10f64.powf(db / 20.0), false);
         let mut d = Deck::new(t.clone(), &shared, SR, 2);
         let mut out = Vec::new();
         let mut buf = vec![0.0f32; 1024];
@@ -1673,12 +1703,42 @@ mod tests {
         Track { name: "out".into(), sample_rate: t.sample_rate, samples: out, info: Default::default() }
     }
 
+    /// The mono switch: off, the speakers get the file's samples untouched;
+    /// on, both get the channels' average; between, a ramp of MONO_RAMP_S
+    /// with no step bigger than its share; and off again, exactly the file.
+    #[test]
+    fn mono_switch() {
+        let (l, r) = (0.6f32, -0.2f32);
+        let t = Arc::new(Track { name: "t".into(), sample_rate: SR as u32, samples: [l, r].repeat(48000), info: Default::default() });
+        let shared = Shared::new(t.clone(), 1.0, 1.0, false);
+        let mut d = Deck::new(t.clone(), &shared, SR, 2);
+        let mut buf = vec![0.0f32; 1024];
+        d.render(&shared, &mut buf, Instant::now(), 0.0);
+        assert!(buf.chunks(2).all(|f| f[0] == l && f[1] == r), "stereo is untouched");
+        shared.mono.store(true, Ordering::Relaxed);
+        let mut out = Vec::new();
+        for _ in 0..8 {
+            d.render(&shared, &mut buf, Instant::now(), 0.0);
+            out.extend_from_slice(&buf);
+        }
+        let m = 0.5 * (l + r);
+        let ramp = (MONO_RAMP_S * SR) as usize;
+        let step = (l - m) / ramp as f32;
+        assert!(out.chunks(2).collect::<Vec<_>>().windows(2).all(|w| (w[1][0] - w[0][0]).abs() <= step * 1.01), "no click");
+        assert!(out[2 * (ramp + 1)..].chunks(2).all(|f| (f[0] - m).abs() < 1e-6 && (f[1] - m).abs() < 1e-6), "mono: the average");
+        shared.mono.store(false, Ordering::Relaxed);
+        for _ in 0..4 {
+            d.render(&shared, &mut buf, Instant::now(), 0.0);
+        }
+        assert!(buf.chunks(2).all(|f| f[0] == l && f[1] == r), "back to stereo: exactly the file");
+    }
+
     /// A gain change is a straight ramp over the time asked: no step larger
     /// than that ramp's, and it lands exactly on the target.
     #[test]
     fn gain_ramps_without_steps() {
         let t = Arc::new(Track { name: "t".into(), sample_rate: SR as u32, samples: vec![0.5; 2 * 48000], info: Default::default() });
-        let shared = Shared::new(t.clone(), 1.0, 1.0);
+        let shared = Shared::new(t.clone(), 1.0, 1.0, false);
         let mut d = Deck::new(t.clone(), &shared, SR, 2);
         let mut buf = vec![0.0f32; 1024];
         d.render(&shared, &mut buf, Instant::now(), 0.0);

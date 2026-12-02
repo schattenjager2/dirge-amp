@@ -61,6 +61,7 @@ is supersampled and the look doesn't change with window size.
 | F | pop out: a small window kept on top in the screen's corner; again to return |
 | C | compact mode: overview, one instrument (w: bars / waveform), the card folded |
 | u / U | listening level: raw / level matched; U dims 20 dB |
+| y | output: stereo / mono (both speakers get (L + R) / 2; the instruments still show the file; not saved) |
 | [ / ] | visual sync -/+ 5 ms |
 | i | show / hide on-screen help (with current settings) |
 | esc | quit |
