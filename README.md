@@ -23,7 +23,7 @@ is supersampled and the look doesn't change with window size.
 | key | action |
 | --- | --- |
 | space | play / pause (tap); hold for the tape: ↑ ↓ cue, release to drop the needle, esc cancels |
-| left / right | jog 5 s along the tape (shift: 30 s), across splices into the next or last track |
+| left / right | jog 5 s along the tape (shift: 30 s), across splices into the next or last track; hold: cue / review (shift: fast wind) |
 | home | back to start |
 | q / Q | back to the mark / mark this place (one mark, anywhere on the tape) |
 | mouse | hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts, playing or paused) |
@@ -139,6 +139,28 @@ leader (thin then thick at the tail, mirrored at the head), so either end
 reads at a glance. Each is drawn once the survey has placed it: the tail
 appears when every track's length is known. Tracks at different sample rates still splice in
 time (their join in playback isn't gapless: the stream reopens).
+
+### Cue, review and fast wind
+
+A tap on ← or → jogs; holding it winds the tape, as on a cassette deck's
+cue and review. The press still jogs at once (so a tap stays a tap), and
+past a quarter second the wind motor takes over: the tape gathers speed
+in an S, slow off the mark and then climbing, up to 8x (the hand's own
+limit), heard all the way, 12 dB down (as decks did: chipmunked tape isn't
+the listening, and it's shrill; the card's LEVEL says `cue`). Let go and
+the motor brings it back to the set speed within a quarter second.
+Holding shift too lifts the tape off the heads, as a reel-to-reel's
+lifters do in fast wind: silent, the instruments flat (nothing is on the
+heads), the overview streaming past, climbing to 60x. Let go and the
+heads come straight down (a 15 ms fade, never a click) and it plays from
+there. Shift can come and go mid-wind: the heads lift and land under it.
+
+The wind runs on across splices: forward gaplessly into the next track
+(decoded ahead as soon as the wind starts), back by dropping the needle
+at the end of the one before (also decoded ahead, so it's only the cut:
+about 30 ms of silence at speed, with the wind's speed held). At the
+tape's head and tail it stops at the double bars. Play / pause is left
+as it was: winding a stopped tape spools it and leaves it stopped.
 
 ### The mark
 

@@ -5,7 +5,7 @@
 //! renderer uses that to know exactly which samples are reaching the speakers.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -402,6 +402,14 @@ struct Shared {
     /// Set: the platter goes straight to the motor's speed at the next
     /// buffer (a locate: whatever a throw left it doing is cancelled).
     settle: AtomicBool,
+    /// Winding (a held arrow key): the speed the wind motor pulls the tape
+    /// up to (f64 bits, signed; 0 = not winding), and whether the tape is
+    /// lifted off the heads (fast wind: silent).
+    wind: AtomicU64,
+    lifted: AtomicBool,
+    /// Where winding has run the tape up against the end of its track with
+    /// nothing queued past it: -1 at the start, +1 at the end, 0 not.
+    edge: AtomicI8,
     clock: Mutex<ClockSnap>,
     /// Track to continue into, sample-for-sample, when the current one ends
     /// (same sample rate only).
@@ -429,6 +437,9 @@ impl Shared {
             gain_ramp: AtomicU64::new(0f64.to_bits()),
             seek: AtomicU64::new(u64::MAX),
             settle: AtomicBool::new(false),
+            wind: AtomicU64::new(0f64.to_bits()),
+            lifted: AtomicBool::new(false),
+            edge: AtomicI8::new(0),
             clock: Mutex::new(ClockSnap {
                 pos: 0.0,
                 at: Instant::now(),
@@ -493,6 +504,24 @@ const HAND_CATCH_S: f64 = 0.02;
 const HAND_AHEAD_S: f64 = 0.05;
 /// Fastest the hand can spin the record (times normal speed).
 pub const MAX_SPEED: f64 = 8.0;
+/// Winding (cue / review, a held arrow key): the tape on the heads, heard,
+/// pulled up to this speed (the hand's limit, so the interpolator's cost
+/// is what a scratch already takes).
+pub const CUE_SPEED: f64 = 8.0;
+/// Fast wind (shift held too): the tape lifted off the heads, silent, at
+/// this speed.
+pub const LIFTED_SPEED: f64 = 60.0;
+/// The wind motor: two lags in series, each this long (s), so the tape
+/// gathers speed (a slow start, then a climb, then it levels off) like a
+/// reel being pulled up; longer for fast wind, as there's more to get going.
+const CUE_LAG_S: f64 = 0.3;
+const LIFTED_LAG_S: f64 = 0.5;
+/// Letting go of a cue: the motor brings the tape back to the set speed
+/// this many times harder than its usual spin-up, so play resumes promptly.
+const CUE_BRAKE: f64 = 4.0;
+/// The heads lifting off (or landing back on) the tape: a fade this long
+/// (s), so the cut is never a click.
+const LIFT_S: f64 = 0.015;
 /// Varispeed range: ±8%, as on a Technics pitch fader.
 pub const VARISPEED_RANGE: f64 = 0.08;
 /// Below this speed the output fades out: a record held still (or barely
@@ -661,7 +690,8 @@ impl Player {
     /// end, or the record held (or barely moving) under a hand. The output
     /// fades out below QUIET_SPEED, so that's the line.
     pub fn output_silent(&self) -> bool {
-        self.shared.clock.lock().unwrap().speed.abs() < QUIET_SPEED
+        let lifted = self.shared.lifted.load(Ordering::Relaxed) && f64::from_bits(self.shared.wind.load(Ordering::Relaxed)) != 0.0;
+        lifted || self.shared.clock.lock().unwrap().speed.abs() < QUIET_SPEED
     }
 
     pub fn toggle_pause(&self) {
@@ -690,6 +720,21 @@ impl Player {
 
     pub fn is_playing(&self) -> bool {
         self.shared.playing.load(Ordering::Relaxed)
+    }
+
+    /// Wind the tape (a held arrow key): pulled up to `speed` (signed, times
+    /// normal; 0 stops winding, and the motor brings the tape back to the
+    /// set speed, or a stop when paused), `lifted` off the heads (silent)
+    /// or heard.
+    pub fn set_wind(&self, speed: f64, lifted: bool) {
+        self.shared.lifted.store(lifted, Ordering::Relaxed);
+        self.shared.wind.store(speed.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Where winding has run up against the end of this track with nothing
+    /// queued past it: -1 the start, +1 the end, 0 not (see set_wind).
+    pub fn wind_edge(&self) -> i8 {
+        self.shared.edge.load(Ordering::Relaxed)
     }
 
     /// Stop whatever the platter is coasting at (a throw) and put it on the
@@ -753,6 +798,19 @@ struct Deck {
     /// a stop) after a hand let go, play / pause, or a new set speed.
     speed: f64,
     spinning_up: bool,
+    /// Winding: the wind motor's two stages (its drive, and the tape's
+    /// speed following it), whether it's running, whether the tape is at
+    /// an edge of its track (-1 / +1; silent there, the motor's speed kept
+    /// for the next track), and the motor easing back from a cue (harder
+    /// than a spin-up).
+    wind_a: f64,
+    wind_v: f64,
+    winding: bool,
+    edge: i8,
+    braking: bool,
+    /// The heads on the tape (1) or lifted off it (0), and in between
+    /// while they move (see LIFT_S).
+    heads: f64,
     was_grabbed: bool,
     was_playing: bool,
     was_vs: f64,
@@ -790,6 +848,12 @@ impl Deck {
             // Paused from the start: the platter is standing still.
             speed: if playing { vs } else { 0.0 },
             spinning_up: false,
+            wind_a: 0.0,
+            wind_v: 0.0,
+            winding: false,
+            edge: 0,
+            braking: false,
+            heads: 1.0,
             was_grabbed: false,
             was_playing: shared.playing.load(Ordering::Relaxed),
             was_vs: vs,
@@ -812,6 +876,7 @@ impl Deck {
         let seek = shared.seek.swap(u64::MAX, Ordering::Relaxed);
         if seek != u64::MAX {
             self.pos = f64::from_bits(seek);
+            self.edge = 0;
         }
         // A needle drop onto another track: the platter keeps turning (the
         // speed and the motor carry on), the record under it changes.
@@ -821,6 +886,7 @@ impl Deck {
             self.pos = from.clamp(0.0, self.total);
             self.generation += 1;
             *shared.current.lock().unwrap() = (self.generation, self.track.clone());
+            self.edge = 0;
         }
         let grab = shared.grab.load(Ordering::Relaxed);
         let (hand_pos, hand_vel, hand_at) = *shared.hand.lock().unwrap();
@@ -845,8 +911,40 @@ impl Deck {
         if shared.settle.swap(false, Ordering::Relaxed) && !grab {
             self.spinning_up = false;
         }
-        if !grab && !self.spinning_up {
+        // Winding: the wind motor takes the tape from wherever it is (the
+        // platter's speed now); letting go hands it back to the motor, from
+        // a cue at the wind speed (eased back harder than a spin-up), from
+        // a fast wind at once as the heads come down (nothing to hear in
+        // between).
+        let wind = f64::from_bits(shared.wind.load(Ordering::Relaxed));
+        let lifted = wind != 0.0 && shared.lifted.load(Ordering::Relaxed);
+        if wind != 0.0 && !self.winding && !grab {
+            self.winding = true;
+            self.wind_a = self.speed;
+            self.wind_v = self.speed;
+            self.braking = false;
+        } else if (wind == 0.0 || grab) && self.winding {
+            self.winding = false;
+            self.edge = 0;
+            if self.heads < 1.0 {
+                self.speed = goal;
+                self.spinning_up = false;
+                if goal.abs() == 1.0 && self.step == 1.0 {
+                    self.pos = self.pos.round();
+                }
+            } else {
+                self.spinning_up = true;
+                self.braking = true;
+            }
+        }
+        let wind_k = 1.0 - (-1.0 / (if lifted { LIFTED_LAG_S } else { CUE_LAG_S } * self.dev_sr)).exp();
+        let heads_to = if lifted { 0.0 } else { 1.0 };
+        let heads_step = 1.0 / (LIFT_S * self.dev_sr);
+        if !grab && !self.spinning_up && !self.winding {
             self.speed = goal;
+        }
+        if self.winding && self.edge != 0 {
+            self.speed = 0.0;
         }
         if let Ok(mut c) = shared.clock.try_lock() {
             *c = ClockSnap { pos: self.pos, at: now, latency, speed: self.speed, generation: self.generation };
@@ -870,10 +968,21 @@ impl Deck {
                 let target = hand_pos + hand_vel * ahead;
                 let want = (hand_vel + (target - self.pos) / HAND_CATCH_S) / file_sr;
                 self.speed += (want.clamp(-MAX_SPEED, MAX_SPEED) - self.speed) * self.hand_k;
+            } else if self.winding {
+                self.wind_a += (wind - self.wind_a) * wind_k;
+                self.wind_v += (self.wind_a - self.wind_v) * wind_k;
+                // Run up against the track's edge: silent there until the
+                // next track's put on (or the wind turns back).
+                if self.edge != 0 && (self.wind_v > 0.0) != (self.edge > 0) {
+                    self.edge = 0;
+                }
+                self.speed = if self.edge != 0 { 0.0 } else { self.wind_v };
             } else if self.spinning_up {
+                let torque = if self.braking { torque * CUE_BRAKE } else { torque };
                 if (goal - self.speed).abs() <= torque {
                     self.speed = goal;
                     self.spinning_up = false;
+                    self.braking = false;
                     if self.speed.abs() == 1.0 && step == 1.0 {
                         // Back on the sample grid: bit-exact again (forwards
                         // or backwards).
@@ -883,18 +992,47 @@ impl Deck {
                     self.speed += torque.copysign(goal - self.speed);
                 }
             }
+            if self.heads != heads_to {
+                let d = heads_to - self.heads;
+                self.heads = if d.abs() <= heads_step { heads_to } else { self.heads + heads_step.copysign(d) };
+            }
             let speed = self.speed;
             let (l, r) = if speed != 0.0 {
                 let pos = self.pos;
                 let i = pos.floor();
-                let s = if pos == i && step == 1.0 && speed.abs() == 1.0 {
+                let s = if self.heads == 0.0 {
+                    // Lifted off the heads: nothing to read.
+                    (0.0, 0.0)
+                } else if pos == i && step == 1.0 && speed.abs() == 1.0 {
                     self.track.frame(i as i64)
                 } else {
-                    self.interp.at(&self.track, pos, step * speed)
+                    // (Past the hand's limit only while the heads lift off
+                    // a fast wind: the filter held there, fading out.)
+                    self.interp.at(&self.track, pos, step * speed.clamp(-MAX_SPEED, MAX_SPEED))
                 };
-                let g = (speed.abs() / QUIET_SPEED).min(1.0) as f32;
+                let g = ((speed.abs() / QUIET_SPEED).min(1.0) * self.heads) as f32;
                 self.pos += step * speed;
-                if grab || self.spinning_up {
+                if self.winding {
+                    if self.pos < 0.0 {
+                        self.pos = 0.0;
+                        self.edge = -1;
+                        self.speed = 0.0;
+                    } else if self.pos >= self.total {
+                        // On into the queued track at speed, gaplessly; with
+                        // nothing queued, the end of the track.
+                        if let Some(n) = shared.next.try_lock().ok().and_then(|mut n| n.take()) {
+                            self.pos -= self.total;
+                            self.track = n;
+                            self.total = self.track.frames() as f64;
+                            self.generation += 1;
+                            *shared.current.lock().unwrap() = (self.generation, self.track.clone());
+                        } else {
+                            self.pos = self.total;
+                            self.edge = 1;
+                            self.speed = 0.0;
+                        }
+                    }
+                } else if grab || self.spinning_up {
                     // Under the hand (or while the motor ramps) the record
                     // stays on this track; the motor stops it at either end.
                     let held = self.pos.clamp(0.0, (self.total - 1.0).max(0.0));
@@ -938,7 +1076,10 @@ impl Deck {
                 *x = 0.0;
             }
         }
-        if self.pos >= self.total || (vs < 0.0 && self.pos <= 0.0 && !grab) {
+        shared.edge.store(self.edge, Ordering::Relaxed);
+        // (Winding leaves play / pause as it was: it's the wind motor at an
+        // end, not the record played out.)
+        if !self.winding && (self.pos >= self.total || (vs < 0.0 && self.pos <= 0.0 && !grab)) {
             shared.playing.store(false, Ordering::Relaxed);
         }
     }
@@ -1081,6 +1222,89 @@ mod tests {
         let (_, speeds) = run(&mut d, &sh, 2048);
         assert!(speeds.iter().all(|&v| v == 0.0));
         assert_eq!(d.pos, 30000.0);
+    }
+
+    /// Cue: the wind motor gathers the tape up to CUE_SPEED in an S (slow
+    /// off the mark, then climbing, then levelling off), heard all the way;
+    /// letting go brings it back to the set speed promptly.
+    #[test]
+    fn cue_climbs_and_lets_go() {
+        let a = track(|i| ((i % 101) as f32 / 101.0) - 0.5, 60.0);
+        let (mut d, sh) = deck(&a, 1.0);
+        run(&mut d, &sh, 4096);
+        sh.wind.store(CUE_SPEED.to_bits(), Ordering::Relaxed);
+        let (out, speeds) = run(&mut d, &sh, (2.5 * SR) as usize);
+        // Never faster than the cue, always climbing, and an S: the
+        // steepest climb comes after the start.
+        assert!(speeds.windows(2).all(|w| w[1] >= w[0] && w[1] <= CUE_SPEED));
+        let steps: Vec<f64> = speeds.windows(2).map(|w| w[1] - w[0]).collect();
+        let steepest = steps.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0;
+        assert!(steepest > 2, "climb should gather pace (steepest at buffer {steepest})");
+        assert!(*speeds.last().unwrap() > 7.0, "near cue speed after 2.5 s: {}", speeds.last().unwrap());
+        assert!(out.iter().skip(out.len() / 2).any(|&v| v.abs() > 0.1), "heard while cueing");
+        // Let go: back to 1x within a third of a second.
+        sh.wind.store(0f64.to_bits(), Ordering::Relaxed);
+        let (_, speeds) = run(&mut d, &sh, (0.35 * SR) as usize);
+        assert_eq!(*speeds.last().unwrap(), 1.0);
+        assert!(sh.playing.load(Ordering::Relaxed));
+    }
+
+    /// Fast wind: the heads lift (silent, no interpolation), the tape goes
+    /// far past the hand's limit, and letting go puts it straight back on
+    /// the set speed, bit-exact again.
+    #[test]
+    fn fast_wind_is_lifted() {
+        let a = track(|i| ((i % 101) as f32 / 101.0) - 0.5, 600.0);
+        let (mut d, sh) = deck(&a, 1.0);
+        run(&mut d, &sh, 4096);
+        sh.lifted.store(true, Ordering::Relaxed);
+        sh.wind.store(LIFTED_SPEED.to_bits(), Ordering::Relaxed);
+        run(&mut d, &sh, (0.1 * SR) as usize); // the heads lifting
+        let (out, speeds) = run(&mut d, &sh, (2.0 * SR) as usize);
+        assert!(out.iter().all(|&v| v == 0.0), "lifted: silent");
+        assert!(*speeds.last().unwrap() > 30.0, "fast: {}", speeds.last().unwrap());
+        sh.wind.store(0f64.to_bits(), Ordering::Relaxed);
+        sh.lifted.store(false, Ordering::Relaxed);
+        let at = d.pos;
+        let (out, speeds) = run(&mut d, &sh, 4096);
+        assert!(speeds.iter().all(|&v| v == 1.0));
+        assert_eq!(d.pos.fract(), 0.0);
+        // The heads come down over LIFT_S, then it's the file itself.
+        let settled = (LIFT_S * SR) as usize + 2;
+        for (k, v) in out.iter().enumerate().skip(settled) {
+            assert_eq!(*v, a.frame(at.round() as i64 + k as i64).0, "frame {k}");
+        }
+    }
+
+    /// Winding into the end of a track: on into the queued one at speed;
+    /// with nothing queued, it stands silent at the edge, says so, and
+    /// keeps its speed for the next track put on (play / pause untouched).
+    #[test]
+    fn wind_at_a_tracks_edges() {
+        let a = track(|i| ((i % 101) as f32 / 101.0) - 0.5, 1.0);
+        let b = track(|i| ((i % 89) as f32 / 89.0) - 0.4, 3.0);
+        let (mut d, sh) = deck(&a, 1.0);
+        *sh.next.lock().unwrap() = Some(b.clone());
+        sh.wind.store(CUE_SPEED.to_bits(), Ordering::Relaxed);
+        run(&mut d, &sh, (0.6 * SR) as usize);
+        assert_eq!(sh.current.lock().unwrap().0, 1, "on into the queued track");
+        // On to b's end, nothing queued: it stops there, silent.
+        let (out, _) = run(&mut d, &sh, (1.5 * SR) as usize);
+        assert_eq!(sh.edge.load(Ordering::Relaxed), 1);
+        assert!(out.iter().rev().take(2048).all(|&v| v == 0.0));
+        assert!(sh.playing.load(Ordering::Relaxed));
+        let kept = d.wind_v;
+        assert!(kept > 4.0);
+        // The next track goes on under it: off again, at speed.
+        *sh.drop.lock().unwrap() = Some((a.clone(), 0.0));
+        let (_, speeds) = run(&mut d, &sh, 1024);
+        assert_eq!(sh.edge.load(Ordering::Relaxed), 0);
+        assert!(speeds[0] >= kept);
+        // Backwards: stands at the start.
+        sh.wind.store((-CUE_SPEED).to_bits(), Ordering::Relaxed);
+        run(&mut d, &sh, (2.0 * SR) as usize);
+        assert_eq!(sh.edge.load(Ordering::Relaxed), -1);
+        assert_eq!(d.pos, 0.0);
     }
 
     /// Experiment: bars and momentary loudness through a direction flip and

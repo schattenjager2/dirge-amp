@@ -47,7 +47,8 @@ const HELP: &str = "\
 dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
 
   space        play / pause; hold for the tape (↑↓ cue, release to drop the needle, esc cancels)
-               left/right   jog 5 s along the tape, across splices (shift: 30 s)
+               left/right   jog 5 s along the tape, across splices (shift: 30 s);
+                            hold: cue / review, heard at up to 8x (shift: fast wind, silent)
   home         back to start         tab          layout: both / left / right
   q / Q        back to the mark / mark this place (one mark, anywhere on the tape)
   l            left panel: goniometer / polar / phase portrait / sample histogram / cycle return map / album art
@@ -825,6 +826,13 @@ const LEVEL_TARGET_LUFS: f64 = -18.0;
 const LEVEL_PEAK_CEILING: f64 = -1.0;
 const DIM_DB: f64 = -20.0;
 const LEVEL_RAMP_S: f64 = 0.03;
+/// An arrow key held this long (s) stops being a jog and starts winding.
+const WIND_HOLD_S: f64 = 0.25;
+/// Cue / review is heard this much quieter (dB), as on a cassette deck: the
+/// tape at several times speed isn't the listening, and it's shrill.
+const CUE_DB: f64 = -12.0;
+/// How fast the level goes to and from the cue's (s).
+const CUE_LEVEL_S: f64 = 0.08;
 const LEVEL_ARRIVE_S: f64 = 0.5;
 
 /// The gain level matching gives a tape of loudness `lufs` and loudest true
@@ -943,6 +951,13 @@ struct App {
     /// The mark (`Q` sets it, `q` returns to it): one place on the tape, as
     /// (tape index, frame), like a deck's counter memory. Gone with the tape.
     mark: Option<(usize, f64)>,
+    /// An arrow key held: its direction and when it went down (a tap jogs;
+    /// held past WIND_HOLD_S, it winds), and whether it's winding now,
+    /// lifted (fast wind, shift) or not (cue / review, heard).
+    hold: Option<(f64, Instant)>,
+    winding: Option<bool>,
+    /// DIRGE_KEYS "wind:±2": shift held for the wind (testing).
+    lift_test: bool,
     /// The overview's warm-up: when its data arrived after it stood cold
     /// (None: not warming), and whether it stood cold last frame.
     ov_warm: Option<Instant>,
@@ -1061,6 +1076,9 @@ impl App {
             ov_tape: None,
             needle_to: None,
             mark: None,
+            hold: None,
+            winding: None,
+            lift_test: false,
             gain_db: 0.0,
             gain_ramp: LEVEL_RAMP_S,
             drag_over: false,
@@ -1253,8 +1271,19 @@ impl App {
 
         // Decode the next track once the current one's analysis is done
         // (or take it from where it was kept, if it's the one last left).
+        // (Winding, at once: the tape may reach it before the analysis is
+        // done; winding back, the track behind is made ready the same way,
+        // in place of the one kept.)
+        let winding = self.hold.is_some_and(|_| self.winding.is_some());
+        if winding && self.hold.is_some_and(|(d, _)| d < 0.0) {
+            if let Some(behind) = self.tape_pos.checked_sub(1) {
+                if self.prev.as_ref().is_none_or(|p| p.index != behind) {
+                    self.prev = Some(Prep::spawn(behind, &self.tape[behind].path, self.k.crossover()));
+                }
+            }
+        }
         let want = self.tape_pos + 1;
-        if want < self.tape.len() && self.next.is_none() && self.loudness.as_ref().is_some_and(|l| l.complete()) {
+        if want < self.tape.len() && self.next.is_none() && (winding || self.loudness.as_ref().is_some_and(|l| l.complete())) {
             self.next = Some(match self.prev.take_if(|p| p.index == want) {
                 Some(p) => p,
                 None => Prep::spawn(want, &self.tape[want].path, self.k.crossover()),
@@ -1493,6 +1522,53 @@ impl App {
         Some(rate.map_or(format!("track {}", i + 1), |r| card::mark((!here).then_some(i + 1), f / r as f64)))
     }
 
+    /// Each frame: a held arrow key winds the tape once it's clearly a hold
+    /// (heard, cue / review; with shift, lifted off the heads: fast wind,
+    /// silent), and the wind carries on across splices: at the end of a
+    /// track with nothing queued (the start, winding back), the needle goes
+    /// down on the next (the previous one's end) and the wind runs on.
+    fn wind(&mut self) {
+        let Some((dir, at)) = self.hold else { return };
+        if at.elapsed().as_secs_f64() < WIND_HOLD_S {
+            return;
+        }
+        let Some(p) = &self.player else { return };
+        let lifted = self.mods.shift_key() || self.lift_test;
+        if self.winding != Some(lifted) {
+            eprintln!("{} {} at {:.2} s ({})", if lifted { "fast wind" } else { "cue" }, if dir > 0.0 { "\u{25b6}" } else { "\u{25c0}" }, p.audible_pos() / p.track.sample_rate as f64, p.track.name);
+            // Into or out of a cue: the level follows promptly.
+            self.gain_ramp = CUE_LEVEL_S;
+            self.winding = Some(lifted);
+        }
+        p.set_wind(dir * if lifted { audio::LIFTED_SPEED } else { audio::CUE_SPEED }, lifted);
+        if self.loading.is_some() || self.dropping.is_some() {
+            return;
+        }
+        let edge = p.wind_edge();
+        let playing = p.is_playing();
+        if edge > 0 && self.tape_pos + 1 < self.tape.len() {
+            self.needle_to = Some((self.tape_pos + 1, 0.0, playing));
+            self.load(self.tape_pos + 1);
+        } else if edge < 0 && self.tape_pos > 0 {
+            // (Clamped to that track's end when it's put on.)
+            self.needle_to = Some((self.tape_pos - 1, f64::INFINITY, playing));
+            self.load(self.tape_pos - 1);
+        }
+    }
+
+    /// The arrow key's up (or the window's lost): stop winding, and the
+    /// motor takes the tape back.
+    fn wind_stop(&mut self) {
+        self.hold = None;
+        if self.winding.take().is_some() {
+            self.gain_ramp = CUE_LEVEL_S;
+            if let Some(p) = &self.player {
+                p.set_wind(0.0, false);
+                eprintln!("wind off at {:.2} s ({})", p.audible_pos() / p.track.sample_rate as f64, p.track.name);
+            }
+        }
+    }
+
     /// `Q`: mark the place under the needle (replacing any mark).
     fn set_mark(&mut self) {
         // Not mid-change: the needle is between records.
@@ -1678,7 +1754,8 @@ impl App {
                 (g, if limited { format!("{} \u{00b7} peak", db(g)) } else { db(g) })
             }
         };
-        if self.dim { (g + DIM_DB, format!("dim {}", db(DIM_DB))) } else { (g, text) }
+        let (g, text) = if self.dim { (g + DIM_DB, format!("dim {}", db(DIM_DB))) } else { (g, text) };
+        if self.winding == Some(false) { (g + CUE_DB, format!("cue {}", db(CUE_DB))) } else { (g, text) }
     }
 
     /// `C`: compact mode. The window shrinks to COMPACT_SIZE (where it is)
@@ -1861,8 +1938,16 @@ impl App {
                 }
             }
             // Jog along the tape, across splices.
-            Key::Named(NamedKey::ArrowRight) => self.drop_needle(if shift { 30.0 } else { 5.0 }),
-            Key::Named(NamedKey::ArrowLeft) => self.drop_needle(if shift { -30.0 } else { -5.0 }),
+            // (A held key's repeats are the wind's, not more jogs.)
+            Key::Named(NamedKey::ArrowRight | NamedKey::ArrowLeft) if ev.repeat => {}
+            Key::Named(NamedKey::ArrowRight) => {
+                self.drop_needle(if shift { 30.0 } else { 5.0 });
+                self.hold = Some((1.0, Instant::now()));
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                self.drop_needle(if shift { -30.0 } else { -5.0 });
+                self.hold = Some((-1.0, Instant::now()));
+            }
             Key::Named(NamedKey::Home) => {
                 if let Some(p) = &self.player {
                     p.seek_to(0.0)
@@ -1929,6 +2014,18 @@ impl App {
             // ...held at its first moment, for screenshots.
             "dropmark_hold" => self.drop_hold = true,
             // DIRGE_KEYS "drop:S": a double-click S s of tape from the needle.
+            // DIRGE_KEYS "wind:D": an arrow key held (D: ±1 cue / review, ±2
+            // fast wind), until "unwind".
+            c if c.starts_with("wind:") => {
+                if let Ok(d) = c[5..].parse::<f64>() {
+                    self.lift_test = d.abs() > 1.5;
+                    self.hold = Some((d.signum(), Instant::now() - Duration::from_secs(1)));
+                }
+            }
+            "unwind" => {
+                self.wind_stop();
+                self.lift_test = false;
+            }
             c if c.starts_with("drop:") => {
                 if let Ok(off) = c[5..].parse() {
                     self.drop_needle(off);
@@ -2202,6 +2299,7 @@ impl App {
             self.keys_at = None;
             self.run_pending_keys();
         }
+        self.wind();
         self.apply_level();
         let view = self.k.view();
         let real = std::mem::replace(&mut self.k, view);
@@ -2724,7 +2822,7 @@ impl App {
         let on = |b: bool| if b { "on" } else { "off" };
         [
             ("space", "play / pause  (hold: tape; ↑↓ cue, release to drop)".to_string()),
-            ("← →", "jog 5 s along the tape  (shift: 30 s)".into()),
+            ("← →", "jog 5 s along the tape  (shift: 30 s); hold: cue / review  (shift: fast wind)".into()),
             ("home", "back to start".into()),
             ("q Q", format!("mark          {}", self.mark_text().unwrap_or("none  (Q: mark here, q: back to it)".into()))),
             ("mouse", "hold the overview: hand on the record".into()),
@@ -2973,11 +3071,18 @@ impl ApplicationHandler for App {
             {
                 self.space_up()
             }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Released
+                    && matches!(event.logical_key, Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight)) =>
+            {
+                self.wind_stop()
+            }
             // Losing focus mid-hold would strand the cue (or the hand); drop it.
             WindowEvent::Focused(false) => {
                 self.space_at = None;
                 self.cue = None;
                 self.hand_up();
+                self.wind_stop();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = [position.x as f32, position.y as f32];
