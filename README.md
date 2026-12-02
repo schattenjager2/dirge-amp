@@ -247,8 +247,14 @@ It's hidden when the bottom margin is too small for it.
 With nothing loaded, the card reads **NO TAPE** and what it takes (drop
 audio, a folder or a playlist); while a drop is being read it reads
 **LOADING**. The instruments stay on, idle, like a deck waiting for a
-cassette: the bars stand dark and the overview shows its unlit dots, cold
-hardware until a signal brings them up. Meanwhile the dot matrix runs its
+cassette: they're fed silence on a running clock, exactly as when a tape is
+paused, so each shows what it shows with its input unplugged: the beam
+parked as a spot at the centre of the goniometer (polar, phase portrait),
+the scope sweeping a flat line, the bars and meters at their floor, the
+overview's unlit dots. The spectrogram, drawn in tape time, stands still and
+silent, as a stopped tape's does; the histogram (nothing read yet) and the
+return map (no cycles) show their empty graticules. Cold hardware until a
+signal brings them up. Meanwhile the dot matrix runs its
 lamp test, the program a display's driver runs to show every lamp works.
 One lamp at a time (as a driver lights them, to find a dead one and stay
 within its current) steps from lamp to neighbouring lamp along a path

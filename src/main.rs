@@ -509,6 +509,10 @@ impl Prep {
 type TempoResult = (tempo::Reading, Option<tempo::BeatMap>);
 
 /// Metronome display: a single row of dots, a wall at each end.
+/// The cold deck's silence: an empty track, heard at this rate.
+const COLD_RATE: f64 = 48000.0;
+static COLD_TRACK: std::sync::LazyLock<Track> =
+    std::sync::LazyLock::new(|| Track { name: String::new(), sample_rate: COLD_RATE as u32, samples: Vec::new(), info: Default::default() });
 const METRO_COLS: usize = 41;
 /// The metronome with no tape: every lamp dark.
 const METRO_COLD: [[f32; 4]; METRO_COLS] = [[0.0; 4]; METRO_COLS];
@@ -2597,8 +2601,8 @@ impl App {
         let mut tape_secs: Option<f64> = None;
         let mut bars_on = false;
         let mut hist_on = false;
-        let mut corr = 0.0;
-        let mut advanced = false;
+        let corr;
+        let advanced;
         if let Some(player) = &self.player {
             let track = player.track.clone();
             // Two rates. `fsr`: the file's own, for tape time (overview,
@@ -2812,6 +2816,67 @@ impl App {
                     self.mirror = None;
                     self.scope.update(&heard, pos, &params);
                 }
+            }
+        } else {
+            // No tape in the deck (or one still being read): the instruments
+            // are on, and the head reads nothing. Feed them silence on a
+            // running clock, as a paused deck does, so each shows what it
+            // shows with its input unplugged: the beam parked at the centre,
+            // the scope sweeping a flat line, the analyzers at their floor.
+            // (Instruments that need a file to say anything stay empty.)
+            let sr = COLD_RATE;
+            let q = self.quiet.get_or_insert((0.0, 0.0));
+            q.1 += dt as f64 * sr;
+            let pos = q.1;
+            let heard = analysis::Heard { track: &*COLD_TRACK, end: i64::MIN, rate: sr, limit: f64::INFINITY };
+            advanced = self.trace_beam(&heard, sr, pos);
+            self.spectrum.tilt = TILT[self.k.tilt];
+            self.spectrum.smoothing = SMOOTHING[self.k.smoothing];
+            self.spectrum.update(&heard, pos, dt);
+            corr = analysis::correlation(&heard, pos, (sr * 0.1) as usize);
+            self.meters.update(&heard, pos, dt);
+            if self.k.right == RightPanel::Bars && self.k.layout != LayoutMode::Gonio {
+                self.rta.update(&heard, pos, dt, self.k.bars_res, self.k.bars_response);
+                self.rta_cols.clear();
+                for i in 0..self.rta.level.len() {
+                    self.rta_cols.push([self.rta.level[i], self.rta.peak[i], self.rta.pan[i], 0.0]);
+                }
+                bars_on = true;
+            }
+            if self.k.right == RightPanel::Scope && self.k.layout != LayoutMode::Gonio {
+                let span = TIMEBASE_MS[self.k.timebase] / 1000.0 * sr;
+                let n = ((span * 2.0) as usize).clamp(1024, render::WAVE_MAX_POINTS);
+                let params = ScopeParams {
+                    span,
+                    points: n,
+                    trigger: self.k.trigger,
+                    lanes: self.k.lanes,
+                    band: self.k.band,
+                    crossover: self.k.crossover(),
+                    acquisition: self.k.acquisition,
+                    depth: DEPTH[self.k.depth],
+                };
+                self.mirror = None;
+                self.scope.update(&heard, pos, &params);
+            }
+            // The spectrogram is drawn in tape time around the needle, and
+            // with no tape the tape doesn't move: it stands still, silent,
+            // as a stopped tape's does.
+            if self.k.right == RightPanel::Spectrogram && self.k.layout != LayoutMode::Gonio {
+                self.sg.update(&COLD_TRACK, sr, f64::INFINITY, 0.0, SPAN_S[self.k.span], TILT[self.k.tilt]);
+                sg_pos = Some((0.0, sr));
+            }
+            // The histogram counts what the head has read around the needle
+            // (or the whole file): with no tape, nothing; its graticule
+            // stands empty.
+            if self.k.left == LeftPanel::Histogram && self.k.layout != LayoutMode::Right {
+                self.hist_rows.clear();
+                self.hist_rows.resize(hist::ROWS, [0.0; 2]);
+                self.hist_caption = match HIST_WINDOW_S.get(self.k.hist_window) {
+                    Some(w) => format!("last {w} s"),
+                    None => "whole file".into(),
+                };
+                hist_on = true;
             }
         }
         // Nothing playing yet (no tape, or one still being read): the bars and
