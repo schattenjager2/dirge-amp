@@ -218,6 +218,10 @@ pub struct OverviewView<'a> {
     pub splices: &'a [f32],
     /// The mark (`Q`), in columns from the needle, when it's on the panel.
     pub mark: Option<f32>,
+    /// The tape's head and tail (where leader meets the programme), in
+    /// columns from the needle, where known and on the panel.
+    pub head: Option<f32>,
+    pub tail: Option<f32>,
     /// Warm-up, 0-1: the lit dots come up over a moment when the overview's
     /// data first arrives (1 once it's running).
     pub warm: f32,
@@ -594,14 +598,14 @@ impl Renderer {
         let meter_ubuf = buf("meter u", 160, uni);
         let sg_ubuf = buf("spectrogram u", 80, uni);
         // (64 bytes: rect, p, q, r; the metronome shares the shader.)
-        let ov_ubuf = buf("overview u", 96, uni);
+        let ov_ubuf = buf("overview u", 112, uni);
         // (48 bytes: rect, rule, tape; only the card sets the last two.)
         let card_ubuf = buf("card u", 48, uni);
         let rmap_ubuf = buf("return map labels u", 48, uni);
         let ov_text_ubuf = buf("band lane labels u", 48, uni);
         let scope_text_ubuf = buf("scope readout u", 48, uni);
-        let metro_ubuf = buf("metronome u", 96, uni);
-        let strobe_ubuf = buf("strobe u", 96, uni);
+        let metro_ubuf = buf("metronome u", 112, uni);
+        let strobe_ubuf = buf("strobe u", 112, uni);
         let strobe_sbuf = buf("strobe data", (STROBE_FLASHES * 16) as u64, wgpu::BufferUsages::STORAGE);
         let strobe_text_ubuf = buf("strobe label u", 48, uni);
         let metro_sbuf = buf("metronome data", (64 * 16) as u64, wgpu::BufferUsages::STORAGE);
@@ -1467,6 +1471,7 @@ impl Renderer {
                     [ov.warm, ov.splices.len().min(OV_SPLICES) as f32, ov.mark.unwrap_or(0.0), ov.mark.is_some() as u32 as f32],
                     splice_at(0),
                     splice_at(4),
+                    [ov.head.unwrap_or(0.0), ov.head.is_some() as u32 as f32, ov.tail.unwrap_or(0.0), ov.tail.is_some() as u32 as f32],
                 ]),
             );
             if ov.bands {

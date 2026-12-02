@@ -133,7 +133,11 @@ below, goes the same way.)
 Every track on the tape is surveyed in the background when it's dropped,
 nearest the needle first (an album in about 3 s; the same pass measures
 the tape's loudness for level matching). Before and after the tape, the
-strip is empty leader. Tracks at different sample rates still splice in
+strip is empty leader, and where it meets the programme there's a double
+bar, as at the end of a score: thin on the splice, thick out in the
+leader (thin then thick at the tail, mirrored at the head), so either end
+reads at a glance. Each is drawn once the survey has placed it: the tail
+appears when every track's length is known. Tracks at different sample rates still splice in
 time (their join in playback isn't gapless: the stream reopens).
 
 ### The mark

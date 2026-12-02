@@ -22,6 +22,7 @@ struct OvU {
     r: vec4<f32>, // x: warm-up 0-1 (the display coming up when its data arrives); y: splices; z: the mark, in columns from the needle (w: set)
     s0: vec4<f32>, // splices between tracks, in columns from the needle (r.y of them)
     s1: vec4<f32>,
+    e: vec4<f32>, // the tape's head (x, y: known) and tail (z, w: known), in columns from the needle
 };
 @group(0) @binding(0) var<uniform> u: OvU;
 // Columns from (current - visible/2 - 1): (RMS, peak, stereo position, has audio).
@@ -72,6 +73,31 @@ fn mark(px: vec2<f32>) -> f32 {
     }
     let hw = 0.6 * h * (1.0 - d / h);
     return clamp(hw - dx + 0.5, 0.0, 1.0) * 0.6;
+}
+
+// The tape's ends, where leader meets the programme: double bars, as at
+// the end of a score. The thin line is on the splice itself; the thick one
+// stands out in the leader (tail: thin then thick, the final barline; head:
+// mirrored, thick then thin), so either end reads at a glance. A shade
+// over a splice: the programme's edge, not a join inside it.
+fn ends(px: vec2<f32>) -> f32 {
+    let xc = u.rect.x + u.rect.z * 0.5;
+    let lw = u.q.x;
+    let gap = 2.5 * lw;
+    let thick = 3.0 * lw;
+    var c = 0.0;
+    // side: -1 head (leader to the left), +1 tail (leader to the right).
+    for (var k = 0; k < 2; k++) {
+        let known = select(u.e.w, u.e.y, k == 0);
+        if (known < 0.5) {
+            continue;
+        }
+        let side = select(1.0, -1.0, k == 0);
+        let x = xc + select(u.e.z, u.e.x, k == 0) * u.p.z;
+        c = max(c, cov(px.x - x, lw * 0.5));
+        c = max(c, cov(px.x - (x + side * (gap + thick * 0.5)), thick * 0.5));
+    }
+    return c * 0.28;
 }
 
 fn band_color(b: i32) -> vec3<f32> {
@@ -137,6 +163,11 @@ fn band_lanes(px: vec2<f32>) -> vec4<f32> {
     let sp = splices(px);
     if (sp > 0.0) {
         col = stroke(col, sp, theme.grid.rgb);
+        drawn = true;
+    }
+    let en = ends(px);
+    if (en > 0.0) {
+        col = stroke(col, en, theme.grid.rgb);
         drawn = true;
     }
     let mk = mark(px);
@@ -303,6 +334,11 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     let sp = splices(px);
     if (sp > 0.0) {
         col = stroke(col, sp, theme.grid.rgb);
+        drawn = true;
+    }
+    let en = ends(px);
+    if (en > 0.0) {
+        col = stroke(col, en, theme.grid.rgb);
         drawn = true;
     }
     let mk = mark(px);

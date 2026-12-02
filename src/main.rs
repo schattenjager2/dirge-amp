@@ -2248,6 +2248,7 @@ impl App {
         let mut ov_frac: Option<f32> = None;
         let mut ov_splices: Vec<f32> = Vec::new();
         let mut ov_mark: Option<f32> = None;
+        let mut ov_ends: (Option<f32>, Option<f32>) = (None, None);
         let mut ov_bands = false;
         let mut ov_n = 0;
         let mut metro_on = false;
@@ -2394,6 +2395,17 @@ impl App {
                     .collect();
                 // The mark, in columns from the needle, where it's on the
                 // panel (its track's place on the tape known).
+                // The tape's head and tail (the first track's start, the
+                // last one's end), once the survey has placed them.
+                let on_panel = |at: f64| {
+                    let c = (at - t) / dt;
+                    (c.abs() < (n / 2 + 4) as f64).then_some(c as f32)
+                };
+                let last = self.tape.len().saturating_sub(1);
+                ov_ends = (
+                    all.iter().find(|&&(i, ..)| i == 0).and_then(|&(_, s, _)| on_panel(s)),
+                    all.iter().find(|&&(i, ..)| i == last).and_then(|&(_, s, l)| l.and_then(|(f, r)| on_panel(s + f as f64 / r as f64))),
+                );
                 ov_mark = self.mark.and_then(|(mi, mf)| {
                     let &(_, s, l) = all.iter().find(|&&(i, ..)| i == mi)?;
                     let (_, rate) = l?;
@@ -2599,7 +2611,7 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes != Lanes::LeftRight,
             theme: self.k.theme,
-            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm, splices: &ov_splices, mark: ov_mark }),
+            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
             metro: metro_on.then_some(&self.metro.cols[..]),
             // Not in compact mode: the strobe belongs to the full deck.
             strobe: (!self.k.compact)
