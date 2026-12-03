@@ -51,6 +51,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
                left/right   jog 5 s along the tape, across splices (shift: 30 s);
                             hold: cue / review, heard at up to 8x (shift: fast wind, silent)
   home         back to start         tab          layout: both / left / right
+  delete       eject: the tape comes out, the deck stands empty (its memory let go)
   q / Q        back to the mark / mark this place (one mark, anywhere on the tape)
   l            left panel: goniometer / polar / phase portrait / sample histogram / cycle return map / album art
   d            phase portrait delay 0.5 / 1 / 2 / 5 / 10 ms; histogram window 0.5 / 2 / 10 s / whole file
@@ -510,6 +511,15 @@ impl Prep {
 type TempoResult = (tempo::Reading, Option<tempo::BeatMap>);
 
 /// Metronome display: a single row of dots, a wall at each end.
+/// Hand freed heap memory back to the system (glibc keeps some for reuse
+/// otherwise): after an eject, so a deck standing empty holds little.
+fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// The cold deck's silence: an empty track, heard at this rate.
 const COLD_RATE: f64 = 48000.0;
 static COLD_TRACK: std::sync::LazyLock<Track> =
@@ -856,6 +866,21 @@ fn latch_at(t: f32) -> Option<f32> {
     (v >= 0.01).then_some(v)
 }
 
+/// An eject's acknowledgement, the latch's counterpart: the catch letting
+/// go. One flash (as long as the latch's), then a slower fall, so it reads
+/// as a release rather than a catch: the same frame and lamps, from the
+/// same value, so the card and the overview move together.
+const EJECT_FALL_S: f32 = 0.12;
+
+/// The eject's level, 0-1, `t` s after it; None once it's over.
+fn eject_at(t: f32) -> Option<f32> {
+    if t < LATCH_ON_S {
+        return Some(1.0);
+    }
+    let v = (-(t - LATCH_ON_S) / EJECT_FALL_S).exp();
+    (v >= 0.01).then_some(v)
+}
+
 /// The tape list's heading, from each track's (artist, album) tags: the
 /// album when every track is tagged with the same one ("Artist — Album"
 /// when they share an artist too); with any doubt (a track untagged, or two
@@ -1005,6 +1030,8 @@ struct App {
     drag_glow: f32,
     /// When the last drop landed, for its acknowledgement (latch_at).
     dropped_at: Option<Instant>,
+    /// When the tape was last ejected, for its acknowledgement (eject_at).
+    ejected_at: Option<Instant>,
     /// DIRGE_KEYS "dropmark_hold": keep the drop's first moment (testing).
     drop_hold: bool,
     /// Listening level: dimmed (`U`), the tape's measured loudness (LUFS,
@@ -1053,6 +1080,8 @@ struct App {
     /// The lamp test's shuffle of its four paths, drawn when it starts.
     lamp_seed: u32,
     ov_was_cold: bool,
+    /// After an eject: when to give freed memory back to the system again.
+    trim_at: Option<Instant>,
     /// In compact mode (`C`): the window's size before, and whether it was
     /// maximized, to go back to.
     big: Option<(PhysicalSize<u32>, bool)>,
@@ -1169,6 +1198,7 @@ impl App {
             lamp_off: None,
             lamp_seed: 0,
             ov_was_cold: true,
+            trim_at: None,
             dim: false,
             mono: false,
             tape_level: None,
@@ -1185,6 +1215,7 @@ impl App {
             drag_over: false,
             drag_glow: 0.0,
             dropped_at: None,
+            ejected_at: None,
             drop_hold: false,
             edge: None,
             shortlist: shortlist::Shortlist::open(),
@@ -1477,6 +1508,72 @@ impl App {
             failed: false,
             queued: None,
         }
+    }
+
+    /// Eject (DELETE): the tape comes out and the deck stands cold, as at
+    /// launch. The sound stops at once (pulled from the head, not faded:
+    /// the amp doesn't do anything here), the instruments run down as
+    /// they do after the music stops, the card says NO TAPE and the lamp
+    /// test comes back. Everything held for the tape is let go: the decoded
+    /// tracks, the survey, the analysis, the player and its stream. Kept:
+    /// the settings, the shortlist, the window.
+    fn eject(&mut self) {
+        let had = self.player.is_some() || !self.tape.is_empty() || self.loading.is_some() || self.tape_rx.is_some() || !self.drops.is_empty();
+        if !had {
+            return;
+        }
+        eprintln!("eject");
+        self.hand_up();
+        // The instruments carry on from where they were, now fed silence.
+        if self.quiet.is_none() {
+            self.quiet = Some((self.last_pos, self.last_pos));
+        }
+        self.player = None;
+        self.loading = None;
+        self.tape = Vec::new();
+        self.tape_pos = 0;
+        self.tape_rx = None;
+        self.drops = Vec::new();
+        self.next = None;
+        self.behind = None;
+        self.prev = None;
+        self.cur_track = None;
+        self.dropping = None;
+        self.space_at = None;
+        self.cue = None;
+        self.mirror = None;
+        self.wheel = 0.0;
+        self.wheel_aim = None;
+        self.hold = None;
+        self.winding = None;
+        self.tape_level = None;
+        self.survey = None;
+        self.ov_anchor = None;
+        self.ov_tape = None;
+        self.needle_to = None;
+        self.mark = None;
+        self.kept = false;
+        self.loudness = None;
+        self.loudness_rx = None;
+        self.tempo = None;
+        self.tempo_rx = None;
+        self.art = None;
+        self.art_rx = None;
+        self.metro = Metro::default();
+        self.ov_cols = Vec::new();
+        self.ov_warm = None;
+        self.ov_was_cold = true;
+        self.dropped_at = None;
+        self.ejected_at = Some(Instant::now());
+        // What described the file goes with it.
+        self.sg.invalidate();
+        self.hist_roll.reset();
+        self.cycles = Cycles::default();
+        self.scope_sig = None;
+        trim_heap();
+        // Decodes and the survey still running finish into nothing a
+        // moment later: give their memory back then too.
+        self.trim_at = Some(Instant::now() + Duration::from_secs(2));
     }
 
     fn reset_views(&mut self) {
@@ -2162,6 +2259,7 @@ impl App {
                     el.exit()
                 }
             }
+            Key::Named(NamedKey::Delete) => self.eject(),
             // Play / pause happens on release, once it's clear this was a tap.
             Key::Named(NamedKey::Space) => {
                 if !ev.repeat {
@@ -2282,6 +2380,7 @@ impl App {
                     self.drop_needle(off);
                 }
             }
+            "eject" => self.eject(),
             "pause" => {
                 if let Some(p) = &self.player {
                     p.toggle_pause();
@@ -2928,7 +3027,12 @@ impl App {
         if latch.is_none() {
             self.dropped_at = None;
         }
-        let latch = latch.unwrap_or(0.0);
+        let eject = self.ejected_at.and_then(|t| eject_at(now.duration_since(t).as_secs_f32()));
+        if eject.is_none() {
+            self.ejected_at = None;
+        }
+        // (A tape dropped straight after an eject takes over: its latch.)
+        let latch = latch.or(eject).unwrap_or(0.0);
 
         let tau = if self.drag_over { DRAG_GLOW_IN_S } else { DRAG_GLOW_OUT_S };
         self.drag_glow += (self.drag_over as u32 as f32 - self.drag_glow) * (1.0 - (-dt / tau).exp());
@@ -2942,6 +3046,10 @@ impl App {
         // until the tape's own data comes up.
         let clock = |t: Instant| if now >= t { now.duration_since(t).as_secs_f32() } else { -t.duration_since(now).as_secs_f32() };
         let empty = self.player.is_none() && self.loading.is_none() && self.drops.is_empty() && self.tape_rx.is_none();
+        if self.trim_at.is_some_and(|t| now >= t) {
+            self.trim_at = None;
+            trim_heap();
+        }
         if empty {
             if self.lamp_test.is_none() || self.lamp_off.is_some() {
                 self.lamp_test = Some(now + Duration::from_secs_f32(LAMP_TEST_AFTER_S));
@@ -3210,6 +3318,7 @@ impl App {
             ("space", "play / pause  (hold: tape; ↑↓ cue, release to drop)".to_string()),
             ("← →", "jog 5 s along the tape  (shift: 30 s); hold: cue / review  (shift: fast wind)".into()),
             ("home", "back to start".into()),
+            ("delete", "eject: the tape out, the deck empty".into()),
             ("q Q", format!("mark          {}", self.mark_text().unwrap_or("none  (Q: mark here, q: back to it)".into()))),
             ("mouse", "hold the overview: hand on the record".into()),
             ("", "double-click it: drop the needle there".into()),
@@ -3654,6 +3763,13 @@ mod latch_tests {
         let fall = latch_at(0.25).unwrap();
         assert!(fall > 0.05 && fall < 0.5);
         assert_eq!(latch_at(0.6), None);
+        // The eject: one flash, then a fall, no dark beat.
+        assert_eq!(eject_at(0.0), Some(1.0));
+        assert_eq!(eject_at(0.05), Some(1.0));
+        let a = eject_at(0.1).unwrap();
+        let b = eject_at(0.3).unwrap();
+        assert!(a < 1.0 && b < a && b > 0.1);
+        assert_eq!(eject_at(0.7), None);
     }
 }
 

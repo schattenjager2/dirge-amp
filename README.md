@@ -25,6 +25,7 @@ is supersampled and the look doesn't change with window size.
 | space | play / pause (tap); hold for the tape: ↑ ↓ cue, release to drop the needle, esc cancels |
 | left / right | jog 5 s along the tape (shift: 30 s), across splices into the next or last track; hold: cue / review (shift: fast wind) |
 | home | back to start |
+| delete | eject: the tape comes out and the deck stands empty, as at launch (see below) |
 | q / Q | back to the mark / mark this place (one mark, anywhere on the tape) |
 | mouse | hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts, playing or paused) |
 | double-click | on the overview: drop the needle there (past a splice: on that track) |
@@ -274,7 +275,15 @@ strip stand cold too (unlit dots, the metronome's walls dark), and at power-on
 each runs a quick test of its own alongside the matrix's first pass: one lamp
 across the strip and back, then dark, leaving the idling to the matrix. No needle is drawn: there's
 no tape to be at. It stops the moment a tape is on its way, and runs only
-on an empty deck: a tape played out stays in, dark. When a tape goes in it plays at
+on an empty deck: a tape played out stays in, dark (**delete** ejects it).
+Eject pulls the tape from the head: the sound stops at once, the card's frame
+and every lamp of the dot matrix flash once and fade (the drop's latch let go:
+one flash, no dark beat, a slower fall, so it can't be taken for a glitch or a
+drop), the instruments run down as after the music stops, the card reads NO TAPE, and a moment later
+the lamp test comes back. Everything held for the tape is let go (the
+decoded tracks, the survey, the analysis, the audio stream) and the memory
+given back to the system, so a deck left empty holds about what it did at
+launch. The settings and the shortlist stay. When a tape goes in it plays at
 once, and the overview comes up as soon as its envelope is measured (about
 half a second; the band lanes wait for the band split), warming up over a
 third of a second rather than popping in.
