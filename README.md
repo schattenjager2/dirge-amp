@@ -14,7 +14,12 @@ cargo run --release -- --canvas 1920x1080 file.wav
 cargo run --release -- --tempo a.mp3 b.wav  # print tempo analysis and exit
 ```
 
-Accepts WAV, FLAC, MP3. Rendering happens on a fixed-size canvas
+Accepts WAV, AIFF (and uncompressed AIFF-C), FLAC, MP3. AIFF is read by the
+program itself rather than the decoding library, whose AIFF reader (as of
+symphonia 0.5.5) reads 8 bytes past the sound data (a frame or two of the next
+chunk played as noise, or the last packet lost where the sound ends the file)
+and skips the ID3 chunk where an AIFF's tags and cover live; checked against
+real files sample for sample. Rendering happens on a fixed-size canvas
 (default 3840x2160) that is filtered down to the window, so a 1080p capture
 is supersampled and the look doesn't change with window size.
 
@@ -648,9 +653,9 @@ user name.
   cover, an MP3's info frame). The cover's size, format and bytes. The
   decoded size in memory (frames × 2 channels × 32-bit float). Format,
   codec, depth or bitrate, rate, channels, length; an MP3's encoder from its
-  info tag. For a file with a bit depth (FLAC, WAV), its packing: the
+  info tag. For a file with a bit depth (FLAC, WAV, AIFF), its packing: the
   audio's bytes against the PCM it holds at its own depth and channel
-  count (a WAV is 100%; a FLAC shows how well it compressed). The tape's
+  count (a WAV or AIFF is 100%; a FLAC shows how well it compressed). The tape's
   length and size on disk.
 - **Audio.** The stream as opened (rate, channels, sample format, whether
   it's resampled), the buffer asked for and whether it was granted, the

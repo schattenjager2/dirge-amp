@@ -1,3 +1,4 @@
+mod aiff;
 mod analysis;
 mod art;
 mod lame;
@@ -47,7 +48,7 @@ use scope::{Acquisition, Band, Lanes, Scope, ScopeParams, Trigger};
 use theme::Theme;
 
 const HELP: &str = "\
-dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
+dirge-viz — drop a WAV / AIFF / MP3 / FLAC onto the window (or pass a path)
 
   space        play / pause; hold for the tape (↑↓ cue, release to drop the needle, esc cancels)
                left/right   jog 5 s along the tape, across splices (shift: 30 s);

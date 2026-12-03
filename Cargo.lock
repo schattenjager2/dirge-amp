@@ -475,6 +475,7 @@ dependencies = [
  "pollster",
  "realfft",
  "symphonia",
+ "symphonia-metadata",
  "wgpu",
  "winit",
 ]

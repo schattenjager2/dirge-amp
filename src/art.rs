@@ -132,6 +132,14 @@ fn embedded(path: &Path) -> Option<Vec<u8>> {
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::{MetadataOptions, StandardVisualKey, Visual};
     use symphonia::core::probe::Hint;
+    let front = |visuals: &[Visual]| {
+        let i = visuals.iter().position(|v| v.usage == Some(StandardVisualKey::FrontCover)).unwrap_or(0);
+        visuals.get(i).map(|v| v.data.to_vec())
+    };
+    // An AIFF's pictures are in its ID3 chunk (see audio::aiff_id3).
+    if crate::aiff::is_aiff(path) {
+        return front(crate::audio::aiff_id3(path)?.visuals());
+    }
     let file = std::fs::File::open(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -147,8 +155,7 @@ fn embedded(path: &Path) -> Option<Vec<u8>> {
     if let Some(rev) = probed.format.metadata().current() {
         visuals.extend(rev.visuals().iter().cloned());
     }
-    let front = visuals.iter().position(|v| v.usage == Some(StandardVisualKey::FrontCover)).unwrap_or(0);
-    visuals.get(front).map(|v| v.data.to_vec())
+    front(&visuals)
 }
 
 /// Names an album's picture goes by, most telling first.

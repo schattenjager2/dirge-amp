@@ -116,7 +116,81 @@ impl Track {
     }
 }
 
+/// An AIFF's tags: its ID3 chunk (where Bandcamp, iTunes and most taggers
+/// put the title, artist, album, year and cover), read with the same ID3
+/// reader as an MP3's. None: not an AIFF, or no ID3 chunk.
+pub fn aiff_id3(path: &Path) -> Option<symphonia::core::meta::MetadataRevision> {
+    if !crate::aiff::is_aiff(path) {
+        return None;
+    }
+    let mut f = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let h = crate::aiff::header(&mut f).ok()?;
+    read_id3(&crate::aiff::id3_bytes(&mut f, &h)?)
+}
+
+/// An ID3v2 tag (from its "ID3" header on).
+fn read_id3(bytes: &[u8]) -> Option<symphonia::core::meta::MetadataRevision> {
+    let mut meta = symphonia::core::meta::MetadataBuilder::new();
+    symphonia_metadata::id3v2::read_id3v2(&mut symphonia::core::io::BufReader::new(bytes), &mut meta).ok()?;
+    Some(meta.metadata())
+}
+
+/// Fill `info`'s title, artist, album and year from `tags` (later tags
+/// win), returning the disc and track numbers.
+fn apply_tags(info: &mut FileInfo, tags: &[symphonia::core::meta::Tag]) -> (Option<u32>, Option<u32>) {
+    let (mut disc, mut number) = (None, None);
+    for t in tags {
+        use symphonia::core::meta::StandardTagKey as K;
+        // RIFF INFO strings carry NUL terminators and padding.
+        let v: String = t.value.to_string().chars().filter(|c| !c.is_control()).collect();
+        let v = v.trim().to_string();
+        if v.is_empty() {
+            continue;
+        }
+        match t.std_key {
+            Some(K::TrackTitle) => info.title = Some(v),
+            Some(K::Artist) => info.artist = Some(v),
+            Some(K::Album) => info.album = Some(v),
+            Some(K::Date) => info.year = tag_year(&v).or(info.year),
+            Some(K::OriginalDate) if info.year.is_none() => info.year = tag_year(&v),
+            Some(K::TrackNumber) => number = tag_number(&v),
+            Some(K::DiscNumber) => disc = tag_number(&v),
+            _ => {}
+        }
+    }
+    (disc, number)
+}
+
+/// An AIFF / AIFF-C, read by aiff.rs (see there for why), its tags from
+/// its ID3 chunk.
+fn decode_aiff(path: &Path) -> Result<Track, String> {
+    let mut f = std::io::BufReader::new(std::fs::File::open(path).map_err(|e| format!("open: {e}"))?);
+    let h = crate::aiff::header(&mut f)?;
+    let samples = crate::aiff::samples(&mut f, &h)?;
+    let mut info = FileInfo {
+        container: if h.aifc { "AIFC".into() } else { "AIFF".into() },
+        codec: h.codec(),
+        bits: Some(match h.kind {
+            crate::aiff::Kind::F32Be => 32,
+            crate::aiff::Kind::F64Be => 64,
+            crate::aiff::Kind::Uint8 => 8,
+            _ => h.bits as u32,
+        }),
+        channels: h.channels as usize,
+        audio_bytes: h.frames * h.frame_bytes() as u64,
+        ..Default::default()
+    };
+    if let Some(rev) = crate::aiff::id3_bytes(&mut f, &h).and_then(|b| read_id3(&b)) {
+        apply_tags(&mut info, rev.tags());
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(Track { name, sample_rate: h.rate.round() as u32, samples, info })
+}
+
 pub fn decode(path: &Path) -> Result<Track, String> {
+    if crate::aiff::is_aiff(path) {
+        return decode_aiff(path);
+    }
     let file = std::fs::File::open(path).map_err(|e| format!("open: {e}"))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -153,11 +227,7 @@ pub fn decode(path: &Path) -> Result<Track, String> {
         .map(|d| d.short_name.to_string())
         .unwrap_or_default();
     let mut info = FileInfo {
-        container: path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_uppercase())
-            .unwrap_or_default(),
+        container: path.extension().and_then(|e| e.to_str()).map(|e| e.to_uppercase()).unwrap_or_default(),
         bits: params.bits_per_sample,
         channels: params.channels.map_or(0, |c| c.count()),
         codec,
@@ -167,23 +237,7 @@ pub fn decode(path: &Path) -> Result<Track, String> {
         info.encoder = crate::lame::read(path);
     }
     // Later tags (the container's own) win over earlier ones.
-    for t in &tags {
-        use symphonia::core::meta::StandardTagKey as K;
-        // RIFF INFO strings carry NUL terminators and padding.
-        let v: String = t.value.to_string().chars().filter(|c| !c.is_control()).collect();
-        let v = v.trim().to_string();
-        if v.is_empty() {
-            continue;
-        }
-        match t.std_key {
-            Some(K::TrackTitle) => info.title = Some(v),
-            Some(K::Artist) => info.artist = Some(v),
-            Some(K::Album) => info.album = Some(v),
-            Some(K::Date) => info.year = tag_year(&v).or(info.year),
-            Some(K::OriginalDate) if info.year.is_none() => info.year = tag_year(&v),
-            _ => {}
-        }
-    }
+    apply_tags(&mut info, &tags);
     let mut packet_sizes: Vec<u32> = Vec::new();
 
     let mut out: Vec<f32> = Vec::new();
@@ -258,12 +312,35 @@ pub struct TapeEntry {
     number: Option<u32>,
 }
 
-const AUDIO_EXTS: [&str; 4] = ["wav", "wave", "flac", "mp3"];
+const AUDIO_EXTS: [&str; 7] = ["wav", "wave", "aif", "aiff", "aifc", "flac", "mp3"];
 
 /// Leading number of a tag like "3", "03" or "3/12".
 fn tag_number(v: &str) -> Option<u32> {
     let d: String = v.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
     d.parse().ok()
+}
+
+/// An AIFF's tape entry, from its header and ID3 chunk.
+fn probe_aiff(path: &Path) -> Option<TapeEntry> {
+    let mut f = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let h = crate::aiff::header(&mut f).ok()?;
+    let mut info = FileInfo::default();
+    let (disc, number) = match crate::aiff::id3_bytes(&mut f, &h).and_then(|b| read_id3(&b)) {
+        Some(rev) => apply_tags(&mut info, rev.tags()),
+        None => (None, None),
+    };
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let bytes = std::fs::metadata(path).ok().map(|m| m.len());
+    Some(TapeEntry {
+        path: path.to_path_buf(),
+        title: info.title.unwrap_or(stem),
+        artist: info.artist,
+        album: info.album,
+        secs: Some(h.frames as f64 / h.rate),
+        bytes,
+        disc,
+        number,
+    })
 }
 
 /// Read a file's tags and length without decoding it. `None` if it isn't
@@ -272,6 +349,9 @@ pub fn probe_entry(path: &Path) -> Option<TapeEntry> {
     let ext = path.extension()?.to_str()?.to_lowercase();
     if !AUDIO_EXTS.contains(&ext.as_str()) {
         return None;
+    }
+    if crate::aiff::is_aiff(path) {
+        return probe_aiff(path);
     }
     let file = std::fs::File::open(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -293,25 +373,8 @@ pub fn probe_entry(path: &Path) -> Option<TapeEntry> {
         (Some(n), Some(sr)) if sr > 0 => Some(n as f64 / sr as f64),
         _ => None,
     };
-    let (mut info, mut disc, mut number) = (FileInfo::default(), None, None);
-    for t in &tags {
-        use symphonia::core::meta::StandardTagKey as K;
-        let v: String = t.value.to_string().chars().filter(|c| !c.is_control()).collect();
-        let v = v.trim().to_string();
-        if v.is_empty() {
-            continue;
-        }
-        match t.std_key {
-            Some(K::TrackTitle) => info.title = Some(v),
-            Some(K::Artist) => info.artist = Some(v),
-            Some(K::Album) => info.album = Some(v),
-            Some(K::Date) => info.year = tag_year(&v).or(info.year),
-            Some(K::OriginalDate) if info.year.is_none() => info.year = tag_year(&v),
-            Some(K::TrackNumber) => number = tag_number(&v),
-            Some(K::DiscNumber) => disc = tag_number(&v),
-            _ => {}
-        }
-    }
+    let mut info = FileInfo::default();
+    let (disc, number) = apply_tags(&mut info, &tags);
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let title = if info.title.is_some() { info.title.clone().unwrap() } else { stem };
     let bytes = std::fs::metadata(path).ok().map(|m| m.len());
@@ -2026,5 +2089,46 @@ mod tests {
         let mut v = vec!["10 b.wav", "2 a.wav", "01 c.wav", "1 d.wav", "Track 11", "track 9"];
         v.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(v, ["1 d.wav", "01 c.wav", "2 a.wav", "10 b.wav", "track 9", "Track 11"]);
+    }
+}
+
+#[cfg(test)]
+mod aiff_tests {
+    use super::*;
+    use crate::aiff::tests::{chunk, comm, form};
+
+    /// An ID3v2.3 tag with text frames.
+    fn id3(frames: &[(&[u8; 4], &str)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (id, text) in frames {
+            body.extend(*id);
+            body.extend((text.len() as u32 + 1).to_be_bytes());
+            body.extend([0, 0, 0]); // flags; ISO-8859-1
+            body.extend(text.as_bytes());
+        }
+        let n = body.len();
+        let mut t = b"ID3\x03\x00\x00".to_vec();
+        t.extend((0..4).rev().map(|k| ((n >> (7 * k)) & 0x7f) as u8));
+        t.extend(body);
+        t
+    }
+
+    /// A Bandcamp AIFF's layout, tags in the ID3 chunk after the sound.
+    #[test]
+    fn tags_from_the_id3_chunk() {
+        let tag = id3(&[(b"TIT2", "Arcana"), (b"TPE1", "Bladeblanc & Slyng"), (b"TALB", "Quiet Folds"), (b"TYER", "2026"), (b"TRCK", "2")]);
+        let mut ss = vec![0u8; 8];
+        ss.extend([0u8; 4]);
+        let file = form(false, &[chunk(b"COMT", b"odd-length comment"), chunk(b"COMM", &comm(2, 1, 16, 44100, None)), chunk(b"SSND", &ss), chunk(b"ID3 ", &tag)]);
+        let mut c = std::io::Cursor::new(&file);
+        let h = crate::aiff::header(&mut c).unwrap();
+        assert_eq!(crate::aiff::id3_bytes(&mut c, &h).as_deref(), Some(&tag[..]));
+        let rev = read_id3(&tag).unwrap();
+        let mut info = FileInfo::default();
+        let (_, number) = apply_tags(&mut info, rev.tags());
+        assert_eq!(info.title.as_deref(), Some("Arcana"));
+        assert_eq!(info.artist.as_deref(), Some("Bladeblanc & Slyng"));
+        assert_eq!(info.album.as_deref(), Some("Quiet Folds"));
+        assert_eq!((info.year, number), (Some(2026), Some(2)));
     }
 }
