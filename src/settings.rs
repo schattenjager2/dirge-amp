@@ -11,6 +11,11 @@ fn path() -> Option<PathBuf> {
     Some(base.join("dirge-viz").join("settings.conf"))
 }
 
+/// Where the settings are kept (None: not kept, DIRGE_NO_SETTINGS).
+pub fn file() -> Option<PathBuf> {
+    path().filter(|_| enabled())
+}
+
 /// DIRGE_NO_SETTINGS=1 neither loads nor saves (clean defaults, for testing).
 pub fn enabled() -> bool {
     std::env::var_os("DIRGE_NO_SETTINGS").is_none_or(|v| v == "0")

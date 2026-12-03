@@ -35,6 +35,8 @@ struct Shared {
     /// The track playing: work spreads out from here.
     focus: AtomicUsize,
     stop: AtomicBool,
+    /// Workers decoding or measuring a track right now.
+    working: AtomicUsize,
 }
 
 pub struct Survey {
@@ -52,12 +54,15 @@ impl Survey {
             taken: Mutex::new(vec![false; n]),
             focus: AtomicUsize::new(focus),
             stop: AtomicBool::new(false),
+            working: AtomicUsize::new(0),
         });
         let paths = Arc::new(paths);
         for _ in 0..WORKERS.min(n) {
             let (sh, paths) = (shared.clone(), paths.clone());
             std::thread::spawn(move || {
                 while let Some(i) = next_job(&sh) {
+                    sh.working.fetch_add(1, Ordering::Relaxed);
+                    let _done = Done(&sh.working);
                     let slot = match audio::decode(&paths[i]) {
                         Ok(t) => {
                             let (frames, rate) = (t.frames() as u64, t.sample_rate);
@@ -78,6 +83,12 @@ impl Survey {
         Self { shared }
     }
 
+    /// Workers busy with a track now (each holds that track decoded while
+    /// it measures it).
+    pub fn working(&self) -> usize {
+        self.shared.working.load(Ordering::Relaxed)
+    }
+
     /// The track now playing: the survey works outward from it.
     pub fn focus(&self, i: usize) {
         self.shared.focus.store(i, Ordering::Relaxed);
@@ -85,6 +96,34 @@ impl Survey {
 
     pub fn get(&self, i: usize) -> Slot {
         self.shared.slots.lock().unwrap().get(i).cloned().unwrap_or(Slot::Failed)
+    }
+
+    /// (measured, failed, tracks), and the heap memory the measurements
+    /// hold (each analysis counted once; bytes).
+    pub fn progress(&self) -> (usize, usize, usize, u64) {
+        let slots = self.shared.slots.lock().unwrap();
+        let mut ready = 0;
+        let mut failed = 0;
+        let mut bytes = 0;
+        for s in slots.iter() {
+            match s {
+                Slot::Ready { loud, .. } => {
+                    ready += 1;
+                    bytes += loud.heap_bytes();
+                }
+                Slot::Failed => failed += 1,
+                Slot::Pending => {}
+            }
+        }
+        (ready, failed, slots.len(), bytes)
+    }
+
+    /// The analyses the survey holds, to count each once with the others.
+    pub fn analyses(&self) -> Vec<Arc<FileLoudness>> {
+        self.shared.slots.lock().unwrap().iter().filter_map(|s| match s {
+            Slot::Ready { loud, .. } => Some(loud.clone()),
+            _ => None,
+        }).collect()
     }
 
     /// Every track's (gating blocks, true peak) once all are measured (None
@@ -100,6 +139,15 @@ impl Survey {
             }
         }
         Some(Some(out))
+    }
+}
+
+/// Counts a worker's job done however it ends (an early return on stop).
+struct Done<'a>(&'a AtomicUsize);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -137,6 +185,7 @@ mod tests {
             taken: Mutex::new(vec![false; 6]),
             focus: AtomicUsize::new(2),
             stop: AtomicBool::new(false),
+            working: AtomicUsize::new(0),
         };
         let order: Vec<usize> = std::iter::from_fn(|| next_job(&sh)).collect();
         assert_eq!(order, vec![2, 3, 1, 4, 0, 5]);

@@ -30,6 +30,18 @@ pub struct Art {
     lw: u32,
     lh: u32,
     pub caption: String,
+    /// The picture as stored: its size (bytes), format and where it was
+    /// found ("embedded", or the file's name).
+    pub file_bytes: usize,
+    pub format: &'static str,
+    pub source: String,
+}
+
+impl Art {
+    /// The memory the decoded picture holds here (bytes).
+    pub fn heap_bytes(&self) -> u64 {
+        (self.linear.capacity() * 4) as u64
+    }
 }
 
 /// The pane never shows more than ~1300 canvas px, so a larger picture is
@@ -42,6 +54,7 @@ const MAX_NAME_CHARS: usize = 40;
 /// The art for the audio file at `path`, if it has any.
 pub fn find(path: &Path) -> Option<Art> {
     let (bytes, source) = embedded(path).map(|b| (b, "embedded".to_string())).or_else(|| folder(path))?;
+    let file_bytes = bytes.len();
     let reader = ImageReader::new(Cursor::new(&bytes)).with_guessed_format().ok()?;
     let format = match reader.format()? {
         ImageFormat::Jpeg => "JPEG",
@@ -99,7 +112,7 @@ pub fn find(path: &Path) -> Option<Art> {
         source
     };
     let caption = format!("{width} \u{00d7} {height} \u{00b7} {format} \u{00b7} {source}");
-    Some(Art { width, height, linear, lw, lh, caption })
+    Some(Art { width, height, linear, lw, lh, caption, file_bytes, format, source })
 }
 
 fn to_linear(v: u8) -> f32 {

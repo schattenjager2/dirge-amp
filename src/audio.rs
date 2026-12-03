@@ -5,9 +5,9 @@
 //! renderer uses that to know exactly which samples are reaching the speakers.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use symphonia::core::audio::SampleBuffer;
@@ -48,6 +48,10 @@ pub struct FileInfo {
     pub year: Option<u32>,
     /// MP3: the encoder and its settings, from the info tag (see lame.rs).
     pub encoder: Option<crate::lame::Encoder>,
+    /// The audio itself, in the file: every packet of the track's audio
+    /// as the container hands it to the decoder (bytes). The rest of the
+    /// file is container and tags.
+    pub audio_bytes: u64,
 }
 
 /// The year at the head of a date tag ("2024", "2024-03-01"), if it's a
@@ -198,6 +202,7 @@ pub fn decode(path: &Path) -> Result<Track, String> {
             continue;
         }
         packet_sizes.push(packet.buf().len() as u32);
+        info.audio_bytes += packet.buf().len() as u64;
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
             Err(SymError::DecodeError(_)) => continue, // skip a corrupt frame
@@ -247,6 +252,8 @@ pub struct TapeEntry {
     pub artist: Option<String>,
     pub album: Option<String>,
     pub secs: Option<f64>,
+    /// The file's size on disk (bytes).
+    pub bytes: Option<u64>,
     disc: Option<u32>,
     number: Option<u32>,
 }
@@ -307,7 +314,8 @@ pub fn probe_entry(path: &Path) -> Option<TapeEntry> {
     }
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let title = if info.title.is_some() { info.title.clone().unwrap() } else { stem };
-    Some(TapeEntry { path: path.to_path_buf(), title, artist: info.artist, album: info.album, secs, disc, number })
+    let bytes = std::fs::metadata(path).ok().map(|m| m.len());
+    Some(TapeEntry { path: path.to_path_buf(), title, artist: info.artist, album: info.album, secs, bytes, disc, number })
 }
 
 /// Compare strings with runs of digits compared as numbers ("2" < "10").
@@ -464,8 +472,110 @@ struct Shared {
     /// Where the hand holds the record (frames), its velocity (frames/s),
     /// and when that was measured.
     hand: Mutex<(f64, f64, Instant)>,
+    stats: StreamStats,
 }
 
+
+/// What the audio callback measures about its own running, for the
+/// sys-info pane: lock-free, so the callback never waits on the reader.
+/// Min / max and work figures cover the window since the last `take`.
+pub struct StreamStats {
+    callbacks: AtomicU64,
+    frames_min: AtomicU32,
+    frames_max: AtomicU32,
+    /// The output delay ALSA reported at each callback (µs).
+    delay_min_us: AtomicU32,
+    delay_max_us: AtomicU32,
+    /// Time spent in the callback, and the audio time it produced (ns).
+    busy_ns: AtomicU64,
+    audio_ns: AtomicU64,
+    /// The largest share of real time one callback took (parts per
+    /// million of the audio it produced).
+    peak_load_ppm: AtomicU32,
+    /// Callbacks that found the output buffer empty (ALSA reported no
+    /// delay left: the sound ran out before more arrived), counted once
+    /// the stream has first filled.
+    empty: AtomicU64,
+    primed: AtomicBool,
+}
+
+/// One reading of StreamStats.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StatsWindow {
+    /// Since the stream opened.
+    pub callbacks: u64,
+    pub empty: u64,
+    /// Whether ALSA has reported any delay at all: some paths (PipeWire's
+    /// ALSA plugin) report none, and then an empty buffer can't be seen.
+    pub reports_delay: bool,
+    /// This window (None: no callback ran in it).
+    pub frames: Option<(u32, u32)>,
+    pub delay_ms: Option<(f64, f64)>,
+    /// Callback work as a share of real time: average, and the worst
+    /// single callback.
+    pub load: Option<(f64, f64)>,
+}
+
+impl StreamStats {
+    fn new() -> Self {
+        Self {
+            callbacks: AtomicU64::new(0),
+            frames_min: AtomicU32::new(u32::MAX),
+            frames_max: AtomicU32::new(0),
+            delay_min_us: AtomicU32::new(u32::MAX),
+            delay_max_us: AtomicU32::new(0),
+            busy_ns: AtomicU64::new(0),
+            audio_ns: AtomicU64::new(0),
+            peak_load_ppm: AtomicU32::new(0),
+            empty: AtomicU64::new(0),
+            primed: AtomicBool::new(false),
+        }
+    }
+
+    /// A callback that wrote `frames` frames at `rate`, `delay` s ahead of
+    /// the speaker, in `busy`.
+    fn record(&self, frames: usize, rate: f64, delay: f64, busy: Duration) {
+        let r = Ordering::Relaxed;
+        self.callbacks.fetch_add(1, r);
+        let f = frames as u32;
+        self.frames_min.fetch_min(f, r);
+        self.frames_max.fetch_max(f, r);
+        let us = (delay * 1e6).round().clamp(0.0, u32::MAX as f64) as u32;
+        self.delay_min_us.fetch_min(us, r);
+        self.delay_max_us.fetch_max(us, r);
+        if us > 0 {
+            self.primed.store(true, r);
+        } else if self.primed.load(r) {
+            self.empty.fetch_add(1, r);
+        }
+        let audio = frames as f64 / rate;
+        let busy_ns = busy.as_nanos() as u64;
+        self.busy_ns.fetch_add(busy_ns, r);
+        self.audio_ns.fetch_add((audio * 1e9) as u64, r);
+        if audio > 0.0 {
+            let ppm = (busy.as_secs_f64() / audio * 1e6).min(u32::MAX as f64) as u32;
+            self.peak_load_ppm.fetch_max(ppm, r);
+        }
+    }
+
+    /// Read this window's figures and start the next.
+    pub fn take(&self) -> StatsWindow {
+        let r = Ordering::Relaxed;
+        let (fmin, fmax) = (self.frames_min.swap(u32::MAX, r), self.frames_max.swap(0, r));
+        let (dmin, dmax) = (self.delay_min_us.swap(u32::MAX, r), self.delay_max_us.swap(0, r));
+        let (busy, audio) = (self.busy_ns.swap(0, r), self.audio_ns.swap(0, r));
+        let peak = self.peak_load_ppm.swap(0, r);
+        let ran = fmin != u32::MAX;
+        StatsWindow {
+            callbacks: self.callbacks.load(r),
+            empty: self.empty.load(r),
+            reports_delay: self.primed.load(r),
+            frames: ran.then_some((fmin, fmax)),
+            delay_ms: ran.then_some((dmin as f64 / 1000.0, dmax as f64 / 1000.0)),
+            load: (ran && audio > 0).then(|| (busy as f64 / audio as f64, peak as f64 / 1e6)),
+        }
+    }
+}
 
 impl Shared {
     fn new(track: Arc<Track>, varispeed: f64, gain: f64, mono: bool) -> Self {
@@ -496,6 +606,7 @@ impl Shared {
             current: Mutex::new((0, track)),
             grab: AtomicBool::new(false),
             hand: Mutex::new((0.0, 0.0, Instant::now())),
+            stats: StreamStats::new(),
         }
     }
 }
@@ -588,6 +699,14 @@ pub struct Player {
     /// True when the device refused the file's rate and we resample.
     pub resampled: bool,
     pub device_rate: u32,
+    /// The output device as the audio library names it ("default" is
+    /// ALSA's default: PipeWire's, where it runs), and the stream's
+    /// channel count.
+    pub device_name: String,
+    pub channels: u16,
+    /// The buffer asked for and granted (frames); None: the device
+    /// wouldn't take it, and runs at its own default.
+    pub buffer: Option<u32>,
     generation: u64,
     /// A needle drop sent (drop_on) and not yet taken up, and where the
     /// needle was in this track when it was sent: until the drop is taken
@@ -639,9 +758,11 @@ impl Player {
         // buffer size if it won't take them.
         let small = |c: &cpal::StreamConfig| cpal::StreamConfig { buffer_size: cpal::BufferSize::Fixed(BUFFER_FRAMES), ..c.clone() };
         let open = |c: &cpal::StreamConfig| {
-            build(&device, &small(c), track.clone(), shared.clone()).or_else(|_| build(&device, c, track.clone(), shared.clone()))
+            build(&device, &small(c), track.clone(), shared.clone())
+                .map(|s| (s, Some(BUFFER_FRAMES), c.channels))
+                .or_else(|_| build(&device, c, track.clone(), shared.clone()).map(|s| (s, None, c.channels)))
         };
-        let (stream, device_rate) = match open(&want) {
+        let ((stream, buffer, channels), device_rate) = match open(&want) {
             Ok(s) => (s, track.sample_rate),
             Err(e) => {
                 let def = device.default_output_config().map_err(|e| e.to_string())?;
@@ -662,7 +783,8 @@ impl Player {
             eprintln!("output: {device_rate} Hz (resampled)");
         }
         let resampled = device_rate != track.sample_rate;
-        Ok(Self { track, resampled, device_rate, generation: 0, dropping: false, drop_from: 0.0, shared, _stream: stream })
+        let device_name = device.name().unwrap_or_default();
+        Ok(Self { track, resampled, device_rate, device_name, channels, buffer, generation: 0, dropping: false, drop_from: 0.0, shared, _stream: stream })
     }
 
     /// Continue into `next` without a gap when the current track ends. Only
@@ -841,6 +963,11 @@ impl Player {
     }
 
     /// Track position (in frames, fractional) of the sample being heard right now.
+    /// The callback's own figures since the last reading (see StreamStats).
+    pub fn stats(&self) -> StatsWindow {
+        self.shared.stats.take()
+    }
+
     pub fn audible_pos(&self) -> f64 {
         let snap = *self.shared.clock.lock().unwrap();
         let sr = self.track.sample_rate as f64;
@@ -871,15 +998,18 @@ fn build(
     shared: Arc<Shared>,
 ) -> Result<cpal::Stream, String> {
     let mut deck = Deck::new(track, &shared, cfg.sample_rate.0 as f64, cfg.channels as usize);
+    let (ch, rate) = (cfg.channels.max(1) as usize, cfg.sample_rate.0 as f64);
     // DIRGE_MUTE=1: output silence but keep the clock running (for testing).
     deck.mute = std::env::var_os("DIRGE_MUTE").is_some_and(|v| v != "0");
     device
         .build_output_stream(
             cfg,
             move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                let t0 = Instant::now();
                 let ts = info.timestamp();
                 let latency = ts.playback.duration_since(&ts.callback).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-                deck.render(&shared, data, Instant::now(), latency);
+                deck.render(&shared, data, t0, latency);
+                shared.stats.record(data.len() / ch, rate, latency, t0.elapsed());
             },
             |e| eprintln!("audio stream error: {e}"),
             None,

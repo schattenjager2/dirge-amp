@@ -194,6 +194,18 @@ pub struct FileLoudness {
     bands: Vec<[f32; 3]>,
 }
 
+impl FileLoudness {
+    /// The heap memory this analysis holds (bytes, by allocation).
+    pub fn heap_bytes(&self) -> u64 {
+        let v = |n: usize, size: usize| (n * size) as u64;
+        v(self.gate_blocks.capacity(), 8)
+            + v(self.env_peak.capacity(), 4)
+            + v(self.env_ms.capacity(), 8)
+            + v(self.bands.capacity(), 12)
+            + self.hist.as_ref().map_or(0, |h| h.iter().map(|h| h.counts.iter().map(|c| v(c.capacity(), 8)).sum::<u64>()).sum())
+    }
+}
+
 /// Band overview scale: levels from BAND_FLOOR_DB to 0 dBFS RMS.
 pub const BAND_FLOOR_DB: f32 = -36.0;
 

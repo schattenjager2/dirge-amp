@@ -2,6 +2,8 @@ mod analysis;
 mod art;
 mod lame;
 mod survey;
+mod sysinfo;
+mod syspane;
 mod hist;
 mod card;
 mod labels;
@@ -86,6 +88,7 @@ dirge-viz — drop a WAV / MP3 / FLAC onto the window (or pass a path)
   y            output: stereo / mono (both speakers (L + R) / 2: a mono PA, one speaker)
   [ / ]        visual sync -/+ 5 ms  esc          quit
   i            show / hide on-screen help
+  I            sys-info: memory, the track's file, the audio path, frame timing, GPU, build
 ";
 
 const UPSAMPLE: f64 = 4.0;
@@ -1154,8 +1157,15 @@ struct App {
     /// Settings as last written to disk, and when they last changed.
     saved_settings: String,
     settings_changed: Option<Instant>,
+    /// The sys-info pane (`I`), while it's open; the recent frames' timing
+    /// (always kept, for it); and when the program started.
+    sys: Option<syspane::SysPane>,
+    frames: syspane::FrameRing,
+    started: Instant,
     /// Rows currently rasterized into the help overlay (empty = hidden).
     help_shown: Vec<(String, String)>,
+    /// The window height the overlay was last fitted to (px).
+    help_fit: u32,
     /// DIRGE_STATS=1: print frame timing every 2 s.
     stats: Option<(Instant, u32, f32, f32)>,
 }
@@ -1264,6 +1274,10 @@ impl App {
             last_reload_check: Instant::now(),
             mods: ModifiersState::empty(),
             help_shown: Vec::new(),
+            help_fit: 0,
+            sys: None,
+            frames: syspane::FrameRing::default(),
+            started: Instant::now(),
             saved_settings: String::new(),
             settings_changed: None,
             stats: std::env::var_os("DIRGE_STATS").map(|_| (Instant::now(), 0, 0.0, 0.0)),
@@ -2381,6 +2395,19 @@ impl App {
                 }
             }
             "eject" => self.eject(),
+            // DIRGE_KEYS "sysdump": the sys-info pane's rows to stderr, read
+            // now (testing: to check them against other tools).
+            "sysdump" => {
+                let mut pane = syspane::SysPane::open(self);
+                std::mem::swap(&mut self.sys, &mut Some(pane));
+                let rows = self.sys_rows();
+                eprintln!("sysdump {}", std::process::id());
+                for (k, v) in rows {
+                    eprintln!("  {k:<10} {v}");
+                }
+                pane = self.sys.take().unwrap();
+                drop(pane);
+            }
             "pause" => {
                 if let Some(p) = &self.player {
                     p.toggle_pause();
@@ -2399,7 +2426,18 @@ impl App {
                 }
             }
             "g" => self.k.grid = !self.k.grid,
-            "i" => self.k.help = !self.k.help,
+            // The controls, and the machine under them: one overlay, either.
+            "i" => {
+                self.k.help = !self.k.help || self.sys.is_some();
+                self.sys = None;
+            }
+            "I" => {
+                self.sys = match self.sys {
+                    Some(_) => None,
+                    None => Some(syspane::SysPane::open(self)),
+                };
+                self.k.help = false;
+            }
             "z" => {
                 self.k.zoom = (self.k.zoom + 1) % ZOOM.len();
                 self.clear_gonio = true;
@@ -2672,7 +2710,8 @@ impl App {
 
     fn frame_inner(&mut self) {
         let now = Instant::now();
-        let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
+        let frame_ms = now.duration_since(self.last_frame).as_secs_f32() * 1000.0;
+        let dt = (frame_ms / 1000.0).min(0.1);
         self.last_frame = now;
         if let Some(t) = self.cursor_shown_at {
             if self.grab.is_some() {
@@ -3249,6 +3288,7 @@ impl App {
         let analysis_ms = t_analysis.elapsed().as_secs_f32() * 1000.0;
         if let Some(r) = &mut self.renderer {
             r.render(&params);
+            self.frames.push(syspane::FrameSample { at: now, dt_ms: frame_ms, analysis_ms, timing: r.timing });
         }
         if let Some((since, n, a, worst)) = &mut self.stats {
             *n += 1;
@@ -3426,6 +3466,7 @@ impl App {
             ("f", "fullscreen".into()),
             ("F", format!("pop out       {}", on(self.popped.is_some()))),
             ("i", "hide this help".into()),
+            ("I", "sys-info: memory, file, audio path, frame timing, GPU".into()),
             ("esc", "quit".into()),
         ]
         .into_iter()
@@ -3436,18 +3477,31 @@ impl App {
     fn sync_help(&mut self) {
         let want = match self.cue {
             Some(c) => self.tape_rows(c),
+            None if self.sys.is_some() => self.sys_rows(),
             None if self.k.help => self.help_rows(),
             None => Vec::new(),
         };
-        if want == self.help_shown {
+        // The window's height too: a list taller than the window is drawn
+        // smaller, to fit (the overlay sits 20 px in from the edges).
+        let win_h = self.window.as_ref().map_or(0, |w| w.inner_size().height);
+        if want == self.help_shown && win_h == self.help_fit {
             return;
         }
         let px = 14.0 * self.window.as_ref().map_or(1.0, |w| w.scale_factor()) as f32;
         if let Some(r) = &mut self.renderer {
-            let img = (!want.is_empty()).then(|| text::rasterize(&want, px));
+            let img = (!want.is_empty()).then(|| {
+                let img = text::rasterize(&want, px);
+                let room = win_h.saturating_sub(40) as f32;
+                if win_h > 0 && img.height as f32 > room {
+                    text::rasterize(&want, (px * room / img.height as f32).floor().max(8.0))
+                } else {
+                    img
+                }
+            });
             r.set_overlay(img.as_ref());
         }
         self.help_shown = want;
+        self.help_fit = win_h;
     }
 
     fn update_title(&self) {

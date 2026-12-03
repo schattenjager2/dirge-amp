@@ -66,6 +66,7 @@ is supersampled and the look doesn't change with window size.
 | y | output: stereo / mono (both speakers get (L + R) / 2; the instruments still show the file; not saved) |
 | [ / ] | visual sync -/+ 5 ms |
 | i | show / hide on-screen help (with current settings) |
+| I | sys-info: memory, the track's file, the audio path, frame timing, GPU, build (see below) |
 | esc | quit |
 
 ## Themes
@@ -621,6 +622,60 @@ with `TEMPO_LOCAL=1` it also lists every window and the metronome's focus.
   when something along the way converts it. Keep the output volume at 100%
   and set the listening level on the interface or amplifier, so the samples
   aren't scaled digitally.
+
+## Sys-info
+
+`I` lists the machine under the deck, in the help overlay's place (`i`
+switches back to the controls), as a plain list read twice a second, most
+important first. Every figure is read from the OS, a driver or the audio
+stream, or measured in the program; nothing is estimated, and a figure the
+system doesn't give reads "—" (or the line is left out) rather than a guess.
+Paths are shown with your home folder as `~`, so a capture never shows your
+user name.
+
+- **Memory.** Resident and peak (`/proc/self/status`), split into heap &
+  buffers, program & libraries and shared. The decoded tracks held, each
+  once, by role (playing, ahead, behind, kept, loading), counted by
+  allocation; the analyses (loudness, envelope, bands, histograms) and the
+  covers likewise. The survey's progress, and how many tracks its workers
+  hold decoded right now (not in the figures above). The GPU driver's own
+  count of this process's graphics memory, by region (Linux DRM fdinfo; on
+  an integrated GPU "vram" is a share of system RAM). CPU as a share of one
+  core between readings (`getrusage`), the app's threads, and the
+  machine's available memory.
+- **Track.** The file and its size to the byte, split into the audio (every
+  packet the container hands the decoder) and the rest (container, tags,
+  cover, an MP3's info frame). The cover's size, format and bytes. The
+  decoded size in memory (frames × 2 channels × 32-bit float). Format,
+  codec, depth or bitrate, rate, channels, length; an MP3's encoder from its
+  info tag. For a file with a bit depth (FLAC, WAV), its packing: the
+  audio's bytes against the PCM it holds at its own depth and channel
+  count (a WAV is 100%; a FLAC shows how well it compressed). The tape's
+  length and size on disk.
+- **Audio.** The stream as opened (rate, channels, sample format, whether
+  it's resampled), the buffer asked for and whether it was granted, the
+  frames each callback was handed and how many have run. The output delay
+  ALSA reports at each callback; through PipeWire's ALSA plugin it reports
+  none, and the pane says so rather than show 0 ms (and an empty buffer,
+  which shows as a callback finding no delay left, can then only be counted
+  where the delay is reported). The callback's work as a share of real
+  time, average and worst. The path out: the app's ALSA device, the
+  process holding the card (PipeWire, where it runs), the card. Then every
+  running playback stream on the machine's cards, from the kernel
+  (`/proc/asound`): format, rate, channels, who holds it, its period and
+  buffer, and how much is queued at the card right now. The amp: gain,
+  stereo / mono, speed.
+- **Video.** Frame interval (average, worst, rate) over the last 2 s; the
+  CPU time per frame in analysis, in recording the GPU's work, and spent
+  waiting on the display (frames are paced by the display's refresh,
+  FIFO). The display's refresh rate; the GPU, its driver and its busy time
+  per engine (the driver's count); the window surface and the canvas
+  (3840 × 2160, half-float) the panels draw at.
+- **System.** Version, the commit it was built from ("+changes" if the
+  tree differed), debug or release, the compiler; kernel, display server
+  and desktop; processor; where settings and the shortlist are kept; uptime.
+
+A list taller than the window is drawn smaller, to fit.
 
 ## Settings
 

@@ -426,7 +426,21 @@ struct Pipelines {
     art: Option<wgpu::RenderPipeline>,
 }
 
+/// Where a frame's CPU time went (ms): waiting for the display to give
+/// a buffer to draw into, recording and submitting the GPU's work, and
+/// handing the finished frame back (which can wait on the display too).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameTiming {
+    pub acquire: f32,
+    pub encode: f32,
+    pub present: f32,
+}
+
 pub struct Renderer {
+    /// The GPU as its driver describes it.
+    pub gpu: wgpu::AdapterInfo,
+    /// The last frame's timing.
+    pub timing: FrameTiming,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -850,6 +864,8 @@ impl Renderer {
             .collect();
 
         let mut r = Self {
+            gpu: info,
+            timing: FrameTiming::default(),
             surface,
             device,
             queue,
@@ -1558,7 +1574,15 @@ impl Renderer {
         self.card_text = Some(self.upload_text(old, &card.image, &self.card_ubuf));
     }
 
+    /// The window's surface: its pixel format, size and how frames are
+    /// paced ("FIFO": each waits for the display's refresh, vsync), and
+    /// the canvas the panels draw into (size, format).
+    pub fn surface_info(&self) -> (wgpu::TextureFormat, (u32, u32), wgpu::PresentMode, (u32, u32), wgpu::TextureFormat) {
+        (self.config.format, (self.config.width, self.config.height), self.config.present_mode, self.canvas_size, HDR)
+    }
+
     pub fn render(&mut self, p: &FrameParams) {
+        let t0 = std::time::Instant::now();
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
@@ -1570,6 +1594,7 @@ impl Renderer {
                 return;
             }
         };
+        let t1 = std::time::Instant::now();
         let target = frame.texture.create_view(&Default::default());
         let shown = self.shown();
         let compact = p.compact.then(|| self.compact_layout(p, shown));
@@ -2236,6 +2261,9 @@ impl Renderer {
         }
 
         self.queue.submit([enc.finish()]);
+        let t2 = std::time::Instant::now();
         frame.present();
+        let ms = |d: std::time::Duration| d.as_secs_f32() * 1000.0;
+        self.timing = FrameTiming { acquire: ms(t1 - t0), encode: ms(t2 - t1), present: ms(t2.elapsed()) };
     }
 }
