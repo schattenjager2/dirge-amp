@@ -2,6 +2,7 @@ mod aiff;
 mod analysis;
 mod art;
 mod lame;
+mod lamp;
 mod survey;
 mod sysinfo;
 mod syspane;
@@ -1083,6 +1084,8 @@ struct App {
     lamp_off: Option<(Instant, f32)>,
     /// The lamp test's shuffle of its four paths, drawn when it starts.
     lamp_seed: u32,
+    /// DIRGE_KEYS "lamppath:K": the lamp test held on one path (testing).
+    lamp_path: Option<u32>,
     ov_was_cold: bool,
     /// After an eject: when to give freed memory back to the system again.
     trim_at: Option<Instant>,
@@ -1210,6 +1213,7 @@ impl App {
             lamp_test: None,
             lamp_off: None,
             lamp_seed: 0,
+            lamp_path: None,
             ov_was_cold: true,
             trim_at: None,
             dim: false,
@@ -2404,6 +2408,9 @@ impl App {
                     self.lamp_test = t.checked_sub(Duration::from_secs_f32(d));
                 }
             }
+            // DIRGE_KEYS "lamppath:K": the lamp test held on path K (0 rows,
+            // 1 diagonals, 2 spiral, 3 columns, 4 meander, 5 stitch, 6 worm).
+            c if c.starts_with("lamppath:") => self.lamp_path = c[9..].parse().ok(),
             // DIRGE_KEYS "tape:PATH": PATH dropped onto the window.
             c if c.starts_with("tape:") => {
                 self.drops.push(PathBuf::from(&c[5..]));
@@ -3258,7 +3265,7 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes != Lanes::LeftRight,
             theme: self.k.theme,
-            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm, lamp_test, lamp_seed: self.lamp_seed, hover: self.drag_glow, latch, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
+            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm, lamp_test, lamp_seed: self.lamp_seed, lamp_path: self.lamp_path, hover: self.drag_glow, latch, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
             // With no tape the metronome stands cold: unlit dots, its walls
             // and resting ball dark, as the strobe's lamp and the bars are.
             metro: if metro_on {

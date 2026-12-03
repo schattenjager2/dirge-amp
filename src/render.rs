@@ -82,6 +82,17 @@ struct Compact {
 }
 
 pub const BAND_COLS: usize = 1024;
+/// The lamp test's worm slots in the overview's data buffer (vec4s): past
+/// the columns, each a header and up to WORM_MAX lamps' steps. Mirrored in
+/// overview.wgsl (WORM_AT, WORM_SLOT).
+const WORM_AT: usize = BAND_COLS + 3;
+const WORM_MAX: usize = 8192;
+const WORM_SLOT: usize = 1 + WORM_MAX / 4;
+/// The lamp test's timing and number of paths, as overview.wgsl has them
+/// (WALK_ROW_S, WALK_REST_S, PATHS): to tell which round is playing.
+const LAMP_ROW_S: f32 = 1.2;
+const LAMP_REST_S: f32 = 1.4;
+const LAMP_PATHS: i64 = 7;
 /// Waveform scope: full scale as a fraction of each lane's half-height.
 pub const WAVE_HEADROOM: f32 = 0.88;
 /// The 1-bit theme's pixel: as big as a 1080-line display's (blocks of
@@ -270,6 +281,8 @@ pub struct OverviewView<'a> {
     pub lamp_test: Option<(f32, f32)>,
     /// The lamp test's shuffle (under 2^24: exact as a float).
     pub lamp_seed: u32,
+    /// DIRGE_KEYS "lamppath:K": the lamp test held on path K (testing).
+    pub lamp_path: Option<u32>,
     /// A file held over the window (0-1, the card's border glow).
     pub hover: f32,
     /// A drop's latch (0-1): the card's frame blink, the same value.
@@ -480,6 +493,9 @@ pub struct Renderer {
     label_bgl: wgpu::BindGroupLayout,
     ov_ubuf: wgpu::Buffer,
     ov_sbuf: wgpu::Buffer,
+    /// The lamp test's worms: what each slot holds (columns, rows, round,
+    /// seed).
+    worm_slots: [Option<(usize, usize, i32, u32)>; 2],
     ov_bg: wgpu::BindGroup,
     ov_layout: wgpu::PipelineLayout,
     /// Right-panel axis labels: texture, bind group, and what they were drawn for.
@@ -705,7 +721,8 @@ impl Renderer {
         let art_ubuf = buf("art u", 80, uni);
         let art_text_ubuf = buf("art caption u", 48, uni);
         let hist_sbuf = buf("hist data", (crate::hist::ROWS * 8) as u64, wgpu::BufferUsages::STORAGE);
-        let ov_sbuf = buf("overview data", ((OVERVIEW_COLS.max(BAND_COLS) + 3) * 16) as u64, wgpu::BufferUsages::STORAGE);
+        // The columns, then the lamp test's two worm slots (overview.wgsl).
+        let ov_sbuf = buf("overview data", ((WORM_AT + 2 * WORM_SLOT) * 16) as u64, wgpu::BufferUsages::STORAGE);
         // Spectrogram ring: x = frequency row, y = time column; (dB, pan).
         let sg_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("spectrogram"),
@@ -903,6 +920,7 @@ impl Renderer {
             label_bgl,
             ov_ubuf,
             ov_sbuf,
+            worm_slots: [None; 2],
             ov_bg,
             ov_layout,
             labels: None,
@@ -1574,6 +1592,32 @@ impl Renderer {
         self.card_text = Some(self.upload_text(old, &card.image, &self.card_ubuf));
     }
 
+    /// The lamp test's worms (see lamp.rs): this round's and the next
+    /// one's, each in its slot of the overview's data buffer (made in a
+    /// tenth of a millisecond, when its round, the seed or the matrix
+    /// changes).
+    fn feed_worms(&mut self, w: usize, h: usize, clock: f32, seed: u32) {
+        if w * h > WORM_MAX || w == 0 {
+            return;
+        }
+        // The round playing, as the shader counts them.
+        let cycle = 2.0 * LAMP_ROW_S * h as f32 + LAMP_REST_S;
+        let round = ((clock.max(0.0) / cycle).floor() as i64 / LAMP_PATHS) as i32;
+        for r in [round, round + 1] {
+            let key = (w, h, r, seed);
+            let slot = (r % 2) as usize;
+            if self.worm_slots[slot] == Some(key) {
+                continue;
+            }
+            // Each round's worm from the test's seed and the round.
+            let steps = crate::lamp::worm(w, h, (seed as u64) << 32 | r as u32 as u64);
+            let mut data: Vec<f32> = vec![w as f32, h as f32, r as f32, 0.0];
+            data.extend(steps.iter().map(|&s| s as f32));
+            self.queue.write_buffer(&self.ov_sbuf, ((WORM_AT + slot * WORM_SLOT) * 16) as u64, bytes(&data));
+            self.worm_slots[slot] = Some(key);
+        }
+    }
+
     /// The window's surface: its pixel format, size and how frames are
     /// paced ("FIFO": each waits for the display's refresh, vsync), and
     /// the canvas the panels draw into (size, format).
@@ -1629,6 +1673,8 @@ impl Renderer {
         // columns, see overview_cols) and the strip grows within the margin
         // to keep a few rows. In compact mode it has the top of the canvas.
         let ov_line = line_px.max(OVERVIEW_MIN_LINE / shown);
+        // The lamp test's matrix (columns, rows), for the worm.
+        let mut lamp_grid = None;
         let ov_rect = p.overview.as_ref().and_then(|ov| {
             let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
             let unit = ch / 2160.0;
@@ -1657,6 +1703,11 @@ impl Renderer {
             }
             let n = ov.cols.len().min(cols + 3);
             self.queue.write_buffer(&self.ov_sbuf, 0, bytes(&ov.cols[..n]));
+            if let (Some((clock, _)), false) = (ov.lamp_test, ov.bands) {
+                // (As the shader counts them: the whole columns that fit.)
+                let m = (rect[2] * 0.5 / pitch).floor() as usize;
+                lamp_grid = Some((2 * m, rows.max(1) as usize, clock, ov.lamp_seed));
+            }
             let splice_at = |j: usize| -> [f32; 4] { std::array::from_fn(|i| ov.splices.get(j + i).copied().unwrap_or(0.0)) };
             // Bands: p.w is the gap between lanes instead of the dot rows.
             let gap = 10.0 * unit;
@@ -1672,7 +1723,7 @@ impl Renderer {
                     splice_at(4),
                     [ov.head.unwrap_or(0.0), ov.head.is_some() as u32 as f32, ov.tail.unwrap_or(0.0), ov.tail.is_some() as u32 as f32],
                     [ov.lamp_test.map_or(0.0, |l| l.0), ov.lamp_test.map_or(0.0, |l| l.1), ov.hover, ov.latch],
-                    [ov.lamp_seed as f32, 0.0, 0.0, 0.0],
+                    [ov.lamp_seed as f32, ov.lamp_path.map_or(0.0, |k| k as f32 + 1.0), 0.0, 0.0],
                 ]),
             );
             if ov.bands {
@@ -1696,6 +1747,9 @@ impl Renderer {
         // Strobe: under the overview's left end, centered in the gap above
         // the panels (the lit arc of the platter's edge, by the lamp).
         // The power-on lamp test, for the metronome's and strobe's strips.
+        if let Some((w, h, clock, seed)) = lamp_grid {
+            self.feed_worms(w, h, clock, seed);
+        }
         let lamp_w = [p.lamp_test.map_or(0.0, |l| l.0), p.lamp_test.map_or(0.0, |l| l.1), 0.0, 0.0];
         let strobe_rect = match (&p.strobe, ov_rect) {
             (Some(sv), Some(ov)) => {

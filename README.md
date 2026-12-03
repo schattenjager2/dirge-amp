@@ -270,13 +270,18 @@ through the whole grid, at 1.2 s a row's worth of lamps however wide, each
 lamp cooling for an instant as the scan moves on, so the eye sees a quick
 spark with a short tail. At the last lamp it turns and walks the same path
 back; the display rests dark for a moment; then the next path. There are
-four, shuffled: each round plays all of them in a fresh order (never the
+seven, shuffled: each round plays all of them in a fresh order (never the
 same one twice running), drawn anew whenever the deck stands empty:
 rows (along the top, back along the next, on down), diagonals (the zigzag a
 JPEG block is scanned in: slanting strokes ricocheting between the top and
 bottom edges, working across), a spiral (ring by ring to the middle, and
-unwinding) and columns (down one, up the next, across). Every path has every
-lamp on it once, so each takes the same time. The metronome and the strobe's
+unwinding), columns (down one, up the next, across), a meander (a fret:
+snaking through one square block after another), a stitch (a tight zigzag
+two lamps wide, down and up, like a sewing machine working across) and a
+worm: a route through a maze carved afresh each round, followed wall by
+wall, so it wanders the whole display, diving into corridors and doubling
+back, and no two are ever alike. Every path has every lamp on it once, each
+step to a neighbouring lamp, so each takes the same time. The metronome and the strobe's
 strip stand cold too (unlit dots, the metronome's walls dark), and at power-on
 each runs a quick test of its own alongside the matrix's first pass: one lamp
 across the strip and back, then dark, leaving the idling to the matrix. No needle is drawn: there's

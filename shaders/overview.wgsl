@@ -58,8 +58,9 @@ const LATCH_LAMPS: f32 = 0.45; // a whole matrix of lamps: as loud to the eye as
 // path: rows (along the top, back along the next, on down),
 // diagonals (the zigzag a JPEG block is scanned in: slanting strokes between
 // the top and bottom edges, working across), a spiral (in, ring by ring, to
-// the middle) and columns (down one, up the next, across), shuffled: each
-// round plays all four in a fresh order, never the same one twice running.
+// the middle), columns (down one, up the next, across), a meander, a stitch
+// and a worm (see path_strips, path_worm), shuffled: each round plays all
+// seven in a fresh order, never the same one twice running.
 // Every path has every lamp on it once, so every pattern takes the same time.
 const WALK_ROW_S: f32 = 1.2;    // one row's walk, whatever its length
 const WALK_REST_S: f32 = 1.4;   // dark between passes, at the top
@@ -165,19 +166,56 @@ fn path_spiral(x: i32, y: i32, w: i32, h: i32) -> i32 {
     return before + at;
 }
 
+// Bands: the matrix cut into strips `k` lamps wide (the last one what's
+// left), the lamp snaking along each strip's rows in turn, down the first
+// strip, up the next, and so on across. With an odd number of rows each
+// strip ends in the corner the next one starts beside. Meander: square
+// strips (as wide as the matrix is tall), a fret drawn across the display.
+// Stitch: strips two lamps wide, a tight zigzag down and up, like a sewing
+// machine working across.
+fn path_strips(x: i32, y: i32, w: i32, h: i32, k: i32) -> i32 {
+    let s = x / k;
+    let sw = min(k, w - s * k);
+    let sx = x - s * k;
+    // The row's place along this strip: from the top going down, from the
+    // bottom going up.
+    let r = select(h - 1 - y, y, s % 2 == 0);
+    let along = select(sw - 1 - sx, sx, r % 2 == 0);
+    return s * k * h + r * sw + along;
+}
+
+// The worm: a path made in lamp.rs, different every round, handed over in
+// the data buffer past the columns: two slots (this round's and the next
+// one's), each a header (columns, rows, round) and the lamps' steps.
+const WORM_AT: i32 = 1027;      // the slots' start, in vec4s (BAND_COLS + 3)
+const WORM_SLOT: i32 = 2049;    // a slot: the header, then WORM_MAX / 4
+fn path_worm(x: i32, y: i32, w: i32, h: i32, round: i32) -> i32 {
+    let base = WORM_AT + (round % 2) * WORM_SLOT;
+    let head = cols[base];
+    if (i32(head.x) != w || i32(head.y) != h || i32(head.z) != round) {
+        // Not made yet (a moment after a resize): the meander instead.
+        return path_strips(x, y, w, h, h);
+    }
+    let i = y * w + x;
+    return i32(cols[base + 1 + i / 4][i % 4]);
+}
+
+const PATHS: i32 = 7;
+
 fn lamp_hash(x: u32) -> u32 {
     var h = x * 747796405u + 2891336453u;
     h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
     return (h >> 22u) ^ h;
 }
 
-// Round `r`'s order of the four paths: a shuffle drawn from the seed.
-fn lamp_round(r: i32) -> array<i32, 4> {
-    var order = array<i32, 4>(0, 1, 2, 3);
+// Round `r`'s order of the paths: a shuffle drawn from the seed (fresh
+// bits for each draw).
+fn lamp_round(r: i32) -> array<i32, 7> {
+    var order = array<i32, 7>(0, 1, 2, 3, 4, 5, 6);
     var h = lamp_hash(u32(r) ^ lamp_hash(u32(u.v.x)));
-    for (var i = 3; i > 0; i--) {
+    for (var i = PATHS - 1; i > 0; i--) {
+        h = lamp_hash(h);
         let k = i32(h % u32(i + 1));
-        h = h / u32(i + 1);
         let t = order[i];
         order[i] = order[k];
         order[k] = t;
@@ -189,14 +227,14 @@ fn lamp_round(r: i32) -> array<i32, 4> {
 // played (a round opening on the last one's last swaps its first two; the
 // last place is never moved, so each round's ending is its own).
 fn lamp_pattern(n: i32) -> i32 {
-    let r = n / 4;
+    let r = n / PATHS;
     var order = lamp_round(r);
-    if (r > 0 && order[0] == lamp_round(r - 1)[3]) {
+    if (r > 0 && order[0] == lamp_round(r - 1)[PATHS - 1]) {
         let t = order[0];
         order[0] = order[1];
         order[1] = t;
     }
-    return order[n % 4];
+    return order[n % PATHS];
 }
 
 // The lamp at (`col`, `row`) of `cols` x `rows`: reached once on the way
@@ -208,10 +246,15 @@ fn walk(col: i32, row: i32, cols: i32, rows: i32) -> f32 {
     let cycle = 2.0 * sweep + WALK_REST_S;
     let t = u.w.x % cycle;
     var step: i32;
-    switch (lamp_pattern(i32(floor(u.w.x / cycle)))) {
+    let n = i32(floor(u.w.x / cycle));
+    // (v.y: a path held, for testing.)
+    switch (select(lamp_pattern(n), i32(u.v.y) - 1, u.v.y > 0.5)) {
         case 1: { step = path_diagonals(col, row, cols, rows); }
         case 2: { step = path_spiral(col, row, cols, rows); }
         case 3: { step = path_columns(col, row, cols, rows); }
+        case 4: { step = path_strips(col, row, cols, rows, rows); }
+        case 5: { step = path_strips(col, row, cols, rows, 2); }
+        case 6: { step = path_worm(col, row, cols, rows, n / PATHS); }
         default: { step = path_rows(col, row, cols, rows); }
     }
     let k = f32(step);
