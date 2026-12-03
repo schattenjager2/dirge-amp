@@ -1089,6 +1089,8 @@ struct App {
     /// In compact mode (`C`): the window's size before, and whether it was
     /// maximized, to go back to.
     big: Option<(PhysicalSize<u32>, bool)>,
+    /// The pointer's shape as last set (see update_cursor).
+    cursor_icon: CursorIcon,
     /// The resize edge under the cursor in the popped-out window.
     edge: Option<ResizeDirection>,
     /// Tracks kept this session (`k`), saved as an M3U8 playlist.
@@ -1229,6 +1231,7 @@ impl App {
             ejected_at: None,
             drop_hold: false,
             edge: None,
+            cursor_icon: CursorIcon::Default,
             shortlist: shortlist::Shortlist::open(),
             kept: false,
             loudness: None,
@@ -1774,6 +1777,30 @@ impl App {
     }
 
     /// Whether the cursor is over the overview strip.
+    /// The pointer: an open hand over the overview while there's a tape to
+    /// take hold of, a closed one while a hand is on the record (the strip
+    /// is the deck's one touchable surface: the hand says so); a resize
+    /// arrow at a popped-out window's edge; else the arrow. Set each frame
+    /// (only when it changes), so it follows a tape going in or the strip
+    /// going away under a still pointer too.
+    fn update_cursor(&mut self) {
+        let want = if self.grab.is_some() {
+            CursorIcon::Grabbing
+        } else if let Some(e) = self.edge.filter(|_| self.popped.is_some()) {
+            CursorIcon::from(e)
+        } else if self.player.is_some() && self.over_overview() {
+            CursorIcon::Grab
+        } else {
+            CursorIcon::Default
+        };
+        if want != self.cursor_icon {
+            self.cursor_icon = want;
+            if let Some(w) = &self.window {
+                w.set_cursor(want);
+            }
+        }
+    }
+
     fn over_overview(&self) -> bool {
         let Some(r) = &self.renderer else { return false };
         let (Some([x, y]), Some(rect)) = (r.window_to_canvas(self.cursor[0], self.cursor[1]), r.overview_rect()) else {
@@ -2146,6 +2173,7 @@ impl App {
             }
             w.set_cursor(CursorIcon::Default);
             w.set_cursor_visible(true);
+            self.cursor_icon = CursorIcon::Default;
             self.edge = None;
             self.cursor_shown_at = None;
             return;
@@ -2711,6 +2739,7 @@ impl App {
 
     fn frame_inner(&mut self) {
         let now = Instant::now();
+        self.update_cursor();
         let frame_ms = now.duration_since(self.last_frame).as_secs_f32() * 1000.0;
         let dt = (frame_ms / 1000.0).min(0.1);
         self.last_frame = now;
@@ -3656,14 +3685,9 @@ impl ApplicationHandler for App {
                     self.cursor_shown_at = Some(Instant::now());
                 }
                 if self.popped.is_some() && self.grab.is_none() {
-                    let edge = self.edge_at();
-                    if edge != self.edge {
-                        self.edge = edge;
-                        if let Some(w) = &self.window {
-                            w.set_cursor(edge.map_or(CursorIcon::Default, CursorIcon::from));
-                        }
-                    }
+                    self.edge = self.edge_at();
                 }
+                self.update_cursor();
                 if self.grab.is_some() {
                     self.steer();
                 }

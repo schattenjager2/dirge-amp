@@ -362,7 +362,8 @@ shrinks, within a share of the height that leaves the instrument most of it.
 ## Hand on the record
 
 The one mouse control: press on the overview strip and you've put a hand on
-the record. It stops under your hand; dragging moves it, left to play forward
+the record. The pointer says so: an open hand over the strip while there's a
+tape in, closed while you're holding it. It stops under your hand; dragging moves it, left to play forward
 and right to pull it back (backwards), at whatever speed your hand moves, so
 you can scratch, scrub, or rock a beat back and forth. Holding still is
 silence, as with a held record. Let go and the record keeps the speed your
