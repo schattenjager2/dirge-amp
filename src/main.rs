@@ -103,6 +103,23 @@ const OVERVIEW_S: [f64; 4] = [15.0, 30.0, 60.0, 120.0];
 /// The band split goes to the overview in pieces this often (s) as it's
 /// made, so the lanes and the waveform print in.
 const PRINT_S: f64 = 0.1;
+/// The waveform's colour compares the bands against music's usual balance,
+/// not a flat one: music falls 4.5 dB an octave (the spectrum's default
+/// tilt), 1.5 dB an octave once in octave-wide bands (which take in 3 dB
+/// an octave more as they go up). Each band is raised by that slope from
+/// the low band's centre to its own, so a column with music's usual
+/// balance mixes to neutral and leans to a band only where it's louder
+/// than music usually is there.
+const WAVE_SLOPE_DB_OCT: f32 = 1.5;
+
+/// The bands' weights (amplitude) for the waveform's colour, for this
+/// crossover (bands from 20 Hz to 20 kHz; centres geometric).
+fn band_weights(xo: analysis::Crossover) -> [f32; 3] {
+    let centre = |a: f32, b: f32| (a * b).sqrt();
+    let c = [centre(20.0, xo.low_hz), centre(xo.low_hz, xo.high_hz), centre(xo.high_hz, 20000.0)];
+    c.map(|f| 10f32.powf(WAVE_SLOPE_DB_OCT * (f / c[0]).log2() / 20.0))
+}
+
 /// The waveform's timing marks for each span (s): a short tick every
 /// first, a long one every second, counted from each track's start.
 const WAVE_TICK_S: [[f32; 2]; 4] = [[1.0, 10.0], [1.0, 10.0], [2.0, 10.0], [5.0, 30.0]];
@@ -3535,7 +3552,7 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes != Lanes::LeftRight,
             theme: self.k.theme,
-            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, travel: ov_travel, bands: ov_bands, wave: ov_wave, ruler: ov_ruler, warm: ov_warm, lamp_test, lamp_seed: self.lamp_seed, lamp_path: self.lamp_path, hover: self.drag_glow, latch: ov_latch, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
+            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, travel: ov_travel, bands: ov_bands, wave: ov_wave, ruler: ov_ruler, band_weights: band_weights(self.k.crossover()), warm: ov_warm, lamp_test, lamp_seed: self.lamp_seed, lamp_path: self.lamp_path, hover: self.drag_glow, latch: ov_latch, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
             // With no tape the metronome stands cold: unlit dots, its walls
             // and resting ball dark, as the strobe's lamp and the bars are.
             metro: if metro_on {
@@ -4258,5 +4275,22 @@ mod brightness_tests {
         assert_eq!(k.bright, -7);
         k.apply("brightness_thirds", "99");
         assert_eq!(k.bright, BRIGHT_HIGH);
+    }
+}
+
+#[cfg(test)]
+mod band_weight_tests {
+    use super::*;
+
+    /// At the default crossover (246 Hz, 2.5 kHz): the mids about 5 dB up
+    /// and the highs about 10, music's 1.5 dB an octave from the low band's
+    /// centre (70 Hz) to theirs (782 Hz, 7 kHz).
+    #[test]
+    fn weights_follow_musics_slope() {
+        let w = band_weights(analysis::Crossover { low_hz: 246.0, high_hz: 2484.0 });
+        let db = |a: f32| 20.0 * a.log10();
+        assert!((db(w[0])).abs() < 1e-4);
+        assert!((db(w[1]) - 5.2).abs() < 0.1, "mid {:.2} dB", db(w[1]));
+        assert!((db(w[2]) - 10.0).abs() < 0.1, "high {:.2} dB", db(w[2]));
     }
 }

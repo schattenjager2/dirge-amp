@@ -26,6 +26,7 @@ struct OvU {
     w: vec4<f32>, // x: the lamp test's clock (s; on a cold deck), y: its level (0: none); z: a file held over the window (0-1); w: a drop's latch (the card's, 0-1)
     v: vec4<f32>, // x: the lamp test's shuffle (a whole number under 2^24); y: its path, fixed (0: shuffled); z: the tape's travel over this frame (columns, dots)
     t: vec4<f32>, // the waveform's timing marks: x: where the track at the left edge started (columns from the needle; -1e9: the leader), y: seconds a column, z: short tick, w: long tick (s)
+    x: vec4<f32>, // the waveform's colour: the bands' weights (low, mid, high; amplitude) before they mix
 };
 @group(0) @binding(0) var<uniform> u: OvU;
 // Columns from (current - visible/2 - 1): (RMS, peak, stereo position, has audio).
@@ -443,9 +444,10 @@ fn band_lanes(px: vec2<f32>) -> vec4<f32> {
 // its sample peak the outer edge, dimmer, and its RMS the body, in full;
 // linear, full height at full scale, no per-track gain (a brickwalled
 // master is a slab, as it is). Coloured by the column's balance of the
-// three bands (the lanes' crossover): each band's share of the column's
-// amplitude mixes the theme's band colours, brought up to full brightness
-// (a quiet column is shorter, not muddier). Columns are hard-edged: a
+// three bands (the lanes' crossover), against music's usual balance: each
+// band's share of the column's energy, weighted by that (u.x), mixes the
+// theme's band colours, brought up to full brightness (a quiet column is
+// shorter, not muddier). Columns are hard-edged: a
 // pixel takes the one or two it covers, by how much of each, so nothing is
 // interpolated and nothing shimmers as the tape scrolls.
 const WAVE_PEAK: f32 = 0.40; // the peak's edge, against the body's light
@@ -478,10 +480,15 @@ fn wave_at(rel: i32, y: f32, xcol: f32) -> vec4<f32> {
     if (lit <= 0.0) {
         return vec4<f32>(0.0);
     }
-    let sum = b.x + b.y + b.z;
+    // Each band's energy, weighted against music's usual balance (u.x),
+    // mixes the band colours: a column leans to a band where it's louder
+    // than music usually is there (hats to the high colour, kicks to the
+    // low), and mixes to neutral at the usual balance.
+    let e = (b.xyz * u.x.xyz) * (b.xyz * u.x.xyz);
+    let sum = e.x + e.y + e.z;
     var tint = theme.trace.rgb;
     if (sum > 0.0) {
-        let c = (b.x * band_color(0) + b.y * band_color(1) + b.z * band_color(2)) / sum;
+        let c = (e.x * band_color(0) + e.y * band_color(1) + e.z * band_color(2)) / sum;
         let bright = max(max(c.r, c.g), max(c.b, 1e-6));
         let want = max(max(band_color(0), band_color(1)), band_color(2));
         tint = c * (max(max(want.r, want.g), want.b) / bright);

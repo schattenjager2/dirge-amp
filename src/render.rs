@@ -284,6 +284,9 @@ pub struct OverviewView<'a> {
     /// edge started (columns from the needle; -1e9 in the leader), seconds a
     /// column, and the short and long ticks' spacing (s).
     pub ruler: [f32; 4],
+    /// The waveform's colour: each band's weight (amplitude) before they
+    /// mix (see main's band_weights).
+    pub band_weights: [f32; 3],
     /// Splices between tracks in view, in columns from the needle (+:
     /// ahead), each drawn as a hairline (up to OV_SPLICES).
     pub splices: &'a [f32],
@@ -724,14 +727,16 @@ impl Renderer {
         let meter_ubuf = buf("meter u", 160, uni);
         let sg_ubuf = buf("spectrogram u", 80, uni);
         // (64 bytes: rect, p, q, r; the metronome shares the shader.)
-        let ov_ubuf = buf("overview u", 160, uni);
+        let ov_ubuf = buf("overview u", 176, uni);
         // (48 bytes: rect, rule, tape; only the card sets the last two.)
         let card_ubuf = buf("card u", 48, uni);
         let rmap_ubuf = buf("return map labels u", 48, uni);
         let ov_text_ubuf = buf("band lane labels u", 48, uni);
         let scope_text_ubuf = buf("scope readout u", 48, uni);
-        let metro_ubuf = buf("metronome u", 160, uni);
-        let strobe_ubuf = buf("strobe u", 160, uni);
+        // (The metronome and strobe share the overview's shader, and so the
+        // size of its uniforms.)
+        let metro_ubuf = buf("metronome u", 176, uni);
+        let strobe_ubuf = buf("strobe u", 176, uni);
         let strobe_sbuf = buf("strobe data", (STROBE_FLASHES * 16) as u64, wgpu::BufferUsages::STORAGE);
         let strobe_text_ubuf = buf("strobe label u", 48, uni);
         let metro_sbuf = buf("metronome data", (64 * 16) as u64, wgpu::BufferUsages::STORAGE);
@@ -1765,6 +1770,7 @@ impl Renderer {
                         ov.travel.clamp(-(OV_MARGIN as f32), OV_MARGIN as f32)
                     }, 0.0],
                     ov.ruler,
+                    [ov.band_weights[0], ov.band_weights[1], ov.band_weights[2], 0.0],
                 ]),
             );
             if ov.bands && !ov.wave {

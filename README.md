@@ -227,9 +227,18 @@ by what's sounding, so a kick, a hat and a vocal read at a glance.
   full scale, no per-track gain: a brickwalled master is a slab with its
   body inside it, as it is.
 - Colour is the column's balance of the three bands (the lanes' crossover,
-  246 Hz and 2.5 kHz): each band's share mixes the theme's band colours,
-  brought up to full brightness (a quiet column is shorter, not muddier).
-  Kicks go to the low colour, hats to the high. A blend can't be read back
+  246 Hz and 2.5 kHz) against music's usual balance: each band's share of
+  the column's energy mixes the theme's band colours, brought up to full
+  brightness (a quiet column is shorter, not muddier). Music carries far
+  more in the lows (on real records the highs sit 7 to 17 dB under them,
+  so measured flat nearly everything mixes to the low colour), so the
+  bands are compared as music's long-term spectrum has them: falling 4.5
+  dB an octave (the spectrum's default tilt), the mids raised about 5 dB
+  and the highs about 10 before they mix. A fixed reference, the same for
+  every record: a column at the usual balance mixes to neutral, and leans
+  to a band where that band is louder than music usually is there. Kicks
+  and 808s go to the low colour, hats to the high. The heights stay true
+  amplitudes, and the lanes stay unweighted. A blend can't be read back
   into exact band levels (strong mids and equal lows and highs can mix
   alike): that's what the lanes are for. Themes with distinct band colours
   (Stereo Pair, Plotter) show it most; single-colour phosphors show the
