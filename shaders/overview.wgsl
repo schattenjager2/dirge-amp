@@ -445,9 +445,11 @@ fn band_lanes(px: vec2<f32>) -> vec4<f32> {
 // (a quiet column is shorter, not muddier). Columns are hard-edged: a
 // pixel takes the one or two it covers, by how much of each, so nothing is
 // interpolated and nothing shimmers as the tape scrolls.
-const WAVE_PEAK: f32 = 0.40;
+const WAVE_PEAK: f32 = 0.40; // the peak's edge, against the body's light
 // The columns past the ones in view, each end, for the travel (render.rs).
-const WAVE_MARGIN: i32 = 32; // the peak's edge, against the body's light
+const WAVE_MARGIN: i32 = 32;
+// The share of the frame's travel the waveform is spread over.
+const WAVE_SHUTTER: f32 = 0.35;
 
 // Column `rel` (from the current one) at height px.y: its colour, and how
 // lit (a).
@@ -562,7 +564,10 @@ fn band_wave(px: vec2<f32>) -> vec4<f32> {
     // frame's travel (v.z, columns; centred on now), as the dots are, so
     // fine columns under a scratch don't judder and break up. The rails,
     // the centre line and the playhead are the glass: they stay sharp.
-    let travel = u.v.z * pitch;
+    // About a third of the frame's travel (a 126-degree shutter): the fine
+    // columns stay clearer, and the smear still bridges most of the step
+    // from one frame to the next.
+    let travel = u.v.z * pitch * WAVE_SHUTTER;
     let ns = i32(clamp(ceil(abs(travel) / BLUR_STEP_PX), 1.0, f32(BLUR_MAX)));
     var ink = vec4<f32>(0.0);
     var tk = 0.0;

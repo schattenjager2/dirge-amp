@@ -213,9 +213,10 @@ by what's sounding, so a kick, a hat and a vocal read at a glance.
   RMS; per band: the RMS). Columns are hard-edged, never interpolated, and
   their edges are fixed in tape time, so nothing shimmers as it scrolls.
   Moving fast (a scratch, a cue), it's drawn as the eye sees it go by, as
-  the dots are: spread along the frame's travel (up to the cue's), so the
-  fine columns don't judder and break up; the rails and playhead, the
-  glass, stay sharp.
+  the dots are, but with a shorter shutter: spread along about a third of
+  the frame's travel (the dots take all of it), enough that the fine
+  columns don't judder and break up, and no more, so they stay clear. The
+  rails and playhead, the glass, stay sharp.
 - The left channel up from the centre line, the right down. The peak is
   the outer edge, dimmer; the RMS the body, in full. Linear, full height at
   full scale, no per-track gain: a brickwalled master is a slab with its
