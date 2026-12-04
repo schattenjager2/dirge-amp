@@ -97,7 +97,11 @@ impl Theme {
                     neg: [1.0, 0.45, 0.30],
                     ink: false,
                     stereo_hue: false,
-                    bands: [[0.20, 0.42, 1.0], trace, [1.0, 1.0, 1.0]],
+                    // The bands for legibility: the bass warm (a soft coral,
+                    // of the warning colour's family but gentler), the mids
+                    // white, the highs a clear blue (the deep one Ice's lows
+                    // had), so each reads apart at a glance.
+                    bands: [[1.0, 0.50, 0.44], [1.0, 1.0, 1.0], [0.20, 0.42, 1.0]],
                 }
             }
             Theme::P31 => {

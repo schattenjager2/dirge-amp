@@ -241,8 +241,8 @@ by what's sounding, so a kick, a hat and a vocal read at a glance.
   amplitudes, and the lanes stay unweighted. A blend can't be read back
   into exact band levels (strong mids and equal lows and highs can mix
   alike): that's what the lanes are for. Themes with distinct band colours
-  (Stereo Pair, Plotter) show it most; single-colour phosphors show the
-  balance as a shade.
+  (Stereo Pair, Plotter, Ice) show it most; single-colour
+  phosphors show the balance as a shade.
 - With the grid on (`g`), the strip is ruled like chart paper: rails at
   full scale top and bottom (a brickwalled master presses against them),
   and timing marks hanging off them, fixed to the tape so they scroll with
@@ -271,8 +271,10 @@ the upper lanes nearly empty.
 - Fixed scale, -36 to 0 dBFS RMS, with no per-track gain: quiet music looks
   quiet. With the grid on, each lane shows its baseline and the -18 dB line.
 - Lanes are told apart by position, so every theme reads; color is a second
-  cue. Single-color phosphors (Ice, P31, Sodium) separate the bands by
-  brightness, P7 puts its slow yellow-green layer on the lows, Stereo Pair
+  cue. Ice colours them for legibility: soft coral lows (its one warm
+  colour's family), white mids, blue highs; single-color phosphors (P31,
+  Sodium) separate the bands by brightness, P7 puts its slow yellow-green
+  layer on the lows, Stereo Pair
   uses its red and blue (warm lows, cool highs, as in DJ software), and
   Plotter draws with red, black and blue pens.
 
