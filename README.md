@@ -175,6 +175,17 @@ waits at the splice, the wind's speed held, while the stream reopens.) At the
 tape's head and tail it stops at the double bars. Play / pause is left
 as it was: winding a stopped tape spools it and leaves it stopped.
 
+Each splice that passes the needle in a wind flashes the whole dot
+matrix once (half as bright as a tape going in, and gone in a quarter
+second), so tracks can be counted going by, the way a deck's music
+search counts the gaps, without looking down at the card: from track 1,
+two flashes and it's on track 3. Only in a wind; played through, a
+splice passes quietly. Meanwhile the overview is drawn as the eye sees
+the tape go by: in cue the lamps draw out into short dashes along their
+travel (sharp dots stepping a column a frame would strobe), and with the
+heads lifted the matrix runs as a ticker, its lamps standing still and
+the picture stepping through them a column at a time.
+
 ### The mark
 
 `Q` marks the place under the needle and `q` goes back to it, like the

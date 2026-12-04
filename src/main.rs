@@ -886,6 +886,25 @@ fn eject_at(t: f32) -> Option<f32> {
     (v >= 0.01).then_some(v)
 }
 
+/// A splice passing the needle in a wind: one flash, every lamp, half
+/// the latch's light (a track gone by, not a tape gone in), on as long
+/// and then a quick fall, so interludes half a second apart in a fast
+/// wind still count as two.
+const SPLICE_FLASH: f32 = 0.5;
+const SPLICE_FALL_S: f32 = 0.06;
+/// Farther than this (s of tape) in a frame isn't winding past a splice
+/// but a jump (fast wind covers about 1 s a frame).
+const SPLICE_TRAVEL_S: f64 = 4.0;
+
+/// The splice flash's level, 0-1, `t` s after it; None once it's over.
+fn splice_flash_at(t: f32) -> Option<f32> {
+    if t < LATCH_ON_S {
+        return Some(SPLICE_FLASH);
+    }
+    let v = SPLICE_FLASH * (-(t - LATCH_ON_S) / SPLICE_FALL_S).exp();
+    (v >= 0.005).then_some(v)
+}
+
 /// The tape list's heading, from each track's (artist, album) tags: the
 /// album when every track is tagged with the same one ("Artist — Album"
 /// when they share an artist too); with any doubt (a track untagged, or two
@@ -1041,6 +1060,10 @@ struct App {
     /// The platter's speed when the overview was last drawn (its travel
     /// over a frame takes the mean of the frame's two ends).
     ov_speed: f64,
+    /// The tape time heard last frame (with its anchor), and when a splice
+    /// last passed the needle while winding (the overview's flash).
+    splice_seen: Option<(usize, f64)>,
+    splice_at: Option<Instant>,
     /// When the last drop landed, for its acknowledgement (latch_at).
     dropped_at: Option<Instant>,
     /// When the tape was last ejected, for its acknowledgement (eject_at).
@@ -1241,6 +1264,8 @@ impl App {
             drag_over: false,
             drag_glow: 0.0,
             ov_speed: 0.0,
+            splice_seen: None,
+            splice_at: None,
             dropped_at: None,
             ejected_at: None,
             drop_hold: false,
@@ -2973,6 +2998,21 @@ impl App {
             self.ov_anchor = Some(anchor);
             let all = tape_around(cur, start, self.tape.len().max(1), &len, f64::NEG_INFINITY, f64::INFINITY);
             self.ov_tape = Some(OvTape { cur, start, tracks: all.clone() });
+            // A splice passing the needle while the tape's wound (an arrow
+            // held, or the heads still up through the brake) flashes the
+            // matrix, so tracks can be counted by without looking away.
+            // From the tape time heard, as the strip's drawn, so it comes
+            // on the frame the splice crosses the playhead, either way.
+            let tt = start + real / fsr;
+            if let Some((a, t0)) = self.splice_seen {
+                let near = (tt - t0).abs() <= SPLICE_TRAVEL_S;
+                let wound = self.winding.is_some() || p_lifted;
+                let (lo, hi) = if tt >= t0 { (t0, tt) } else { (tt, t0) };
+                if a == anchor && near && wound && tt != t0 && all.iter().any(|&(i, st, _)| i > 0 && st > lo && st <= hi) {
+                    self.splice_at = Some(now);
+                }
+            }
+            self.splice_seen = Some((anchor, tt));
             // The overview's data: the envelope (dots), or the band split
             // (lanes), each as soon as its stage of the analysis is in.
             let mode = self.k.overview;
@@ -3223,6 +3263,12 @@ impl App {
         }
         // (A tape dropped straight after an eject takes over: its latch.)
         let latch = latch.or(eject).unwrap_or(0.0);
+        let splice = self.splice_at.and_then(|t| splice_flash_at(now.duration_since(t).as_secs_f32()));
+        if splice.is_none() {
+            self.splice_at = None;
+        }
+        // (The matrix alone: the card has the track's number for a look.)
+        let ov_latch = latch.max(splice.unwrap_or(0.0));
 
         let tau = if self.drag_over { DRAG_GLOW_IN_S } else { DRAG_GLOW_OUT_S };
         self.drag_glow += (self.drag_over as u32 as f32 - self.drag_glow) * (1.0 - (-dt / tau).exp());
@@ -3379,7 +3425,7 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes != Lanes::LeftRight,
             theme: self.k.theme,
-            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, travel: ov_travel, bands: ov_bands, warm: ov_warm, lamp_test, lamp_seed: self.lamp_seed, lamp_path: self.lamp_path, hover: self.drag_glow, latch, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
+            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, travel: ov_travel, bands: ov_bands, warm: ov_warm, lamp_test, lamp_seed: self.lamp_seed, lamp_path: self.lamp_path, hover: self.drag_glow, latch: ov_latch, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
             // With no tape the metronome stands cold: unlit dots, its walls
             // and resting ball dark, as the strobe's lamp and the bars are.
             metro: if metro_on {
