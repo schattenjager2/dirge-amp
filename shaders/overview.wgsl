@@ -24,7 +24,7 @@ struct OvU {
     s1: vec4<f32>,
     e: vec4<f32>, // the tape's head (x, y: known) and tail (z, w: known), in columns from the needle
     w: vec4<f32>, // x: the lamp test's clock (s; on a cold deck), y: its level (0: none); z: a file held over the window (0-1); w: a drop's latch (the card's, 0-1)
-    v: vec4<f32>, // x: the lamp test's shuffle (a whole number under 2^24)
+    v: vec4<f32>, // x: the lamp test's shuffle (a whole number under 2^24); y: its path, fixed (0: shuffled); z: the tape's travel over this frame (columns, dots)
 };
 @group(0) @binding(0) var<uniform> u: OvU;
 // Columns from (current - visible/2 - 1): (RMS, peak, stereo position, has audio).
@@ -535,6 +535,50 @@ fn fs(@builtin(position) fp: vec4<f32>) -> Out {
     if (u.q.w > 1.5) {
         return out(metronome(px));
     }
+    // The tape moves on through the frame it's shown for, and the eye takes
+    // in its travel (v.z, columns): so it's drawn as seen, everything on
+    // it spread along the way it went (centred on now). At play that's a
+    // pixel or so; winding or thrown, the lamps draw out into streaks, as
+    // tape flying past does, where sharp dots stepping a column or so a
+    // frame would strobe (the grid crawling, or flickering between the
+    // two ways it could have gone).
+    let travel = u.v.z * u.p.z;
+    let ns = i32(clamp(ceil(abs(travel) / BLUR_STEP_PX), 1.0, f32(BLUR_MAX)));
+    var acc = vec3<f32>(0.0);
+    var drawn = false;
+    for (var k = 0; k < ns; k++) {
+        let tau = select((f32(k) + 0.5) / f32(ns) - 0.5, 0.0, ns == 1);
+        let t = tape(px, travel * tau);
+        acc += t.rgb;
+        drawn = drawn || t.a > 0.0;
+    }
+    var col = acc / f32(ns);
+    let xc = r.x + r.z * 0.5;
+    // Playhead (none on an empty deck: there's no tape to be at).
+    let ph = cov(px.x - xc, u.q.x * 0.5) * 0.45 * select(1.0, 0.0, u.w.y > 0.0);
+    if (ph > 0.0) {
+        col = stroke(col, ph, theme.grid.rgb);
+        drawn = true;
+    }
+    if (!drawn) {
+        return out(vec4<f32>(0.0));
+    }
+    return out(vec4<f32>(col, 1.0));
+}
+
+// Where the dots' columns start in `cols`: this many before the ones in
+// view (and as many after), for the travel to read (render.rs, OV_MARGIN).
+const OV_MARGIN: i32 = 16;
+// The travel is taken in steps of at most this (px), up to this many.
+const BLUR_STEP_PX: f32 = 1.5;
+const BLUR_MAX: i32 = 64;
+
+// Everything on the tape at `px0`, the tape `off` px on along its travel
+// (the lamps, the splices, its ends, the mark): the colour, and whether
+// anything's there (a).
+fn tape(px0: vec2<f32>, off: f32) -> vec4<f32> {
+    let r = u.rect;
+    let px = vec2<f32>(px0.x + off, px0.y);
     let pitch = u.p.z;
     let n = i32(u.p.x);
     let half = i32(u.p.w) / 2;
@@ -573,8 +617,8 @@ fn fs(@builtin(position) fp: vec4<f32>) -> Out {
                 }
             }
         }
-        let i = i32(rel) + n / 2 + 1;
-        if (i >= 0 && i < n + 3) {
+        let i = i32(rel) + n / 2 + 1 + OV_MARGIN;
+        if (i >= 0 && i < n + 3 + 2 * OV_MARGIN) {
             let v = cols[i];
             if (v.w > 0.5) {
                 let steps = f32(half + 1);
@@ -583,7 +627,8 @@ fn fs(@builtin(position) fp: vec4<f32>) -> Out {
                 let extent = clamp(v.y * steps - aj, 0.0, 1.0);
                 let lit = max(body, extent * 0.38);
                 if (lit > 0.0) {
-                    let played = dot_x < xc;
+                    // (Where the dot is, on the glass: past the needle?)
+                    let played = dot_x - off < xc;
                     var tint = theme.trace.rgb;
                     if (stereo_hue()) {
                         tint = pan_color(v.z);
@@ -614,14 +659,5 @@ fn fs(@builtin(position) fp: vec4<f32>) -> Out {
         col = stroke(col, mk, theme.grid.rgb);
         drawn = true;
     }
-    // Playhead (none on an empty deck: there's no tape to be at).
-    let ph = cov(px.x - xc, u.q.x * 0.5) * 0.45 * select(1.0, 0.0, u.w.y > 0.0);
-    if (ph > 0.0) {
-        col = stroke(col, ph, theme.grid.rgb);
-        drawn = true;
-    }
-    if (!drawn) {
-        return out(vec4<f32>(0.0));
-    }
-    return out(vec4<f32>(col, 1.0));
+    return vec4<f32>(col, select(0.0, 1.0, drawn));
 }

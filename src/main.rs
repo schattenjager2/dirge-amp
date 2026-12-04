@@ -1038,6 +1038,9 @@ struct App {
     /// (0-1) following it: quick to come, slower to go.
     drag_over: bool,
     drag_glow: f32,
+    /// The platter's speed when the overview was last drawn (its travel
+    /// over a frame takes the mean of the frame's two ends).
+    ov_speed: f64,
     /// When the last drop landed, for its acknowledgement (latch_at).
     dropped_at: Option<Instant>,
     /// When the tape was last ejected, for its acknowledgement (eject_at).
@@ -1237,6 +1240,7 @@ impl App {
             gain_ramp: LEVEL_RAMP_S,
             drag_over: false,
             drag_glow: 0.0,
+            ov_speed: 0.0,
             dropped_at: None,
             ejected_at: None,
             drop_hold: false,
@@ -2859,6 +2863,7 @@ impl App {
         let t_analysis = Instant::now();
         let mut sg_pos: Option<(f64, f64)> = None;
         let mut ov_frac: Option<f32> = None;
+        let mut ov_travel = 0.0f32;
         let mut ov_splices: Vec<f32> = Vec::new();
         let mut ov_mark: Option<f32> = None;
         let mut ov_ends: (Option<f32>, Option<f32>) = (None, None);
@@ -2870,8 +2875,11 @@ impl App {
         let mut hist_on = false;
         let corr;
         let advanced;
+        // (The frame's length, before `dt` is the overview's column.)
+        let frame_dt = dt;
         if let Some(player) = &self.player {
             let track = player.track.clone();
+            let p_speed = player.speed();
             // (Across a splice, on into the neighbour, as the speakers go.)
             let (before, after) = player.neighbours();
             // Two rates. `fsr`: the file's own, for tape time (overview,
@@ -3001,8 +3009,19 @@ impl App {
                     })
                     .collect();
                 let k_now = (t / dt).floor();
-                let first = k_now - (n / 2) as f64 - 1.0;
-                meters::tape_columns(&files, span_s, n, first as i64, n + 3, bands, &mut self.ov_cols);
+                let margin = if bands { 0 } else { render::OV_MARGIN };
+                let first = k_now - (n / 2) as f64 - 1.0 - margin as f64;
+                meters::tape_columns(&files, span_s, n, first as i64, n + 3 + 2 * margin, bands, &mut self.ov_cols);
+                // The tape's travel over the frame, in columns: from the
+                // platter's speed (the mean of the frame's two ends), not
+                // the change in position, so a seek or a new anchor never
+                // reads as motion. No longer than the cue's: past that
+                // (fast wind, a hard throw) the streaks would wash the
+                // envelope out to a haze.
+                let speed = p_speed;
+                let mean = ((speed + self.ov_speed) * 0.5).clamp(-audio::CUE_SPEED, audio::CUE_SPEED);
+                ov_travel = (mean * frame_dt as f64 / dt) as f32;
+                self.ov_speed = speed;
                 // Splices (every track's start but the tape's first), in
                 // columns from the needle.
                 ov_splices = tracks
@@ -3163,7 +3182,7 @@ impl App {
             let bands = self.k.overview == OverviewMode::Bands;
             let n = self.ov_cols(bands);
             self.ov_cols.clear();
-            self.ov_cols.resize(n + 3, [0.0; 4]);
+            self.ov_cols.resize(n + 3 + if bands { 0 } else { 2 * render::OV_MARGIN }, [0.0; 4]);
             ov_frac = Some(0.0);
             ov_bands = bands;
             ov_n = n;
@@ -3346,7 +3365,7 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes != Lanes::LeftRight,
             theme: self.k.theme,
-            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, bands: ov_bands, warm: ov_warm, lamp_test, lamp_seed: self.lamp_seed, lamp_path: self.lamp_path, hover: self.drag_glow, latch, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
+            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, travel: ov_travel, bands: ov_bands, warm: ov_warm, lamp_test, lamp_seed: self.lamp_seed, lamp_path: self.lamp_path, hover: self.drag_glow, latch, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
             // With no tape the metronome stands cold: unlit dots, its walls
             // and resting ball dark, as the strobe's lamp and the bars are.
             metro: if metro_on {

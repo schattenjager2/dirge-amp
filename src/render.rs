@@ -82,6 +82,9 @@ struct Compact {
 }
 
 pub const BAND_COLS: usize = 1024;
+/// The dots' columns run this many past the ones in view at each end
+/// (OverviewView::cols), for a frame's travel to read (overview.wgsl).
+pub const OV_MARGIN: usize = 16;
 /// The lamp test's worm slots in the overview's data buffer (vec4s): past
 /// the columns, each a header and up to WORM_MAX lamps' steps. Mirrored in
 /// overview.wgsl (WORM_AT, WORM_SLOT).
@@ -256,12 +259,15 @@ pub struct CardView<'a> {
 
 pub struct OverviewView<'a> {
     /// N + 3 columns starting at (current - N / 2 - 1), where N is
-    /// Renderer::overview_cols.
+    /// Renderer::overview_cols; for the dots, OV_MARGIN more at each end.
     pub cols: &'a [[f32; 4]],
     /// N: visible columns.
     pub n: usize,
     /// How far "now" is into the current column (0-1).
     pub frac: f32,
+    /// How far the tape travels over the frame (columns, +: forward): the
+    /// dots are drawn spread along it, as the eye sees them go by.
+    pub travel: f32,
     /// Three-band lanes (cols: low, mid, high, has audio) instead of dots.
     pub bands: bool,
     /// Splices between tracks in view, in columns from the needle (+:
@@ -1701,7 +1707,7 @@ impl Renderer {
             if rows % 2 == 0 {
                 rows -= 1;
             }
-            let n = ov.cols.len().min(cols + 3);
+            let n = ov.cols.len().min(cols + 3 + if ov.bands { 0 } else { 2 * OV_MARGIN });
             self.queue.write_buffer(&self.ov_sbuf, 0, bytes(&ov.cols[..n]));
             if let (Some((clock, _)), false) = (ov.lamp_test, ov.bands) {
                 // (As the shader counts them: the whole columns that fit.)
@@ -1723,7 +1729,7 @@ impl Renderer {
                     splice_at(4),
                     [ov.head.unwrap_or(0.0), ov.head.is_some() as u32 as f32, ov.tail.unwrap_or(0.0), ov.tail.is_some() as u32 as f32],
                     [ov.lamp_test.map_or(0.0, |l| l.0), ov.lamp_test.map_or(0.0, |l| l.1), ov.hover, ov.latch],
-                    [ov.lamp_seed as f32, ov.lamp_path.map_or(0.0, |k| k as f32 + 1.0), 0.0, 0.0],
+                    [ov.lamp_seed as f32, ov.lamp_path.map_or(0.0, |k| k as f32 + 1.0), if ov.bands { 0.0 } else { ov.travel.clamp(-(OV_MARGIN as f32), OV_MARGIN as f32) }, 0.0],
                 ]),
             );
             if ov.bands {
