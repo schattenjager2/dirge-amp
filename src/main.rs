@@ -70,7 +70,7 @@ dirge-viz — drop a WAV / AIFF / MP3 / FLAC onto the window (or pass a path)
   c            scope CRT phosphor (beam + persistence)
   h            theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter / Bitmap
   v            meter strip on/off
-  n / N        overview: dot matrix / frequency bands / off; N: span 15 s / 30 s / 1 min / 2 min
+  n / N        overview: dot matrix / waveform / frequency bands / off; N: span 15 s / 30 s / 1 min / 2 min
   mouse        hold the overview strip: hand on the record (drag to scratch / scrub; throw it and it coasts)
                double-click the overview: drop the needle there (past a splice: on that track)
                wheel over the overview: jog 1 s of tape a notch (down: forward, up: back)
@@ -106,11 +106,12 @@ const OVERVIEW_S: [f64; 4] = [15.0, 30.0, 60.0, 120.0];
 /// music's. (It binds the band lanes at 15 s: fewer, wider columns.)
 const OV_MIN_BLOCKS: f64 = 3.0;
 
-/// Top-margin overview: the dot-matrix level display, the analytical
-/// three-band lanes, or nothing.
+/// Top-margin overview: the dot-matrix level display, the waveform (band
+/// coloured), the analytical three-band lanes, or nothing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum OverviewMode {
     Dots,
+    Wave,
     Bands,
     Off,
 }
@@ -118,7 +119,8 @@ enum OverviewMode {
 impl OverviewMode {
     fn next(self) -> Self {
         match self {
-            OverviewMode::Dots => OverviewMode::Bands,
+            OverviewMode::Dots => OverviewMode::Wave,
+            OverviewMode::Wave => OverviewMode::Bands,
             OverviewMode::Bands => OverviewMode::Off,
             OverviewMode::Off => OverviewMode::Dots,
         }
@@ -127,6 +129,7 @@ impl OverviewMode {
     fn key(self) -> &'static str {
         match self {
             OverviewMode::Dots => "dots",
+            OverviewMode::Wave => "wave",
             OverviewMode::Bands => "bands",
             OverviewMode::Off => "off",
         }
@@ -135,6 +138,7 @@ impl OverviewMode {
     /// Settings value; "on" is the old on/off form.
     fn parse(v: &str) -> Self {
         match v {
+            "wave" => OverviewMode::Wave,
             "bands" => OverviewMode::Bands,
             "off" => OverviewMode::Off,
             _ => OverviewMode::Dots,
@@ -2063,6 +2067,12 @@ impl App {
         fit.min(finest).max(16)
     }
 
+    /// The waveform overview's columns: one a pixel of the canvas across
+    /// the strip (render::WAVE_COLS at most).
+    fn wave_cols(&self) -> usize {
+        self.renderer.as_ref().map_or(render::WAVE_COLS, |r| r.wave_cols()).max(16)
+    }
+
     /// `Q`: mark the place under the needle (replacing any mark).
     fn set_mark(&mut self) {
         // Not mid-change: the needle is between records.
@@ -2931,6 +2941,7 @@ impl App {
         let mut ov_mark: Option<f32> = None;
         let mut ov_ends: (Option<f32>, Option<f32>) = (None, None);
         let mut ov_bands = false;
+        let mut ov_wave = false;
         let mut ov_n = 0;
         let mut metro_on = false;
         let mut tape_secs: Option<f64> = None;
@@ -3054,14 +3065,16 @@ impl App {
             // The overview's data: the envelope (dots), or the band split
             // (lanes), each as soon as its stage of the analysis is in.
             let mode = self.k.overview;
-            let ready = self.loudness.clone().filter(|f| mode == OverviewMode::Dots || (mode == OverviewMode::Bands && f.has_bands()));
+            let ready = self.loudness.clone().filter(|f| mode == OverviewMode::Dots || f.has_bands());
             if let Some(file) = ready {
                 // Columns anchored to tape time (0 at the anchor track's
                 // start), so they run on across splices; "now" sits
                 // mid-panel.
-                let bands = mode == OverviewMode::Bands;
+                // (The waveform's data comes with the bands'.)
+                let bands = matches!(mode, OverviewMode::Bands | OverviewMode::Wave);
+                let wave = mode == OverviewMode::Wave;
                 // Fewer, longer columns in a small window (same span).
-                let n = self.ov_cols(bands);
+                let n = if wave { self.wave_cols() } else { self.ov_cols(bands) };
                 // (Whole seconds, so column edges are exact; see tape_columns.)
                 let span_s = OVERVIEW_S[self.k.overview_span] as u32;
                 let dt = span_s as f64 / n as f64;
@@ -3090,7 +3103,11 @@ impl App {
                 let k_now = (t / dt).floor();
                 let margin = if bands { 0 } else { render::OV_MARGIN };
                 let first = k_now - (n / 2) as f64 - 1.0 - margin as f64;
-                meters::tape_columns(&files, span_s, n, first as i64, n + 3 + 2 * margin, bands, &mut self.ov_cols);
+                if wave {
+                    meters::wave_columns(&files, span_s, n, first as i64, n + 3, &mut self.ov_cols);
+                } else {
+                    meters::tape_columns(&files, span_s, n, first as i64, n + 3 + 2 * margin, bands, &mut self.ov_cols);
+                }
                 // The tape's travel over the frame, in columns: from the
                 // platter's speed (the mean of the frame's two ends), not
                 // the change in position, so a seek or a new anchor never
@@ -3142,6 +3159,7 @@ impl App {
                 });
                 ov_frac = Some((t / dt - k_now) as f32);
                 ov_bands = bands;
+                ov_wave = mode == OverviewMode::Wave;
                 ov_n = n;
             }
             if self.k.metronome {
@@ -3271,12 +3289,15 @@ impl App {
         }
         let ov_waiting = ov_frac.is_none();
         if ov_waiting && self.k.overview != OverviewMode::Off {
-            let bands = self.k.overview == OverviewMode::Bands;
-            let n = self.ov_cols(bands);
+            let bands = matches!(self.k.overview, OverviewMode::Bands | OverviewMode::Wave);
+            let wave = self.k.overview == OverviewMode::Wave;
+            let n = if wave { self.wave_cols() } else { self.ov_cols(bands) };
             self.ov_cols.clear();
-            self.ov_cols.resize(n + 3 + if bands { 0 } else { 2 * render::OV_MARGIN }, [0.0; 4]);
+            let len = if wave { 2 * (n + 3) } else { n + 3 + if bands { 0 } else { 2 * render::OV_MARGIN } };
+            self.ov_cols.resize(len, [0.0; 4]);
             ov_frac = Some(0.0);
             ov_bands = bands;
+            ov_wave = self.k.overview == OverviewMode::Wave;
             ov_n = n;
         }
         // The overview warms up (OV_WARM_S) when its data arrives after it
@@ -3463,7 +3484,7 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes != Lanes::LeftRight,
             theme: self.k.theme,
-            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, travel: ov_travel, bands: ov_bands, warm: ov_warm, lamp_test, lamp_seed: self.lamp_seed, lamp_path: self.lamp_path, hover: self.drag_glow, latch: ov_latch, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
+            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, travel: ov_travel, bands: ov_bands, wave: ov_wave, warm: ov_warm, lamp_test, lamp_seed: self.lamp_seed, lamp_path: self.lamp_path, hover: self.drag_glow, latch: ov_latch, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
             // With no tape the metronome stands cold: unlit dots, its walls
             // and resting ball dark, as the strobe's lamp and the bars are.
             metro: if metro_on {

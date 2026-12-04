@@ -82,13 +82,16 @@ struct Compact {
 }
 
 pub const BAND_COLS: usize = 1024;
+/// The waveform overview's most columns (one a canvas pixel; two vec4s
+/// each in the data buffer).
+pub const WAVE_COLS: usize = 4096;
 /// The dots' columns run this many past the ones in view at each end
 /// (OverviewView::cols), for a frame's travel to read (overview.wgsl).
 pub const OV_MARGIN: usize = 16;
 /// The lamp test's worm slots in the overview's data buffer (vec4s): past
 /// the columns, each a header and up to WORM_MAX lamps' steps. Mirrored in
 /// overview.wgsl (WORM_AT, WORM_SLOT).
-const WORM_AT: usize = BAND_COLS + 3;
+const WORM_AT: usize = 2 * (WAVE_COLS + 3);
 const WORM_MAX: usize = 8192;
 const WORM_SLOT: usize = 1 + WORM_MAX / 4;
 /// The lamp test's timing and number of paths, as overview.wgsl has them
@@ -270,6 +273,8 @@ pub struct OverviewView<'a> {
     pub travel: f32,
     /// Three-band lanes (cols: low, mid, high, has audio) instead of dots.
     pub bands: bool,
+    /// With `bands`: the three drawn layered in one waveform, not in lanes.
+    pub wave: bool,
     /// Splices between tracks in view, in columns from the needle (+:
     /// ahead), each drawn as a hairline (up to OV_SPLICES).
     pub splices: &'a [f32],
@@ -1216,6 +1221,13 @@ impl Renderer {
         fit.clamp(16, most)
     }
 
+    /// The waveform overview's columns: one a canvas pixel across the strip
+    /// (as the render below has it: the canvas less its side margins).
+    pub fn wave_cols(&self) -> usize {
+        let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
+        ((cw - 0.12 * ch).floor() as usize).min(WAVE_COLS)
+    }
+
     /// The overview strip on the canvas (x, y, w, h), when it was drawn last frame.
     pub fn overview_rect(&self) -> Option<[f32; 4]> {
         self.ov_rect
@@ -1687,7 +1699,7 @@ impl Renderer {
             let top = [gonio_rect, spec_rect, strip_rect].iter().flatten().map(|r| r[1]).fold(ch, f32::min);
             let m = 0.06 * ch;
             let w = cw - 2.0 * m;
-            let cols = ov.n.min(if ov.bands { BAND_COLS } else { OVERVIEW_COLS });
+            let cols = ov.n.min(if ov.wave { WAVE_COLS } else if ov.bands { BAND_COLS } else { OVERVIEW_COLS });
             let pitch = w / cols as f32;
             // Band lanes get more height than the dot matrix.
             let rect = if let Some(c) = &compact {
@@ -1707,7 +1719,7 @@ impl Renderer {
             if rows % 2 == 0 {
                 rows -= 1;
             }
-            let n = ov.cols.len().min(cols + 3 + if ov.bands { 0 } else { 2 * OV_MARGIN });
+            let n = ov.cols.len().min(if ov.wave { 2 * (cols + 3) } else { cols + 3 + if ov.bands { 0 } else { 2 * OV_MARGIN } });
             self.queue.write_buffer(&self.ov_sbuf, 0, bytes(&ov.cols[..n]));
             if let (Some((clock, _)), false) = (ov.lamp_test, ov.bands) {
                 // (As the shader counts them: the whole columns that fit.)
@@ -1723,7 +1735,7 @@ impl Renderer {
                 bytes(&[
                     rect,
                     [cols as f32, ov.frac, pitch, if ov.bands { gap } else { rows.max(1) as f32 }],
-                    [ov_line, p.grid as u32 as f32, 0.35, ov.bands as u32 as f32],
+                    [ov_line, p.grid as u32 as f32, 0.35, if ov.wave { 4.0 } else { ov.bands as u32 as f32 }],
                     [ov.warm, ov.splices.len().min(OV_SPLICES) as f32, ov.mark.unwrap_or(0.0), ov.mark.is_some() as u32 as f32],
                     splice_at(0),
                     splice_at(4),
@@ -1732,7 +1744,7 @@ impl Renderer {
                     [ov.lamp_seed as f32, ov.lamp_path.map_or(0.0, |k| k as f32 + 1.0), if ov.bands { 0.0 } else { ov.travel.clamp(-(OV_MARGIN as f32), OV_MARGIN as f32) }, 0.0],
                 ]),
             );
-            if ov.bands {
+            if ov.bands && !ov.wave {
                 // Lane captions in the left margin (card shader text layer).
                 let lrect = [0.0, rect[1], rect[0], rect[3]];
                 // Compact: H / M / L, at least COMPACT_LABEL_PX on screen
@@ -2283,7 +2295,7 @@ impl Renderer {
                 rp.set_bind_group(0, bg, &[]);
                 rp.draw(0..3, 0..1);
             }
-            let band_labels = ov_rect.is_some() && p.overview.as_ref().is_some_and(|o| o.bands);
+            let band_labels = ov_rect.is_some() && p.overview.as_ref().is_some_and(|o| o.bands && !o.wave);
             if let (Some(pipe), Some((_, bg)), true) = (&self.pipes.card, &self.ov_text, band_labels) {
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, bg, &[]);

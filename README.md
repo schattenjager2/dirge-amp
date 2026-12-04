@@ -54,7 +54,7 @@ is supersampled and the look doesn't change with window size.
 | c | scope CRT phosphor: physical beam, as sharply focused as the vector trace, brightness from dwell time, with persistence (uses `p`) |
 | h | theme: Ice / P31 / P7 / Stereo Pair / Sodium / Plotter / Bitmap |
 | v | meter strip on/off |
-| n / N | overview: dot matrix / frequency bands / off; N cycles its span: 15 s / 30 s / 1 min / 2 min |
+| n / N | overview: dot matrix / waveform / frequency bands / off; N cycles its span: 15 s / 30 s / 1 min / 2 min |
 | j | file card on/off |
 | x | metronome on/off: a ball meeting a wall on every beat of the measured grid |
 | k | keep: add / remove the track on today's shortlist (M3U8) |
@@ -202,9 +202,32 @@ hairline like a splice), and the J-card as MARK, with the track when it's
 on another. It lasts as long as the tape: a new drop clears it, and it's
 never saved.
 
+### Waveform
+
+The second overview mode (`n`) is the tape as a waveform, with a DJ deck's
+band colouring: drawn the way a sample editor draws it, crisp, and coloured
+by what's sounding, so a kick, a hat and a vocal read at a glance.
+
+- One column a canvas pixel, each exactly the stretch of tape under it,
+  from a 2.5 ms analysis made for it (per channel: the sample peak and the
+  RMS; per band: the RMS). Columns are hard-edged, never interpolated, and
+  their edges are fixed in tape time, so nothing shimmers as it scrolls.
+- The left channel up from the centre line, the right down. The peak is
+  the outer edge, dimmer; the RMS the body, in full. Linear, full height at
+  full scale, no per-track gain: a brickwalled master is a slab with its
+  body inside it, as it is.
+- Colour is the column's balance of the three bands (the lanes' crossover,
+  246 Hz and 2.5 kHz): each band's share mixes the theme's band colours,
+  brought up to full brightness (a quiet column is shorter, not muddier).
+  Kicks go to the low colour, hats to the high. A blend can't be read back
+  into exact band levels (strong mids and equal lows and highs can mix
+  alike): that's what the lanes are for. Themes with distinct band colours
+  (Stereo Pair, Plotter) show it most; single-colour phosphors show the
+  balance as a shade.
+
 ### Frequency bands
 
-The second overview mode (`n`) is the analytical one: three lanes, HIGH / MID
+The third overview mode is the analytical one: three lanes, HIGH / MID
 / LOW top to bottom, like a multi-channel chart recorder, so the kind of track
 reads at a glance. A four-on-the-floor kick is an even fence in LOW, hats a
 fine texture in HIGH, breakbeats irregular spikes, ambient a smooth swell with

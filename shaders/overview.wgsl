@@ -18,7 +18,7 @@
 struct OvU {
     rect: vec4<f32>,
     p: vec4<f32>, // x: visible columns, y: fraction past the current column, z: dot pitch, w: rows (odd)
-    q: vec4<f32>, // x: line width, y: grid on, z: upcoming intensity, w: bands mode
+    q: vec4<f32>, // x: line width, y: grid on, z: upcoming intensity, w: mode (0 dots, 1 band lanes, 2 metronome, 3 strobe, 4 waveform)
     r: vec4<f32>, // x: warm-up 0-1 (the display coming up when its data arrives); y: splices; z: the mark, in columns from the needle (w: set)
     s0: vec4<f32>, // splices between tracks, in columns from the needle (r.y of them)
     s1: vec4<f32>,
@@ -187,7 +187,7 @@ fn path_strips(x: i32, y: i32, w: i32, h: i32, k: i32) -> i32 {
 // The worm: a path made in lamp.rs, different every round, handed over in
 // the data buffer past the columns: two slots (this round's and the next
 // one's), each a header (columns, rows, round) and the lamps' steps.
-const WORM_AT: i32 = 1027;      // the slots' start, in vec4s (BAND_COLS + 3)
+const WORM_AT: i32 = 8198;      // the slots' start, in vec4s (2 * (WAVE_COLS + 3))
 const WORM_SLOT: i32 = 2049;    // a slot: the header, then WORM_MAX / 4
 fn path_worm(x: i32, y: i32, w: i32, h: i32, round: i32) -> i32 {
     let base = WORM_AT + (round % 2) * WORM_SLOT;
@@ -419,6 +419,117 @@ fn band_lanes(px: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(col, 1.0);
 }
 
+// Waveform (q.w = 4): the tape's sound as a waveform, one column a canvas
+// pixel, each column exactly the stretch of tape under it (meters.rs,
+// wave_columns): the left channel up from the centre line, the right down;
+// its sample peak the outer edge, dimmer, and its RMS the body, in full;
+// linear, full height at full scale, no per-track gain (a brickwalled
+// master is a slab, as it is). Coloured by the column's balance of the
+// three bands (the lanes' crossover): each band's share of the column's
+// amplitude mixes the theme's band colours, brought up to full brightness
+// (a quiet column is shorter, not muddier). Columns are hard-edged: a
+// pixel takes the one or two it covers, by how much of each, so nothing is
+// interpolated and nothing shimmers as the tape scrolls.
+const WAVE_PEAK: f32 = 0.40; // the peak's edge, against the body's light
+
+// Column `rel` (from the current one) at height px.y: its colour, and how
+// lit (a).
+fn wave_at(rel: i32, y: f32, xcol: f32) -> vec4<f32> {
+    let n = i32(u.p.x);
+    let i = rel + n / 2 + 1;
+    if (i < 0 || i >= n + 3) {
+        return vec4<f32>(0.0);
+    }
+    let a = cols[2 * i];
+    let b = cols[2 * i + 1];
+    if (b.w < 0.5) {
+        return vec4<f32>(0.0);
+    }
+    let r = u.rect;
+    let yc = r.y + r.w * 0.5;
+    let half = r.w * 0.5 - u.q.x;
+    let up = y < yc;
+    let pk = select(a.y, a.x, up) * half;
+    let rm = select(a.w, a.z, up) * half;
+    let dy = abs(y - yc);
+    let lit = max(clamp(rm - dy + 0.5, 0.0, 1.0), clamp(pk - dy + 0.5, 0.0, 1.0) * WAVE_PEAK);
+    if (lit <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let sum = b.x + b.y + b.z;
+    var tint = theme.trace.rgb;
+    if (sum > 0.0) {
+        let c = (b.x * band_color(0) + b.y * band_color(1) + b.z * band_color(2)) / sum;
+        let bright = max(max(c.r, c.g), max(c.b, 1e-6));
+        let want = max(max(band_color(0), band_color(1)), band_color(2));
+        tint = c * (max(max(want.r, want.g), want.b) / bright);
+    }
+    // Played (left of the needle) in full; upcoming dimmer.
+    let inten = select(u.q.z, 1.0, xcol < r.x + r.z * 0.5) * u.r.x;
+    return vec4<f32>(tint, lit * inten);
+}
+
+fn band_wave(px: vec2<f32>) -> vec4<f32> {
+    let r = u.rect;
+    let pitch = u.p.z;
+    let lw = u.q.x;
+    let xc = r.x + r.z * 0.5;
+    let yc = r.y + r.w * 0.5;
+
+    var col = theme.bg.rgb;
+    var drawn = false;
+    if (u.q.y > 0.5) {
+        // The centre line.
+        col = stroke(col, cov(px.y - yc, lw * 0.35) * 0.10, theme.grid.rgb);
+        drawn = true;
+    }
+    // A file held over the window, a drop's latch: the centre line answers,
+    // as the lanes' baselines do.
+    let held = max(0.7 * u.w.z, LATCH_LIT * u.w.w);
+    if (held > 0.0) {
+        let ink = mix(theme.grid.rgb, theme.trace.rgb, u.w.w);
+        col = stroke(col, cov(px.y - yc, lw * 0.5) * held, ink);
+        drawn = true;
+    }
+    // The pixel's span in columns, and the two columns it can cover.
+    let x0 = (px.x - 0.5 - xc) / pitch + u.p.y;
+    let k = floor(x0);
+    let w0 = clamp((k + 1.0 - x0) * pitch, 0.0, 1.0);
+    let cx = xc + (k + 0.5 - u.p.y) * pitch;
+    let c0 = wave_at(i32(k), px.y, cx);
+    let c1 = wave_at(i32(k) + 1, px.y, cx + pitch);
+    if (c0.a > 0.0 || c1.a > 0.0) {
+        let lit = c0.a * w0 + c1.a * (1.0 - w0);
+        let tint = (c0.rgb * c0.a * w0 + c1.rgb * c1.a * (1.0 - w0)) / max(lit, 1e-6);
+        col = stroke(col, lit, tint);
+        drawn = true;
+    }
+    let sp = splices(px);
+    if (sp > 0.0) {
+        col = stroke(col, sp, theme.grid.rgb);
+        drawn = true;
+    }
+    let en = ends(px);
+    if (en > 0.0) {
+        col = stroke(col, en, theme.grid.rgb);
+        drawn = true;
+    }
+    let mk = mark(px);
+    if (mk > 0.0) {
+        col = stroke(col, mk, theme.grid.rgb);
+        drawn = true;
+    }
+    let ph = cov(px.x - xc, lw * 0.5) * 0.45;
+    if (ph > 0.0) {
+        col = stroke(col, ph, theme.grid.rgb);
+        drawn = true;
+    }
+    if (!drawn) {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(col, 1.0);
+}
+
 // Metronome (q.w = 2): a small dot-matrix panel in the bottom margin, like a
 // pinball score display. A ball travels the middle row wall to wall in one
 // measured beat (cols: x = trail, from main.rs); the wall columns are dim
@@ -525,6 +636,9 @@ fn fs(@builtin(position) fp: vec4<f32>) -> Out {
     }
     if (u.q.w > 0.5 && u.q.w < 1.5) {
         return out(band_lanes(px));
+    }
+    if (u.q.w > 3.5) {
+        return out(band_wave(px));
     }
     // The dot displays (overview, metronome, strobe) are lamps, not ink:
     // left smooth by the 1-bit theme, where a dither of moving dots shimmers.

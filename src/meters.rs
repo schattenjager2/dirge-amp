@@ -192,7 +192,16 @@ pub struct FileLoudness {
     /// Per 10 ms block: mean square of the low, mid and high bands (both
     /// channels averaged), for the band overview; filled in by the loader.
     bands: Vec<[f32; 3]>,
+    /// The waveform overview's blocks, a quarter of `block_len` (2.5 ms),
+    /// filled in with the bands: per channel, the sample peak and the RMS;
+    /// then each band's RMS (both channels); all as amplitudes (0-1 of full
+    /// scale) in 16 bits (WAVE_ONE).
+    wave_len: usize,
+    wave: Vec<[u16; 7]>,
 }
+
+/// Full scale in a waveform block's 16 bits (a step is -96 dB).
+pub const WAVE_ONE: f32 = 65535.0;
 
 impl FileLoudness {
     /// The heap memory this analysis holds (bytes, by allocation).
@@ -202,6 +211,7 @@ impl FileLoudness {
             + v(self.env_peak.capacity(), 4)
             + v(self.env_ms.capacity(), 8)
             + v(self.bands.capacity(), 12)
+            + v(self.wave.capacity(), 14)
             + self.hist.as_ref().map_or(0, |h| h.iter().map(|h| h.counts.iter().map(|c| v(c.capacity(), 8)).sum::<u64>()).sum())
     }
 }
@@ -263,7 +273,7 @@ impl FileLoudness {
         let gate_blocks = window_energies(&energy, blocks_per(0.4), blocks_per(0.1));
         let integrated = gated_mean(&gate_blocks, -10.0);
         let lra = loudness_range(&window_energies(&energy, blocks_per(3.0), blocks_per(0.1)));
-        Self { block_len, integrated, gate_blocks, lra, true_peak_db: db(true_peak), env_peak, env_ms, hist: None, bands: Vec::new() }
+        Self { block_len, integrated, gate_blocks, lra, true_peak_db: db(true_peak), env_peak, env_ms, hist: None, bands: Vec::new(), wave_len: (block_len / 4).max(1), wave: Vec::new() }
     }
 
     /// Split the file into the three crossover bands (in padded chunks, so
@@ -275,10 +285,23 @@ impl FileLoudness {
         let chunk = bl * 1000; // 10 s
         let pad = (track.sample_rate as i64 / 2).max(1);
         let mut out = Vec::with_capacity(self.env_ms.len());
+        let wl = self.wave_len as i64;
+        let mut wave = Vec::with_capacity((frames / wl + 1) as usize);
+        let mut acc = WaveAcc::default();
         let mut a = 0;
         while a < frames {
             let b = (a + chunk).min(frames);
             let bands = crate::analysis::split_bands(track, a - pad, b + pad, xo);
+            // The waveform's blocks, sample by sample (their edges needn't
+            // meet the chunks').
+            for i in a..b {
+                let (l, r) = track.frame(i);
+                let j = (i - (a - pad)) as usize;
+                acc.add(l, r, [bands[0].data[j], bands[1].data[j], bands[2].data[j]]);
+                if (i + 1) % wl == 0 || i + 1 == frames {
+                    wave.push(acc.take());
+                }
+            }
             let mut s = a;
             while s < b {
                 let e = (s + bl).min(b);
@@ -298,6 +321,7 @@ impl FileLoudness {
             a = b;
         }
         self.bands = out;
+        self.wave = wave;
     }
 
     /// Every stage is in (the histograms come last).
@@ -307,6 +331,44 @@ impl FileLoudness {
 
     pub fn has_bands(&self) -> bool {
         !self.bands.is_empty()
+    }
+}
+
+/// A waveform block being gathered.
+#[derive(Default)]
+struct WaveAcc {
+    n: u32,
+    peak: [f32; 2],
+    sq: [f64; 2],
+    band: [f64; 3],
+}
+
+impl WaveAcc {
+    fn add(&mut self, l: f32, r: f32, bands: [[f32; 2]; 3]) {
+        self.n += 1;
+        self.peak = [self.peak[0].max(l.abs()), self.peak[1].max(r.abs())];
+        self.sq[0] += l as f64 * l as f64;
+        self.sq[1] += r as f64 * r as f64;
+        for (k, [bl, br]) in bands.into_iter().enumerate() {
+            self.band[k] += (bl as f64 * bl as f64 + br as f64 * br as f64) * 0.5;
+        }
+    }
+
+    /// The block, as stored; and a fresh start.
+    fn take(&mut self) -> [u16; 7] {
+        let n = self.n.max(1) as f64;
+        let q = |a: f64| (a.min(1.0) * WAVE_ONE as f64).round() as u16;
+        let out = [
+            q(self.peak[0] as f64),
+            q(self.peak[1] as f64),
+            q((self.sq[0] / n).sqrt()),
+            q((self.sq[1] / n).sqrt()),
+            q((self.band[0] / n).sqrt()),
+            q((self.band[1] / n).sqrt()),
+            q((self.band[2] / n).sqrt()),
+        ];
+        *self = Self::default();
+        out
     }
 }
 
@@ -376,6 +438,52 @@ pub fn tape_columns(files: &[Spliced], span_s: u32, per_span: usize, first: i64,
             let pan = if ml + mr > 1e-20 { ((mr - ml) / (mr + ml)) as f32 } else { 0.0 };
             out.push([rms, pk, pan, 1.0]);
         }
+    }
+}
+
+/// The waveform overview's columns over a tape of spliced files, as
+/// tape_columns places them (`n` from column `first`, `per_span` to
+/// `span_s` seconds; integer edges, so a column never changes as it
+/// scrolls), two vec4s each: (left peak, right peak, left RMS, right RMS),
+/// then (low, mid, high RMS, has audio); amplitudes, 0-1 of full scale.
+/// Peaks are the most in the column, RMS over all of it (a column taking
+/// in a splice takes both sides). A column narrower than a block takes the
+/// one block its start is in.
+pub fn wave_columns(files: &[Spliced], span_s: u32, per_span: usize, first: i64, n: usize, out: &mut Vec<[f32; 4]>) {
+    out.clear();
+    for c in 0..n {
+        let k = first + c as i64;
+        let mut any = false;
+        let mut pk = [0u16; 2];
+        let mut sq = [0f64; 5];
+        let mut count = 0usize;
+        for f in files {
+            let wl = f.file.wave_len as i128;
+            let len = f.file.wave.len() as i64;
+            let edge = |k: i64| (k as i128 * span_s as i128 * f.rate as i128 - per_span as i128 * f.start as i128).div_euclid(per_span as i128 * wl) as i64;
+            let (a, b) = (edge(k), edge(k + 1));
+            let (a, b) = (a.max(0), b.max(a + 1).min(len));
+            if b <= a {
+                continue;
+            }
+            any = true;
+            for w in &f.file.wave[a as usize..b as usize] {
+                pk = [pk[0].max(w[0]), pk[1].max(w[1])];
+                for j in 0..5 {
+                    let v = w[2 + j] as f64;
+                    sq[j] += v * v;
+                }
+            }
+            count += (b - a) as usize;
+        }
+        if !any {
+            out.push([0.0; 4]);
+            out.push([0.0; 4]);
+            continue;
+        }
+        let rms = |j: usize| ((sq[j] / count as f64).sqrt() / WAVE_ONE as f64) as f32;
+        out.push([pk[0] as f32 / WAVE_ONE, pk[1] as f32 / WAVE_ONE, rms(0), rms(1)]);
+        out.push([rms(2), rms(3), rms(4), 1.0]);
     }
 }
 
@@ -675,6 +783,83 @@ impl Meters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn xo() -> crate::analysis::Crossover {
+        crate::analysis::Crossover { low_hz: 246.0, high_hz: 2484.0 }
+    }
+
+    fn waved(t: &Track) -> FileLoudness {
+        let mut f = FileLoudness::analyze(t);
+        f.compute_bands(t, xo());
+        f
+    }
+
+    /// A one-sample click on the right channel: one column holds it, at its
+    /// exact height, on the right only; the columns either side are silent.
+    #[test]
+    fn a_click_is_one_column_at_its_height() {
+        let sr = 48000;
+        let mut t = tone(1.0, 0.0, sr, 4.0, true);
+        let at = 2 * sr as usize + 123;
+        t.samples[at * 2 + 1] = -0.5;
+        let f = waved(&t);
+        // 4000 columns to 4 s: 1 ms each, finer than a block (2.5 ms), so
+        // the click's block shows in the columns starting in it.
+        let files = [Spliced { start: 0, rate: sr, file: &f }];
+        let mut out = Vec::new();
+        wave_columns(&files, 4, 4000, 0, 4000, &mut out);
+        let lit: Vec<usize> = (0..4000).filter(|&c| out[2 * c][1] > 0.0).collect();
+        assert!(!lit.is_empty() && lit.len() <= 3, "{lit:?}");
+        let block = at / f.wave_len;
+        for &c in &lit {
+            assert_eq!(c * 48 / f.wave_len, block, "column {c} outside the click's block");
+            assert!((out[2 * c][1] - 0.5).abs() < 1e-4, "peak {}", out[2 * c][1]);
+            assert_eq!(out[2 * c][0], 0.0, "left is silent");
+        }
+        // Coarser (60 s across 3580 columns, as on screen): exactly one.
+        wave_columns(&files, 60, 3580, 0, 240, &mut out);
+        let lit: Vec<usize> = (0..240).filter(|&c| out[2 * c][1] > 0.0).collect();
+        assert_eq!(lit.len(), 1, "{lit:?}");
+        assert!((out[2 * lit[0]][1] - 0.5).abs() < 1e-4);
+    }
+
+    /// A full-scale sine's body is its RMS (0.707), its edge its peak (1),
+    /// both channels; at 50 Hz it's all low band, at 8 kHz all high. (Sample
+    /// peaks: 7919 Hz, not 8000, whose six samples a cycle never land on
+    /// the crest and truly peak at 0.866.)
+    #[test]
+    fn a_sine_measures_true() {
+        let sr = 48000;
+        for (freq, band) in [(50.0, 0), (1000.0, 1), (7919.0, 2)] {
+            let t = tone(freq, 1.0, sr, 4.0, true);
+            let f = waved(&t);
+            let files = [Spliced { start: 0, rate: sr, file: &f }];
+            let mut out = Vec::new();
+            // Columns of 100 ms, in the middle (clear of the filters' ends).
+            wave_columns(&files, 4, 40, 10, 20, &mut out);
+            for c in 0..20 {
+                let (a, b) = (out[2 * c], out[2 * c + 1]);
+                assert!(a[0] > 0.99 && a[1] > 0.99, "{freq} Hz peak {a:?}");
+                assert!((a[2] - 0.7071).abs() < 0.005 && (a[3] - 0.7071).abs() < 0.005, "{freq} Hz rms {a:?}");
+                let share = b[band] / (b[0] + b[1] + b[2]);
+                assert!(share > 0.9, "{freq} Hz: band {band} share {share:.3} ({b:?})");
+            }
+        }
+    }
+
+    /// A column's value is the tape under it, wherever the strip has
+    /// scrolled to: asking from another first column gives the same column.
+    #[test]
+    fn wave_columns_hold_still_as_they_scroll() {
+        let sr = 44100;
+        let t = tone(97.0, 0.8, sr, 6.0, true);
+        let f = waved(&t);
+        let files = [Spliced { start: 1234, rate: sr, file: &f }];
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        wave_columns(&files, 60, 3583, 100, 200, &mut a);
+        wave_columns(&files, 60, 3583, 137, 200, &mut b);
+        assert_eq!(&a[2 * 37..], &b[..2 * 163]);
+    }
 
     fn tone(freq: f64, amp: f64, sr: u32, secs: f64, stereo: bool) -> Track {
         let n = (sr as f64 * secs) as usize;
