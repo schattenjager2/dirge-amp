@@ -49,6 +49,15 @@ fn cov(d: f32, hw: f32) -> f32 {
 const HOVER_WARM: f32 = 0.06;
 const LATCH_LIT: f32 = 0.85;   // the card frame's own level (a line, as the band baselines are)
 const LATCH_LAMPS: f32 = 0.45; // a whole matrix of lamps: as loud to the eye as that hairline
+// The lanes and the waveform have no lamps to light: their panels light
+// evenly instead, to make the strip as bright at the flash as the lit
+// matrix makes it (measured on the screen, the strip's mean, with a track
+// in), so a drop (and a splice going by in a wind) lands as hard in every
+// mode.
+const LATCH_PANEL: f32 = 0.088;
+// A file held over the window warms their panels the same way, to match
+// the matrix's lamps warming (HOVER_WARM), measured alike.
+const HOVER_PANEL: f32 = 0.016;
 
 // The lamp test, while the deck stands empty: the test program a dot
 // display's driver runs to show every lamp works, and that the deck is on
@@ -392,6 +401,11 @@ fn band_lanes(px: vec2<f32>) -> vec4<f32> {
             col = stroke(col, cov(px.y - top, lw * 0.5) * inten, tint);
             drawn = true;
         }
+        let lit = max(HOVER_PANEL * u.w.z, LATCH_PANEL * u.w.w);
+        if (lit > 0.0) {
+            col = stroke(col, lit, theme.trace.rgb);
+            drawn = true;
+        }
     }
     let sp = splices(px);
     if (sp > 0.0) {
@@ -555,6 +569,13 @@ fn band_wave(px: vec2<f32>) -> vec4<f32> {
         let lit = c0.a * w0 + c1.a * (1.0 - w0);
         let tint = (c0.rgb * c0.a * w0 + c1.rgb * c1.a * (1.0 - w0)) / max(lit, 1e-6);
         col = stroke(col, lit, tint);
+        drawn = true;
+    }
+    // A file held over the window, a drop's latch (a splice in a wind):
+    // the panel, between the rails.
+    let warm = max(HOVER_PANEL * u.w.z, LATCH_PANEL * u.w.w);
+    if (warm > 0.0 && abs(px.y - yc) <= r.w * 0.5 - lw) {
+        col = stroke(col, warm, theme.trace.rgb);
         drawn = true;
     }
     let sp = splices(px);
