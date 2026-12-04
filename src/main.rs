@@ -998,6 +998,12 @@ fn splice_flash_at(t: f32) -> Option<f32> {
     (v >= 0.005).then_some(v)
 }
 
+/// Let go of something big (a decoded track: hundreds of MB) off the
+/// main thread: freeing it is tens of ms, a hitched frame if done here.
+fn let_go<T: Send + 'static>(x: T) {
+    let _ = std::thread::Builder::new().name("let go".into()).spawn(move || drop(x));
+}
+
 /// The tape list's heading, from each track's (artist, album) tags: the
 /// album when every track is tagged with the same one ("Artist — Album"
 /// when they share an artist too); with any doubt (a track untagged, or two
@@ -1440,6 +1446,10 @@ impl App {
     }
 
     fn poll_loading(&mut self) {
+        // Tracks the audio callback let go of: freed off the frame.
+        if let Some(gone) = self.player.as_ref().map(|p| p.sweep()).filter(|g| !g.is_empty()) {
+            let_go(gone);
+        }
         self.poll_tape();
         self.poll_track();
         // Only after the track is in place: for short files the analysis can
@@ -1533,7 +1543,7 @@ impl App {
         let held = self.grab.is_some();
         let want_behind = self.tape_pos.checked_sub(1);
         if self.behind.as_ref().is_some_and(|b| Some(b.index) != want_behind) {
-            self.behind = None;
+            let_go(self.behind.take());
         }
         if let (Some(i), None) = (want_behind, &self.behind) {
             if winding || backwards || settled || held {
@@ -1604,10 +1614,13 @@ impl App {
         if back {
             // The track two ahead now no longer follows (the one just left
             // is next): kept spare, for coming forward again.
-            self.spare = self.next.take().map(|mut n| {
-                n.queued = None;
-                n
-            });
+            let_go(std::mem::replace(
+                &mut self.spare,
+                self.next.take().map(|mut n| {
+                    n.queued = None;
+                    n
+                }),
+            ));
         }
         self.take_up(prep);
         if let Some(g) = &mut self.grab {
@@ -1643,7 +1656,8 @@ impl App {
     fn take_up(&mut self, prep: Prep) {
         // Keep the track being left (see prev).
         if let Some(track) = self.cur_track.take().filter(|_| prep.index != self.tape_pos) {
-            self.prev = Some(self.retire(track));
+            let r = self.retire(track);
+            let_go(self.prev.replace(r));
         }
         self.cur_track = prep.track.clone();
         self.tape_pos = prep.index;
@@ -1794,7 +1808,7 @@ impl App {
         // stopping the stream (adopted when the callback takes it up).
         if let Some(p) = &mut self.player {
             if p.drop_on(track.clone(), from) {
-                self.next = None;
+                let_go(self.next.take());
                 self.dropping = Some(prep);
                 return;
             }
@@ -1802,7 +1816,7 @@ impl App {
         self.player = None; // stop the old stream before opening a new one
         // A queued track belonged to the old stream; decode ahead again
         // (and queue the one behind again, in the new stream).
-        self.next = None;
+        let_go(self.next.take());
         if let Some(b) = &mut self.behind {
             b.queued = None;
         }

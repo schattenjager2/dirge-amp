@@ -524,6 +524,9 @@ struct Shared {
     /// Which way the callback last carried on into a queued track (true:
     /// back into `prev`), for reading positions across the handover.
     went_back: AtomicBool,
+    /// Tracks the callback has let go of, for the app to free (see
+    /// Deck::retire, Player::sweep).
+    graveyard: Mutex<Vec<Arc<Track>>>,
     /// A needle drop onto another track at the stream's rate: (track,
     /// frame), taken up at the start of the next buffer.
     drop: Mutex<Option<(Arc<Track>, f64)>>,
@@ -667,6 +670,7 @@ impl Shared {
             next: Mutex::new(None),
             prev: Mutex::new(None),
             went_back: AtomicBool::new(false),
+            graveyard: Mutex::new(Vec::with_capacity(GRAVES)),
             drop: Mutex::new(None),
             current: Mutex::new((0, track)),
             grab: AtomicBool::new(false),
@@ -898,6 +902,16 @@ impl Player {
     /// Whether the callback has moved on to another track: the queued one
     /// (Gapless, once it's reaching the speakers) or a needle drop's
     /// (Dropped); `track` is then that track. Call once per frame.
+    /// The tracks the callback has let go of, to be freed off the audio
+    /// thread (and off the frame: see main's let_go). Empty mostly.
+    pub fn sweep(&self) -> Vec<Arc<Track>> {
+        let mut g = self.shared.graveyard.lock().unwrap();
+        if g.is_empty() {
+            return Vec::new();
+        }
+        std::mem::replace(&mut *g, Vec::with_capacity(GRAVES))
+    }
+
     pub fn poll_advance(&mut self) -> Advance {
         let snap = *self.shared.clock.lock().unwrap();
         if snap.generation == self.generation {
@@ -1207,7 +1221,14 @@ struct Deck {
     /// them, and the hand's place may be in one of them.
     before: Option<Arc<Track>>,
     after: Option<Arc<Track>>,
+    /// Tracks let go of while the graveyard was busy, to hand over next
+    /// time (see retire).
+    held: Vec<Arc<Track>>,
 }
+
+/// Room kept in the graveyard (and the deck's own hold), so handing a
+/// track over never allocates in the callback.
+const GRAVES: usize = 16;
 
 impl Deck {
     fn new(track: Arc<Track>, shared: &Shared, dev_sr: f64, channels: usize) -> Self {
@@ -1243,6 +1264,23 @@ impl Deck {
             mono: if shared.mono.load(Ordering::Relaxed) { 1.0 } else { 0.0 },
             before: None,
             after: None,
+            held: Vec::with_capacity(GRAVES),
+        }
+    }
+
+    /// A track the callback lets go of: never freed here (a decoded track
+    /// is hundreds of MB, tens of ms to free: the buffer would run dry),
+    /// but handed to the app to free off this thread, or held a moment if
+    /// it's busy taking the last ones.
+    fn retire(&mut self, shared: &Shared, t: Option<Arc<Track>>) {
+        if let Some(t) = t {
+            self.held.push(t);
+        }
+        if self.held.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = shared.graveyard.try_lock() {
+            g.extend(self.held.drain(..));
         }
     }
 
@@ -1276,14 +1314,16 @@ impl Deck {
         let left = std::mem::replace(&mut self.track, t);
         self.total = self.track.frames() as f64;
         self.generation += 1;
-        *other.lock().unwrap() = Some(left.clone());
-        if back {
-            (self.before, self.after) = (None, Some(left));
-        } else {
-            (self.before, self.after) = (Some(left), None);
-        }
+        let gone = other.lock().unwrap().replace(left.clone());
+        self.retire(shared, gone);
+        let (before, after) = if back { (None, Some(left)) } else { (Some(left), None) };
+        let gone = std::mem::replace(&mut self.before, before);
+        self.retire(shared, gone);
+        let gone = std::mem::replace(&mut self.after, after);
+        self.retire(shared, gone);
         shared.went_back.store(back, Ordering::Relaxed);
-        *shared.current.lock().unwrap() = (self.generation, self.track.clone());
+        let gone = std::mem::replace(&mut *shared.current.lock().unwrap(), (self.generation, self.track.clone())).1;
+        self.retire(shared, Some(gone));
         Some(moved)
     }
 
@@ -1299,21 +1339,29 @@ impl Deck {
         // A needle drop onto another track: the platter keeps turning (the
         // speed and the motor carry on), the record under it changes.
         if let Some((t, from)) = shared.drop.try_lock().ok().and_then(|mut d| d.take()) {
-            self.track = t;
+            let gone = std::mem::replace(&mut self.track, t);
+            self.retire(shared, Some(gone));
             self.total = self.track.frames() as f64;
             self.pos = from.clamp(0.0, self.total);
             self.generation += 1;
-            *shared.current.lock().unwrap() = (self.generation, self.track.clone());
+            let gone = std::mem::replace(&mut *shared.current.lock().unwrap(), (self.generation, self.track.clone())).1;
+            self.retire(shared, Some(gone));
             self.edge = 0;
         }
         // The neighbours as queued now (kept if the queue's busy).
-        for (slot, q) in [(&mut self.before, &shared.prev), (&mut self.after, &shared.next)] {
+        let mut gone = [None, None];
+        for (k, (slot, q)) in [(&mut self.before, &shared.prev), (&mut self.after, &shared.next)].into_iter().enumerate() {
             if let Ok(q) = q.try_lock() {
                 if q.as_ref().map(track_id) != slot.as_ref().map(track_id) {
-                    *slot = q.clone();
+                    gone[k] = std::mem::replace(slot, q.clone());
                 }
             }
         }
+        for g in gone {
+            self.retire(shared, g);
+        }
+        // (Any held from a busy moment.)
+        self.retire(shared, None);
         let grab = shared.grab.load(Ordering::Relaxed);
         let (hand_pos, hand_vel, hand_at, hand_id) = *shared.hand.lock().unwrap();
         // The hand's place in this track's frames (it may be given in a
@@ -1910,6 +1958,51 @@ mod tests {
 
     fn hold(sh: &Shared, t: &Arc<Track>, pos: f64, vel: f64) {
         *sh.hand.lock().unwrap() = (pos, vel, Instant::now(), track_id(t));
+    }
+
+    /// Freeing a decoded track (hundreds of MB) takes tens of ms: in the
+    /// audio callback, the buffer would run dry. Whatever it lets go of (a
+    /// neighbour the app has dropped, the track carried on from, one a
+    /// needle drop leaves) waits in the graveyard for the app to free.
+    #[test]
+    fn the_callback_never_frees_a_track() {
+        // Weak handles: a track is freed when its last strong one goes.
+        let (a, b) = spliced(1.0, 1.0);
+        let z = spliced(0.5, 0.5).0;
+        let la = a.frames() as f64;
+        let (mut d, sh) = deck(&a, 1.0);
+        let (wz, wa) = (Arc::downgrade(&z), Arc::downgrade(&a));
+        // z queued behind, b ahead; then the test lets go of its own z
+        // and b (the app having let go): only the deck's side holds them.
+        *sh.prev.lock().unwrap() = Some(z);
+        *sh.next.lock().unwrap() = Some(b);
+        sh.seek.store((la - 2000.0).to_bits(), Ordering::Relaxed);
+        run(&mut d, &sh, 1024);
+        // The app takes z off the queue: the deck's neighbour is its last.
+        drop(sh.prev.lock().unwrap().take());
+        run(&mut d, &sh, 1024);
+        // Played on over the join (b's start), and then the needle dropped
+        // back onto a fresh track: a, b's neighbour, and z are let go of.
+        run(&mut d, &sh, 4096);
+        assert!(!Arc::ptr_eq(&d.track, &a), "carried on into b");
+        drop(a);
+        let fresh = spliced(0.5, 0.5).0;
+        *sh.drop.lock().unwrap() = Some((fresh, 0.0));
+        *sh.prev.lock().unwrap() = None;
+        *sh.next.lock().unwrap() = None;
+        run(&mut d, &sh, 1024);
+        // Nothing the callback let go of was freed in it: each is waiting
+        // in the graveyard (still alive) for the app to free elsewhere.
+        assert!(wz.upgrade().is_some(), "z freed in the callback");
+        let g = sh.graveyard.lock().unwrap();
+        assert!(g.iter().any(|t| Arc::ptr_eq(t, &wz.upgrade().unwrap())), "z not in the graveyard");
+        drop(g);
+        // The app's sweep takes them; once it's let them go, they're gone.
+        let gone: Vec<Arc<Track>> = std::mem::take(&mut *sh.graveyard.lock().unwrap());
+        assert!(!gone.is_empty());
+        drop(gone);
+        drop(d);
+        assert!(wz.upgrade().is_none() && wa.upgrade().is_none(), "freed once let go");
     }
 
     /// A hand scratching over a splice and back: the record runs on across
