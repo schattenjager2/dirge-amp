@@ -170,9 +170,34 @@ const TILT: [f32; 3] = [0.0, 3.0, 4.5];
 const SMOOTHING: [f32; 4] = [0.0, 1.0 / 24.0, 1.0 / 12.0, 1.0 / 6.0];
 const SMOOTHING_NAME: [&str; 4] = ["off", "1/24", "1/12", "1/6"];
 
+/// Beam brightness is the scopes' exposure (the light gathered, times
+/// this), set in thirds of a stop either side of the default, as on a
+/// camera: three presses double it. From -6 to +4 stops.
+const EXPOSURE: f32 = 10.0;
+const BRIGHT_LOW: i32 = -18;
+const BRIGHT_HIGH: i32 = 12;
+
+/// The exposure `thirds` of a stop from the default.
+fn exposure_of(thirds: i32) -> f32 {
+    EXPOSURE * 2f32.powf(thirds as f32 / 3.0)
+}
+
+/// `thirds` of a stop, as shown: "0 stops", "+⅓ stop", "−1 stop", "+1⅔ stops".
+fn stops_text(thirds: i32) -> String {
+    if thirds == 0 {
+        return "0 stops".into();
+    }
+    let sign = if thirds > 0 { "+" } else { "\u{2212}" };
+    let (whole, part) = (thirds.abs() / 3, thirds.abs() % 3);
+    let frac = ["", "\u{2153}", "\u{2154}"][part as usize];
+    let unit = if thirds.abs() <= 3 { "stop" } else { "stops" };
+    if whole == 0 { format!("{sign}{frac} {unit}") } else { format!("{sign}{whole}{frac} {unit}") }
+}
+
 #[derive(Clone)]
 struct Knobs {
-    exposure: f32,
+    /// Beam brightness, in thirds of a stop from the default (exposure_of).
+    bright: i32,
     persistence: usize,
     zoom: usize,
     tilt: usize,
@@ -225,6 +250,48 @@ fn pick<T: Copy + std::fmt::Debug>(all: &[T], name: &str) -> Option<T> {
 fn index_of<T: Copy + Into<f64>>(list: &[T], v: &str) -> Option<usize> {
     let v: f64 = v.parse().ok()?;
     list.iter().position(|x| ((*x).into() - v).abs() < 1e-6)
+}
+
+impl Default for Knobs {
+    fn default() -> Self {
+        Knobs {
+            bright: 0,
+            persistence: 1,
+            zoom: 0,
+            tilt: 2,
+            smoothing: 0,
+            grid: true,
+            layout: LayoutMode::Both,
+            left: LeftPanel::Goniometer,
+            delay: 2,
+            right: RightPanel::Spectrum,
+            timebase: 2,
+            span: 1,
+            trigger: Trigger::Free,
+            acquisition: Acquisition::Sample,
+            depth: 1,
+            lanes: Lanes::LeftRight,
+            band: Band::Full,
+            band_low_hz: 246.0,
+            band_high_hz: 2484.0,
+            phosphor: false,
+            theme: Theme::Ice,
+            meters: true,
+            overview: OverviewMode::Dots,
+            overview_span: 2,
+            card: true,
+            metronome: true,
+            bars_res: Resolution::Third,
+            bars_response: Response::Fast,
+            hist_window: 1,
+            hist_scale: hist::Scale::Linear,
+            sync_ms: 0.0,
+            help: false,
+            compact: false,
+            compact_wave: false,
+            level_match: false,
+        }
+    }
 }
 
 impl Knobs {
@@ -293,7 +360,7 @@ impl Knobs {
             format!("phosphor {}", on(self.phosphor)),
             format!("persistence_ms {}", (PERSISTENCE[self.persistence] * 1000.0).round()),
             format!("zoom {}", ZOOM[self.zoom]),
-            format!("brightness {:.4}", self.exposure),
+            format!("brightness_thirds {}", self.bright),
             format!("tilt {}", TILT[self.tilt]),
             format!("smoothing {}", SMOOTHING_NAME[self.smoothing]),
             format!("grid {}", on(self.grid)),
@@ -365,10 +432,17 @@ impl Knobs {
                 self.persistence = index_of(&ms, v).unwrap_or(self.persistence)
             }
             "zoom" => self.zoom = index_of(&ZOOM, v).unwrap_or(self.zoom),
+            "brightness_thirds" => {
+                if let Ok(t) = v.parse::<i32>() {
+                    self.bright = t.clamp(BRIGHT_LOW, BRIGHT_HIGH);
+                }
+            }
+            // (Saved before the steps were stops: the exposure itself, to
+            // the nearest third of a stop.)
             "brightness" => {
                 if let Ok(x) = v.parse::<f32>() {
                     if x.is_finite() && x > 0.0 {
-                        self.exposure = x;
+                        self.bright = ((3.0 * (x / EXPOSURE).log2()).round() as i32).clamp(BRIGHT_LOW, BRIGHT_HIGH);
                     }
                 }
             }
@@ -1324,43 +1398,7 @@ impl App {
             saved_settings: String::new(),
             settings_changed: None,
             stats: std::env::var_os("DIRGE_STATS").map(|_| (Instant::now(), 0, 0.0, 0.0)),
-            k: Knobs {
-                exposure: 10.0,
-                persistence: 1,
-                zoom: 0,
-                tilt: 2,
-                smoothing: 0,
-                grid: true,
-                layout: LayoutMode::Both,
-                left: LeftPanel::Goniometer,
-                delay: 2,
-                right: RightPanel::Spectrum,
-                timebase: 2,
-                span: 1,
-                trigger: Trigger::Free,
-                acquisition: Acquisition::Sample,
-                depth: 1,
-                lanes: Lanes::LeftRight,
-                band: Band::Full,
-                band_low_hz: 246.0,
-                band_high_hz: 2484.0,
-                phosphor: false,
-                theme: Theme::Ice,
-                meters: true,
-                overview: OverviewMode::Dots,
-                overview_span: 2,
-                card: true,
-                metronome: true,
-                bars_res: Resolution::Third,
-                bars_response: Response::Fast,
-                hist_window: 1,
-                hist_scale: hist::Scale::Linear,
-                sync_ms: 0.0,
-                help: false,
-                compact: false,
-                compact_wave: false,
-                level_match: false,
-            },
+            k: Knobs::default(),
         }
     }
 
@@ -2427,8 +2465,8 @@ impl App {
             }
             Key::Named(NamedKey::ArrowUp) if self.cue.is_some() => self.move_cue(-1),
             Key::Named(NamedKey::ArrowDown) if self.cue.is_some() => self.move_cue(1),
-            Key::Named(NamedKey::ArrowUp) => self.k.exposure *= 1.25,
-            Key::Named(NamedKey::ArrowDown) => self.k.exposure /= 1.25,
+            Key::Named(NamedKey::ArrowUp) => self.k.bright = (self.k.bright + 1).min(BRIGHT_HIGH),
+            Key::Named(NamedKey::ArrowDown) => self.k.bright = (self.k.bright - 1).max(BRIGHT_LOW),
             Key::Named(NamedKey::Tab) => self.k.layout = self.k.layout.next(),
             Key::Character(c) => self.command(c.as_str()),
             _ => {}
@@ -3406,7 +3444,7 @@ impl App {
             decay: advanced.then(|| (-dt / PERSISTENCE[self.k.persistence]).exp()),
             clear_gonio: std::mem::take(&mut self.clear_gonio),
             sigma: 2.5,
-            exposure: self.k.exposure,
+            exposure: exposure_of(self.k.bright),
             zoom: ZOOM[self.k.zoom],
             corr,
             spectrum: &self.spec_cols,
@@ -3603,7 +3641,7 @@ impl App {
                 RightPanel::Bars => "bars (RTA)",
             })),
             ("", "".into()),
-            ("↑ ↓", format!("brightness    {:.1}", k.exposure)),
+            ("↑ ↓", format!("brightness    {}", stops_text(k.bright))),
             ("p", format!("persistence   {:.0} ms", PERSISTENCE[k.persistence] * 1000.0)),
             ("z", format!("zoom          {}x", ZOOM[k.zoom])),
             ("b", if k.right == RightPanel::Bars {
@@ -4120,5 +4158,33 @@ mod strobe_tests {
             // On the normal row it races (here, past what a strobe can show).
             assert!(drift(r, 1.0).abs() > 0.1, "{p:?} still on the 1x row");
         }
+    }
+}
+
+#[cfg(test)]
+mod brightness_tests {
+    use super::*;
+
+    #[test]
+    fn brightness_in_stops() {
+        let t: Vec<String> = [0, 1, 2, 3, 4, -1, -3, -10, 12].iter().map(|&k| stops_text(k)).collect();
+        assert_eq!(t, ["0 stops", "+\u{2153} stop", "+\u{2154} stop", "+1 stop", "+1\u{2153} stops", "\u{2212}\u{2153} stop", "\u{2212}1 stop", "\u{2212}3\u{2153} stops", "+4 stops"]);
+        // Three presses, twice the light.
+        assert!((exposure_of(3) / exposure_of(0) - 2.0).abs() < 1e-5);
+        assert_eq!(exposure_of(0), EXPOSURE);
+    }
+
+    #[test]
+    fn old_brightness_snaps_to_a_third() {
+        let mut k = Knobs::default();
+        for (old, thirds) in [("10.0000", 0), ("12.5000", 1), ("0.9000", -10), ("8.0000", -1), ("1e9", BRIGHT_HIGH), ("0.0001", BRIGHT_LOW), ("nan", -1)] {
+            k.bright = -1;
+            k.apply("brightness", old);
+            assert_eq!(k.bright, thirds, "{old}");
+        }
+        k.apply("brightness_thirds", "-7");
+        assert_eq!(k.bright, -7);
+        k.apply("brightness_thirds", "99");
+        assert_eq!(k.bright, BRIGHT_HIGH);
     }
 }

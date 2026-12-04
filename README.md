@@ -58,7 +58,7 @@ is supersampled and the look doesn't change with window size.
 | j | file card on/off |
 | x | metronome on/off: a ball meeting a wall on every beat of the measured grid |
 | k | keep: add / remove the track on today's shortlist (M3U8) |
-| up / down | beam brightness |
+| up / down | beam brightness: thirds of a stop either side of the default (three presses, twice the light), from −6 to +4 stops |
 | z | zoom 1x / 2x / 4x (both scopes) |
 | p | persistence 15 / 35 / 100 / 300 ms |
 | t | spectrum tilt 0 / 3 / 4.5 dB/oct |
