@@ -224,6 +224,14 @@ by what's sounding, so a kick, a hat and a vocal read at a glance.
   alike): that's what the lanes are for. Themes with distinct band colours
   (Stereo Pair, Plotter) show it most; single-colour phosphors show the
   balance as a shade.
+- With the grid on (`g`), the strip is ruled like chart paper: rails at
+  full scale top and bottom (a brickwalled master presses against them),
+  and timing marks hanging off them, fixed to the tape so they scroll with
+  it. They count from each track's own start, as the card's clock does: a
+  short tick every second (2 s at the 1-minute span, 5 s at 2 minutes) and
+  a long one every 10 s (30 s at 2 minutes); at a splice the next track's
+  start afresh, and the leader has none. In a wind or under the hand they
+  show the tape's speed even through silence.
 
 ### Frequency bands
 

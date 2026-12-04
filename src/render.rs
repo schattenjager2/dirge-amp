@@ -273,8 +273,12 @@ pub struct OverviewView<'a> {
     pub travel: f32,
     /// Three-band lanes (cols: low, mid, high, has audio) instead of dots.
     pub bands: bool,
-    /// With `bands`: the three drawn layered in one waveform, not in lanes.
+    /// The waveform instead (cols: two vec4s a column, meters::wave_columns).
     pub wave: bool,
+    /// The waveform's timing marks: where the track at the strip's left
+    /// edge started (columns from the needle; -1e9 in the leader), seconds a
+    /// column, and the short and long ticks' spacing (s).
+    pub ruler: [f32; 4],
     /// Splices between tracks in view, in columns from the needle (+:
     /// ahead), each drawn as a hairline (up to OV_SPLICES).
     pub splices: &'a [f32],
@@ -715,14 +719,14 @@ impl Renderer {
         let meter_ubuf = buf("meter u", 160, uni);
         let sg_ubuf = buf("spectrogram u", 80, uni);
         // (64 bytes: rect, p, q, r; the metronome shares the shader.)
-        let ov_ubuf = buf("overview u", 144, uni);
+        let ov_ubuf = buf("overview u", 160, uni);
         // (48 bytes: rect, rule, tape; only the card sets the last two.)
         let card_ubuf = buf("card u", 48, uni);
         let rmap_ubuf = buf("return map labels u", 48, uni);
         let ov_text_ubuf = buf("band lane labels u", 48, uni);
         let scope_text_ubuf = buf("scope readout u", 48, uni);
-        let metro_ubuf = buf("metronome u", 144, uni);
-        let strobe_ubuf = buf("strobe u", 144, uni);
+        let metro_ubuf = buf("metronome u", 160, uni);
+        let strobe_ubuf = buf("strobe u", 160, uni);
         let strobe_sbuf = buf("strobe data", (STROBE_FLASHES * 16) as u64, wgpu::BufferUsages::STORAGE);
         let strobe_text_ubuf = buf("strobe label u", 48, uni);
         let metro_sbuf = buf("metronome data", (64 * 16) as u64, wgpu::BufferUsages::STORAGE);
@@ -1742,6 +1746,7 @@ impl Renderer {
                     [ov.head.unwrap_or(0.0), ov.head.is_some() as u32 as f32, ov.tail.unwrap_or(0.0), ov.tail.is_some() as u32 as f32],
                     [ov.lamp_test.map_or(0.0, |l| l.0), ov.lamp_test.map_or(0.0, |l| l.1), ov.hover, ov.latch],
                     [ov.lamp_seed as f32, ov.lamp_path.map_or(0.0, |k| k as f32 + 1.0), if ov.bands { 0.0 } else { ov.travel.clamp(-(OV_MARGIN as f32), OV_MARGIN as f32) }, 0.0],
+                    ov.ruler,
                 ]),
             );
             if ov.bands && !ov.wave {

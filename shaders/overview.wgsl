@@ -25,6 +25,7 @@ struct OvU {
     e: vec4<f32>, // the tape's head (x, y: known) and tail (z, w: known), in columns from the needle
     w: vec4<f32>, // x: the lamp test's clock (s; on a cold deck), y: its level (0: none); z: a file held over the window (0-1); w: a drop's latch (the card's, 0-1)
     v: vec4<f32>, // x: the lamp test's shuffle (a whole number under 2^24); y: its path, fixed (0: shuffled); z: the tape's travel over this frame (columns, dots)
+    t: vec4<f32>, // the waveform's timing marks: x: where the track at the left edge started (columns from the needle; -1e9: the leader), y: seconds a column, z: short tick, w: long tick (s)
 };
 @group(0) @binding(0) var<uniform> u: OvU;
 // Columns from (current - visible/2 - 1): (RMS, peak, stereo position, has audio).
@@ -469,6 +470,50 @@ fn wave_at(rel: i32, y: f32, xcol: f32) -> vec4<f32> {
     return vec4<f32>(tint, lit * inten);
 }
 
+// The waveform's timing marks at `px`, `d` px from the rail (negative:
+// inside the strip, toward the centre).
+const TICK_SHORT: f32 = 0.06; // of the strip's height
+const TICK_LONG: f32 = 0.13;
+fn ticks(px: vec2<f32>, d: f32) -> f32 {
+    let r = u.rect;
+    let lw = u.q.x;
+    let len_long = TICK_LONG * r.w;
+    if (d > lw || d < -len_long || u.t.y <= 0.0) {
+        return 0.0;
+    }
+    let xc = r.x + r.z * 0.5;
+    let c = (px.x - xc) / u.p.z;
+    // The start of the track this column is in: the left edge's, or a
+    // splice since; none in the leader, or past the tail.
+    var start = u.t.x;
+    if (u.e.y > 0.5 && c >= u.e.x) {
+        start = max(start, u.e.x);
+    }
+    let k = i32(u.r.y);
+    for (var j = 0; j < 8; j++) {
+        if (j >= k) {
+            break;
+        }
+        let s = select(u.s1[j - 4], u.s0[j], j < 4);
+        if (s <= c) {
+            start = max(start, s);
+        }
+    }
+    if (start < -1e8 || (u.e.w > 0.5 && c > u.e.z)) {
+        return 0.0;
+    }
+    // Seconds into the track; the nearest tick, and how far (px).
+    let secs = (c - start) * u.t.y;
+    let m = round(secs / u.t.z);
+    let dx = abs(secs - m * u.t.z) / u.t.y * u.p.z;
+    let long = abs(m * u.t.z / u.t.w - round(m * u.t.z / u.t.w)) < 1e-3;
+    let len = select(TICK_SHORT * r.w, len_long, long);
+    if (-d > len) {
+        return 0.0;
+    }
+    return cov(dx, lw * 0.5) * select(0.22, 0.32, long);
+}
+
 fn band_wave(px: vec2<f32>) -> vec4<f32> {
     let r = u.rect;
     let pitch = u.p.z;
@@ -479,8 +524,16 @@ fn band_wave(px: vec2<f32>) -> vec4<f32> {
     var col = theme.bg.rgb;
     var drawn = false;
     if (u.q.y > 0.5) {
-        // The centre line.
+        // The centre line; the rails at full scale, top and bottom; and the
+        // timing marks hanging off them, fixed to the tape (they scroll
+        // with it), counted from each track's start as the card's clock
+        // is, a short tick every u.t.z s and a long one every u.t.w s.
         col = stroke(col, cov(px.y - yc, lw * 0.35) * 0.10, theme.grid.rgb);
+        let half = r.w * 0.5 - lw;
+        let rail = cov(abs(px.y - yc) - half, lw * 0.5);
+        col = stroke(col, rail * 0.20, theme.grid.rgb);
+        let tk = ticks(px, abs(px.y - yc) - half);
+        col = stroke(col, tk, theme.grid.rgb);
         drawn = true;
     }
     // A file held over the window, a drop's latch: the centre line answers,

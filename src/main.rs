@@ -100,6 +100,9 @@ const TIMEBASE_MS: [f64; 5] = [5.0, 10.0, 20.0, 50.0, 100.0];
 const DEPTH: [u32; 4] = [4, 16, 64, 256];
 const SPAN_S: [f64; 4] = [5.0, 10.0, 20.0, 60.0];
 const OVERVIEW_S: [f64; 4] = [15.0, 30.0, 60.0, 120.0];
+/// The waveform's timing marks for each span (s): a short tick every
+/// first, a long one every second, counted from each track's start.
+const WAVE_TICK_S: [[f32; 2]; 4] = [[1.0, 10.0], [1.0, 10.0], [2.0, 10.0], [5.0, 30.0]];
 /// The overview's columns never get finer than this many of the
 /// analysis's blocks (meters::BLOCK_SECS) each: finer, neighbouring columns
 /// would hold one block or two by the arithmetic, a texture that isn't the
@@ -2942,6 +2945,8 @@ impl App {
         let mut ov_ends: (Option<f32>, Option<f32>) = (None, None);
         let mut ov_bands = false;
         let mut ov_wave = false;
+        // (The waveform's timing marks: see below; none by default.)
+        let mut ov_ruler = [-1e9, 0.0, 0.0, 0.0];
         let mut ov_n = 0;
         let mut metro_on = false;
         let mut tape_secs: Option<f64> = None;
@@ -3138,6 +3143,17 @@ impl App {
                     .filter(|&&(i, s, _)| i > 0 && ((s - t) / dt).abs() < (n / 2 + 1) as f64)
                     .map(|&(_, s, _)| ((s - t) / dt) as f32)
                     .collect();
+                // The waveform's timing marks count from each track's own
+                // start: where the track at the strip's left edge began, in
+                // columns from the needle (the shader takes the splices
+                // from there on). In the leader, before the tape's head,
+                // none.
+                if wave {
+                    let left = t - (n / 2 + 2) as f64 * dt;
+                    let start = all.iter().filter(|&&(_, s, _)| s <= left).last().map(|&(_, s, _)| ((s - t) / dt) as f32);
+                    let [tick, long] = WAVE_TICK_S[self.k.overview_span];
+                    ov_ruler = [start.unwrap_or(-1e9), dt as f32, tick, long];
+                }
                 // The mark, in columns from the needle, where it's on the
                 // panel (its track's place on the tape known).
                 // The tape's head and tail (the first track's start, the
@@ -3484,7 +3500,7 @@ impl App {
             clear_scope,
             mid_side: self.k.lanes != Lanes::LeftRight,
             theme: self.k.theme,
-            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, travel: ov_travel, bands: ov_bands, wave: ov_wave, warm: ov_warm, lamp_test, lamp_seed: self.lamp_seed, lamp_path: self.lamp_path, hover: self.drag_glow, latch: ov_latch, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
+            overview: ov_frac.map(|frac| OverviewView { cols: &self.ov_cols, n: ov_n, frac, travel: ov_travel, bands: ov_bands, wave: ov_wave, ruler: ov_ruler, warm: ov_warm, lamp_test, lamp_seed: self.lamp_seed, lamp_path: self.lamp_path, hover: self.drag_glow, latch: ov_latch, splices: &ov_splices, mark: ov_mark, head: ov_ends.0, tail: ov_ends.1 }),
             // With no tape the metronome stands cold: unlit dots, its walls
             // and resting ball dark, as the strobe's lamp and the bars are.
             metro: if metro_on {
