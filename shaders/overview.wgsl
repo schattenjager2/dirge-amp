@@ -68,9 +68,11 @@ const HOVER_PANEL: f32 = 0.016;
 // path: rows (along the top, back along the next, on down),
 // diagonals (the zigzag a JPEG block is scanned in: slanting strokes between
 // the top and bottom edges, working across), a spiral (in, ring by ring, to
-// the middle), columns (down one, up the next, across), a meander, a stitch
-// and a worm (see path_strips, path_worm), shuffled: each round plays all
-// seven in a fresh order, never the same one twice running.
+// the middle), columns (down one, up the next, across), a meander and a
+// stitch (see path_strips), shuffled: each round plays all six in a fresh
+// order, never the same one twice running. (A seventh, the worm (path_worm,
+// path 6), is shelved: out of the shuffle, kept, and still played when held
+// for testing.)
 // Every path has every lamp on it once, so every pattern takes the same time.
 const WALK_ROW_S: f32 = 1.2;    // one row's walk, whatever its length
 const WALK_REST_S: f32 = 1.4;   // dark between passes, at the top
@@ -210,7 +212,8 @@ fn path_worm(x: i32, y: i32, w: i32, h: i32, round: i32) -> i32 {
     return i32(cols[base + 1 + i / 4][i % 4]);
 }
 
-const PATHS: i32 = 7;
+// The paths shuffled (the worm, path 6, isn't one of them: see above).
+const PATHS: i32 = 6;
 
 fn lamp_hash(x: u32) -> u32 {
     var h = x * 747796405u + 2891336453u;
@@ -220,8 +223,8 @@ fn lamp_hash(x: u32) -> u32 {
 
 // Round `r`'s order of the paths: a shuffle drawn from the seed (fresh
 // bits for each draw).
-fn lamp_round(r: i32) -> array<i32, 7> {
-    var order = array<i32, 7>(0, 1, 2, 3, 4, 5, 6);
+fn lamp_round(r: i32) -> array<i32, 6> {
+    var order = array<i32, 6>(0, 1, 2, 3, 4, 5);
     var h = lamp_hash(u32(r) ^ lamp_hash(u32(u.v.x)));
     for (var i = PATHS - 1; i > 0; i--) {
         h = lamp_hash(h);

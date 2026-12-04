@@ -101,7 +101,9 @@ const WORM_SLOT: usize = 1 + WORM_MAX / 4;
 /// (WALK_ROW_S, WALK_REST_S, PATHS): to tell which round is playing.
 const LAMP_ROW_S: f32 = 1.2;
 const LAMP_REST_S: f32 = 1.4;
-const LAMP_PATHS: i64 = 7;
+const LAMP_PATHS: i64 = 6;
+/// The worm's path number (shelved: played only when held, lamppath:6).
+const WORM_PATH: u32 = 6;
 /// Waveform scope: full scale as a fraction of each lane's half-height.
 pub const WAVE_HEADROOM: f32 = 0.88;
 /// The 1-bit theme's pixel: as big as a 1080-line display's (blocks of
@@ -1728,7 +1730,8 @@ impl Renderer {
             }
             let n = ov.cols.len().min(if ov.wave { 2 * (cols + 3 + 2 * WAVE_MARGIN) } else { cols + 3 + if ov.bands { 0 } else { 2 * OV_MARGIN } });
             self.queue.write_buffer(&self.ov_sbuf, 0, bytes(&ov.cols[..n]));
-            if let (Some((clock, _)), false) = (ov.lamp_test, ov.bands) {
+            // (Worms only for the worm, held: it's out of the shuffle.)
+            if let (Some((clock, _)), false, Some(WORM_PATH)) = (ov.lamp_test, ov.bands, ov.lamp_path) {
                 // (As the shader counts them: the whole columns that fit.)
                 let m = (rect[2] * 0.5 / pitch).floor() as usize;
                 lamp_grid = Some((2 * m, rows.max(1) as usize, clock, ov.lamp_seed));
