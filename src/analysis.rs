@@ -66,11 +66,25 @@ pub struct Heard<'a> {
     pub end: i64,
     pub rate: f64,
     pub limit: f64,
+    /// The tracks spliced before and after it on the tape, where the
+    /// player has them: a window reaching across a join reads on into the
+    /// neighbour, as the speakers do, rather than into silence.
+    pub before: Option<&'a Track>,
+    pub after: Option<&'a Track>,
 }
 
 impl Frames for Heard<'_> {
     fn frame(&self, i: i64) -> (f32, f32) {
-        if i >= self.end { (0.0, 0.0) } else { self.track.frame(i) }
+        let n = self.track.frames() as i64;
+        if i >= self.end {
+            (0.0, 0.0)
+        } else if i < 0 {
+            self.before.map_or((0.0, 0.0), |t| t.frame(t.frames() as i64 + i))
+        } else if i >= n {
+            self.after.map_or((0.0, 0.0), |t| t.frame(i - n))
+        } else {
+            self.track.frame(i)
+        }
     }
 }
 
@@ -567,7 +581,7 @@ mod tests {
         let sr = 48000;
         for s in [0.92f32, 1.08] {
             let t = sine(1000.0 / s, 0.5, sr, 1.0);
-            let heard = Heard { track: &t, end: i64::MAX, rate: sr as f64 * s as f64, limit: f64::INFINITY };
+            let heard = Heard { track: &t, end: i64::MAX, rate: sr as f64 * s as f64, limit: f64::INFINITY, before: None, after: None };
             let mut a = Spectrum::new(8192, 4, 1600);
             a.tilt = 0.0;
             a.update(&heard, 24000.0, 1.0);
@@ -587,7 +601,7 @@ mod tests {
     #[test]
     fn spectrum_at_a_crawl() {
         let t = sine(10000.0, 0.5, 48000, 1.0);
-        let heard = Heard { track: &t, end: i64::MAX, rate: 48000.0 * 0.06, limit: f64::INFINITY };
+        let heard = Heard { track: &t, end: i64::MAX, rate: 48000.0 * 0.06, limit: f64::INFINITY, before: None, after: None };
         let mut a = Spectrum::new(8192, 4, 1600);
         a.update(&heard, 24000.0, 1.0);
         // 10 kHz in the file is heard at 600 Hz; 5 kHz and up is empty.

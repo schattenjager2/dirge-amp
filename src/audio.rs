@@ -532,9 +532,11 @@ struct Shared {
     /// A hand is on the record: the platter follows `hand` instead of the
     /// motor.
     grab: AtomicBool,
-    /// Where the hand holds the record (frames), its velocity (frames/s),
-    /// and when that was measured.
-    hand: Mutex<(f64, f64, Instant)>,
+    /// Where the hand holds the record (frames of the track named last,
+    /// by its address: across a splice the callback may be on a
+    /// neighbour already), its velocity (frames/s), and when that was
+    /// measured.
+    hand: Mutex<(f64, f64, Instant, usize)>,
     stats: StreamStats,
 }
 
@@ -668,7 +670,7 @@ impl Shared {
             drop: Mutex::new(None),
             current: Mutex::new((0, track)),
             grab: AtomicBool::new(false),
-            hand: Mutex::new((0.0, 0.0, Instant::now())),
+            hand: Mutex::new((0.0, 0.0, Instant::now(), 0)),
             stats: StreamStats::new(),
         }
     }
@@ -779,6 +781,11 @@ pub struct Player {
     drop_from: f64,
     shared: Arc<Shared>,
     _stream: cpal::Stream,
+}
+
+/// A track's identity, for telling which one a position refers to.
+fn track_id(t: &Arc<Track>) -> usize {
+    Arc::as_ptr(t) as usize
 }
 
 /// What poll_advance saw.
@@ -897,6 +904,12 @@ impl Player {
             return Advance::None;
         }
         let (generation, track) = self.shared.current.lock().unwrap().clone();
+        if generation == snap.generation && !self.dropping && track_id(&track) == track_id(&self.track) {
+            // Over a splice and back again (a hand on the record, rocking
+            // across it) since the last look: still this track.
+            self.generation = generation;
+            return Advance::None;
+        }
         let heard = snap.pos + (self.elapsed(&snap) - snap.latency) * track.sample_rate as f64 * snap.speed;
         // (Until the new track's first sample, or last one going back,
         // reaches the speakers, it's still the old one's.)
@@ -922,6 +935,62 @@ impl Player {
             && self.audible_pos() >= self.track.frames() as f64 - 1.0
     }
 
+    /// What to add to a position the callback gives (frames of the track
+    /// it's on) for this one's frames: 0 while it's on this track; across a
+    /// splice the app hasn't caught up with yet, this track's length (the
+    /// callback's gone on into the next) or less the track before's (gone
+    /// back into it).
+    fn engine_offset(&self, snap: &ClockSnap) -> f64 {
+        if snap.generation == self.generation {
+            return 0.0;
+        }
+        let (generation, track) = self.shared.current.lock().unwrap().clone();
+        if generation != snap.generation || track_id(&track) == track_id(&self.track) {
+            return 0.0;
+        }
+        if self.shared.went_back.load(Ordering::Relaxed) { -(track.frames() as f64) } else { self.track.frames() as f64 }
+    }
+
+    /// How far a hand can take the record, in this track's frames: on
+    /// across a splice into a neighbour the callback has queued (or is on
+    /// already), else to this track's ends.
+    pub fn reach(&self) -> (f64, f64) {
+        let len = |q: &Mutex<Option<Arc<Track>>>| q.lock().unwrap().as_ref().map(|t| (track_id(t), t.frames() as f64));
+        let (_, cur) = self.shared.current.lock().unwrap().clone();
+        let me = self.track.frames() as f64;
+        let (before, after) = (len(&self.shared.prev), len(&self.shared.next));
+        if track_id(&cur) == track_id(&self.track) {
+            (-before.map_or(0.0, |b| b.1), me + after.map_or(0.0, |a| a.1))
+        } else if before.is_some_and(|b| b.0 == track_id(&self.track)) {
+            // The callback's gone on into the next track.
+            (0.0, me + cur.frames() as f64)
+        } else if after.is_some_and(|a| a.0 == track_id(&self.track)) {
+            // ... or back into the one before.
+            (-(cur.frames() as f64), me)
+        } else {
+            (0.0, me)
+        }
+    }
+
+    /// The tracks spliced either side of this one, as the callback has
+    /// them (queued, or on one already across a splice the app hasn't
+    /// caught up with): what's heard on across a join.
+    pub fn neighbours(&self) -> (Option<Arc<Track>>, Option<Arc<Track>>) {
+        let (_, cur) = self.shared.current.lock().unwrap().clone();
+        let before = self.shared.prev.lock().unwrap().clone();
+        let after = self.shared.next.lock().unwrap().clone();
+        let me = track_id(&self.track);
+        if track_id(&cur) == me {
+            (before, after)
+        } else if before.as_ref().is_some_and(|t| track_id(t) == me) {
+            (None, Some(cur))
+        } else if after.as_ref().is_some_and(|t| track_id(t) == me) {
+            (Some(cur), None)
+        } else {
+            (None, None)
+        }
+    }
+
     fn elapsed(&self, snap: &ClockSnap) -> f64 {
         Instant::now().duration_since(snap.at).as_secs_f64()
     }
@@ -940,7 +1009,7 @@ impl Player {
     /// moving it (frames/s; negative = backwards). The audio callback steers
     /// the platter after it sample by sample.
     pub fn set_hand(&self, pos: f64, vel: f64) {
-        *self.shared.hand.lock().unwrap() = (pos, vel, Instant::now());
+        *self.shared.hand.lock().unwrap() = (pos, vel, Instant::now(), track_id(&self.track));
     }
 
     /// Where the callback is reading now (frames), without the output
@@ -950,7 +1019,7 @@ impl Player {
         if snap.generation != self.generation && self.dropping {
             return self.drop_from;
         }
-        snap.pos + self.elapsed(&snap) * self.track.sample_rate as f64 * snap.speed
+        snap.pos + self.elapsed(&snap) * self.track.sample_rate as f64 * snap.speed + self.engine_offset(&snap)
     }
 
     /// Whether the speakers are getting silence: paused, stopped at the
@@ -1039,18 +1108,15 @@ impl Player {
             // needle is where it was lifted.
             return self.drop_from;
         }
-        let mut p = snap.pos + (self.elapsed(&snap) - snap.latency) * sr * snap.speed;
-        if snap.generation != self.generation {
-            // The callback has moved on to the queued track, but its first
-            // samples haven't reached the speakers yet: still the old tail
-            // (going back, the old head: before this track's start).
-            if self.shared.went_back.load(Ordering::Relaxed) {
-                p -= self.shared.current.lock().unwrap().1.frames() as f64;
-            } else {
-                p += self.track.frames() as f64;
-            }
-        }
-        p.clamp(0.0, self.track.frames() as f64)
+        // (The callback may have moved on across a splice whose first
+        // samples haven't reached the speakers yet: still the old tail, or
+        // going back, the old head, before this track's start.)
+        let p = snap.pos + (self.elapsed(&snap) - snap.latency) * sr * snap.speed + self.engine_offset(&snap);
+        // (On past the track's ends into a neighbour the player has, so a
+        // place read just as the record crosses a splice runs on through
+        // it rather than standing at the join for a moment.)
+        let (lo, hi) = self.reach();
+        p.clamp(lo, hi)
     }
 }
 
@@ -1131,6 +1197,11 @@ struct Deck {
     /// moving over MONO_RAMP_S so the switch never clicks. At 0 the stage
     /// steps aside (bit-exact).
     mono: f64,
+    /// The tracks spliced before and after this one, as queued (taken up
+    /// at each buffer): across a join, the interpolator reads on into
+    /// them, and the hand's place may be in one of them.
+    before: Option<Arc<Track>>,
+    after: Option<Arc<Track>>,
 }
 
 impl Deck {
@@ -1165,28 +1236,50 @@ impl Deck {
             gain_target: f64::from_bits(shared.gain.load(Ordering::Relaxed)),
             gain_step: 0.0,
             mono: if shared.mono.load(Ordering::Relaxed) { 1.0 } else { 0.0 },
+            before: None,
+            after: None,
+        }
+    }
+
+    /// Where the hand's frames are, in this track's: 0 for this track, less
+    /// the one before's length if they're the one before's, plus this
+    /// one's if they're the one after's (None: none of these).
+    fn hand_offset(&self, id: usize) -> Option<f64> {
+        if id == track_id(&self.track) {
+            Some(0.0)
+        } else if let Some(t) = self.before.as_ref().filter(|t| track_id(t) == id) {
+            Some(-(t.frames() as f64))
+        } else if self.after.as_ref().is_some_and(|t| track_id(t) == id) {
+            Some(self.total)
+        } else {
+            None
         }
     }
 
     /// Past this track's end (or, `back`, before its start): carry straight
     /// on into the track queued that way, the position running on across
-    /// the join, sample for sample. The queue the other way is cleared (it
-    /// followed the old track). False if nothing's queued.
-    fn carry(&mut self, shared: &Shared, back: bool) -> bool {
+    /// the join, sample for sample. The track left becomes the one queued
+    /// the other way (it's the neighbour on that side now), so the record
+    /// can go straight back across. Returns how far positions moved (add
+    /// it to a position in the old track's frames for the new one's), or
+    /// None if nothing's queued.
+    fn carry(&mut self, shared: &Shared, back: bool) -> Option<f64> {
         let (this, other) = if back { (&shared.prev, &shared.next) } else { (&shared.next, &shared.prev) };
-        let Some(t) = this.try_lock().ok().and_then(|mut q| q.take()) else { return false };
-        if back {
-            self.pos += t.frames() as f64;
-        } else {
-            self.pos -= self.total;
-        }
-        self.track = t;
+        let t = this.try_lock().ok().and_then(|mut q| q.take())?;
+        let moved = if back { t.frames() as f64 } else { -self.total };
+        self.pos += moved;
+        let left = std::mem::replace(&mut self.track, t);
         self.total = self.track.frames() as f64;
         self.generation += 1;
-        *other.lock().unwrap() = None;
+        *other.lock().unwrap() = Some(left.clone());
+        if back {
+            (self.before, self.after) = (None, Some(left));
+        } else {
+            (self.before, self.after) = (Some(left), None);
+        }
         shared.went_back.store(back, Ordering::Relaxed);
         *shared.current.lock().unwrap() = (self.generation, self.track.clone());
-        true
+        Some(moved)
     }
 
     /// Fill one output buffer (interleaved, `channels` per frame). `now` is
@@ -1208,8 +1301,20 @@ impl Deck {
             *shared.current.lock().unwrap() = (self.generation, self.track.clone());
             self.edge = 0;
         }
+        // The neighbours as queued now (kept if the queue's busy).
+        for (slot, q) in [(&mut self.before, &shared.prev), (&mut self.after, &shared.next)] {
+            if let Ok(q) = q.try_lock() {
+                if q.as_ref().map(track_id) != slot.as_ref().map(track_id) {
+                    *slot = q.clone();
+                }
+            }
+        }
         let grab = shared.grab.load(Ordering::Relaxed);
-        let (hand_pos, hand_vel, hand_at) = *shared.hand.lock().unwrap();
+        let (hand_pos, hand_vel, hand_at, hand_id) = *shared.hand.lock().unwrap();
+        // The hand's place in this track's frames (it may be given in a
+        // neighbour's: the app catches up with a crossing a frame later).
+        // Not one of these tracks: hold the record where it is.
+        let mut hand_off = self.hand_offset(hand_id);
         let file_sr = self.track.sample_rate as f64;
         let playing = shared.playing.load(Ordering::Relaxed);
         let vs = f64::from_bits(shared.varispeed.load(Ordering::Relaxed));
@@ -1290,8 +1395,10 @@ impl Deck {
                 // Where the hand is now (extrapolated a little past its last
                 // reading), and the speed that keeps up with it.
                 let ahead = (ahead0 + n as f64 / self.dev_sr).min(HAND_AHEAD_S);
-                let target = hand_pos + hand_vel * ahead;
-                let want = (hand_vel + (target - self.pos) / HAND_CATCH_S) / file_sr;
+                let want = match hand_off {
+                    Some(off) => (hand_vel + (hand_pos + off + hand_vel * ahead - self.pos) / HAND_CATCH_S) / file_sr,
+                    None => 0.0,
+                };
                 self.speed += (want.clamp(-MAX_SPEED, MAX_SPEED) - self.speed) * self.hand_k;
             } else if self.winding {
                 self.wind_a += (wind - self.wind_a) * wind_k;
@@ -1333,7 +1440,7 @@ impl Deck {
                 } else {
                     // (Past the hand's limit only while the heads lift off
                     // a fast wind: the filter held there, fading out.)
-                    self.interp.at(&self.track, pos, step * speed.clamp(-MAX_SPEED, MAX_SPEED))
+                    self.interp.at_seam(&self.track, self.before.as_deref(), self.after.as_deref(), pos, step * speed.clamp(-MAX_SPEED, MAX_SPEED))
                 };
                 let g = ((speed.abs() / QUIET_SPEED).min(1.0) * self.heads) as f32;
                 self.pos += step * speed;
@@ -1341,22 +1448,38 @@ impl Deck {
                     // On into the queued track either way at speed,
                     // gaplessly; with nothing queued, the track's edge.
                     if self.pos < 0.0 {
-                        if !self.carry(shared, true) {
+                        if self.carry(shared, true).is_none() {
                             self.pos = 0.0;
                             self.edge = -1;
                             self.speed = 0.0;
                         }
                     } else if self.pos >= self.total {
-                        if !self.carry(shared, false) {
+                        if self.carry(shared, false).is_none() {
                             self.pos = self.total;
                             self.edge = 1;
                             self.speed = 0.0;
                         }
                     }
                 } else if grab || self.spinning_up {
-                    // Under the hand (or while the motor ramps) the record
-                    // stays on this track; the motor stops it at either end.
-                    let held = self.pos.clamp(0.0, (self.total - 1.0).max(0.0));
+                    // Under the hand (or coasting from a throw, or while the
+                    // motor ramps): across a splice into the neighbour, as
+                    // the tape runs, the hand's place moving with it; with
+                    // none there, held at the end (the motor stops it).
+                    let across = if self.pos < 0.0 {
+                        self.carry(shared, true)
+                    } else if self.pos >= self.total {
+                        self.carry(shared, false)
+                    } else {
+                        None
+                    };
+                    if let (Some(moved), Some(off)) = (across, hand_off.as_mut()) {
+                        *off += moved;
+                    }
+                    // (Up to the last frame, where nothing follows; with a
+                    // track after, on up to the join itself, slowly or not:
+                    // the interpolator reads across it.)
+                    let top = if self.after.is_some() { self.total } else { (self.total - 1.0).max(0.0) };
+                    let held = self.pos.clamp(0.0, top);
                     if held != self.pos && !grab {
                         self.speed = 0.0;
                         self.spinning_up = false;
@@ -1370,7 +1493,7 @@ impl Deck {
                     // gaplessly. Otherwise the record stops at the start;
                     // with a track before it, it waits there for that one
                     // (the edge).
-                    if !self.carry(shared, true) {
+                    if self.carry(shared, true).is_none() {
                         self.pos = 0.0;
                         self.speed = 0.0;
                         if shared.more_behind.load(Ordering::Relaxed) {
@@ -1379,7 +1502,7 @@ impl Deck {
                     }
                 } else if self.pos >= self.total {
                     // Gapless: carry straight on into the queued track.
-                    if !self.carry(shared, false) {
+                    if self.carry(shared, false).is_none() {
                         self.speed = 0.0;
                     }
                 }
@@ -1732,7 +1855,8 @@ mod tests {
 
     /// Backwards past a track's start with the track before queued: the
     /// record runs on into its end sample for sample, no gap, no edge; the
-    /// track that was queued ahead is let go (it followed the old one).
+    /// track that was queued ahead is let go (it followed the old one): the
+    /// track left is queued ahead instead.
     #[test]
     fn reverse_runs_back_gaplessly() {
         let a = track(|i| ((i % 101) as f32 / 101.0) - 0.5, 0.5);
@@ -1753,9 +1877,214 @@ mod tests {
         }
         assert_eq!(sh.current.lock().unwrap().0, 1);
         assert!(sh.went_back.load(Ordering::Relaxed));
-        assert!(sh.next.lock().unwrap().is_none());
+        // The track left (b) is the one after now, in c's place (c followed
+        // b, not a).
+        assert!(Arc::ptr_eq(sh.next.lock().unwrap().as_ref().unwrap(), &b));
         assert_eq!(sh.edge.load(Ordering::Relaxed), 0);
         assert!(sh.playing.load(Ordering::Relaxed));
+    }
+
+    /// A 220 Hz tone that runs on across the join between `a` (`sa` s) and
+    /// `b` (`sb` s), as one recording cut in two.
+    fn spliced(sa: f64, sb: f64) -> (Arc<Track>, Arc<Track>) {
+        spliced_at(220.0, sa, sb)
+    }
+
+    fn spliced_at(f: f64, sa: f64, sb: f64) -> (Arc<Track>, Arc<Track>) {
+        let na = (sa * SR) as usize;
+        let tone = move |i: usize| ((TAU * f * i as f64 / SR).sin() * 0.5) as f32;
+        (track(tone, sa), track(move |i| tone(i + na), sb))
+    }
+
+    /// The biggest jump between neighbouring output samples: the tone at up
+    /// to `speed` moves at most 0.5 * 2 pi * 220 * speed / SR a sample; a
+    /// gap, a jump or a dip into silence at a join is far more.
+    fn worst_step(out: &[f32]) -> f32 {
+        out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max)
+    }
+
+    fn hold(sh: &Shared, t: &Arc<Track>, pos: f64, vel: f64) {
+        *sh.hand.lock().unwrap() = (pos, vel, Instant::now(), track_id(t));
+    }
+
+    /// A hand scratching over a splice and back: the record runs on across
+    /// the join into the next track and back into the first, sample-smooth
+    /// both ways, following the hand given in the first track's frames the
+    /// whole time (as the app gives it until it catches up), each track
+    /// queued on the far side as it's left.
+    #[test]
+    fn hand_scratches_across_a_splice() {
+        let (a, b) = spliced(1.0, 1.0);
+        let la = a.frames() as f64;
+        let (mut d, sh) = deck(&a, 1.0);
+        sh.seek.store((la - 6000.0).to_bits(), Ordering::Relaxed);
+        *sh.next.lock().unwrap() = Some(b.clone());
+        run(&mut d, &sh, 1024);
+        sh.grab.store(true, Ordering::Relaxed);
+        // The hand: from 4000 frames before the join to 8000 past it, and
+        // back, at up to about 2x, a buffer at a time.
+        let mut out = Vec::new();
+        let mut buf = vec![0.0f32; 1024];
+        let start = d.pos;
+        let (mut max_pos, mut back_in_a) = (0.0f64, false);
+        for k in 0..400 {
+            let t = k as f64 * 512.0 / SR;
+            let x = start + 12000.0 * (std::f64::consts::PI * t / 4.6).sin().powi(2) * if t < 4.6 { 1.0 } else { 0.0 };
+            let v = 12000.0 * std::f64::consts::PI / 4.6 * (2.0 * std::f64::consts::PI * t / 4.6).sin();
+            hold(&sh, &a, x.min(start + 12000.0), if t < 4.6 { v } else { 0.0 });
+            d.render(&sh, &mut buf, Instant::now(), 0.0);
+            out.extend(buf.chunks(2).map(|f| f[0]));
+            let in_a = track_id(&d.track) == track_id(&a);
+            let tape = if in_a { d.pos } else { la + d.pos };
+            max_pos = max_pos.max(tape);
+            if !in_a {
+                // Over in b, a is queued behind (to come straight back).
+                assert!(Arc::ptr_eq(sh.prev.lock().unwrap().as_ref().unwrap(), &a));
+            } else if max_pos > la {
+                back_in_a = true;
+                assert!(Arc::ptr_eq(sh.next.lock().unwrap().as_ref().unwrap(), &b));
+            }
+        }
+        assert!(max_pos > la + 4000.0, "reached {max_pos} (join at {la})");
+        assert!(back_in_a, "never came back across");
+        assert!(sh.current.lock().unwrap().0 >= 2);
+        let worst = worst_step(&out);
+        assert!(worst < 0.08, "a jump of {worst} in the output");
+    }
+
+    /// A steady hand drawing the tape through a splice at 1x, either way,
+    /// in buffers of every size the device might use: the platter keeps
+    /// pace the whole way through the join (never stalling, never swinging
+    /// back, the record close behind the hand), and ends up on the far
+    /// side. The hand is given in the starting track's frames throughout.
+    #[test]
+    fn a_steady_hand_through_the_join() {
+        for (back, rate) in [(false, 1.0), (true, 1.0), (false, 0.3), (true, 0.3), (false, 0.05)] {
+            for buf_frames in [128usize, 333, 512, 1024] {
+                let (a, b) = spliced(1.0, 1.0);
+                let la = a.frames() as f64;
+                // Forwards from a into b, or backwards from b into a.
+                let (from, to, start, dir) = if back { (&b, &a, 8000.0, -1.0) } else { (&a, &b, la - 8000.0, 1.0) };
+                let (mut d, sh) = deck(from, 1.0);
+                sh.seek.store(start.to_bits(), Ordering::Relaxed);
+                if back {
+                    *sh.prev.lock().unwrap() = Some(a.clone());
+                } else {
+                    *sh.next.lock().unwrap() = Some(b.clone());
+                }
+                sh.playing.store(false, Ordering::Relaxed);
+                run(&mut d, &sh, 2048);
+                sh.grab.store(true, Ordering::Relaxed);
+                let mut buf = vec![0.0f32; 2 * buf_frames];
+                let mut hand = start;
+                let mut worst_lag = 0.0f64;
+                let n = (16000.0 / rate) as usize / buf_frames;
+                for k in 0..n {
+                    hand += dir * rate * buf_frames as f64;
+                    hold(&sh, from, hand, dir * rate * SR);
+                    d.render(&sh, &mut buf, Instant::now(), 0.0);
+                    // The record's place in the starting track's frames.
+                    let rec = if Arc::ptr_eq(&d.track, from) { d.pos } else if back { d.pos - la } else { d.pos + la };
+                    if k * buf_frames > 4000 {
+                        assert!(d.speed * dir > 0.7 * rate && d.speed * dir < 1.3 * rate, "back {back}, {rate}x, {buf_frames}-frame buffers: speed {} at {rec}", d.speed);
+                        worst_lag = worst_lag.max((hand - rec).abs());
+                    }
+                }
+                assert!(Arc::ptr_eq(&d.track, to), "back {back}, {buf_frames}: never crossed");
+                assert!(worst_lag < 1500.0, "back {back}, {buf_frames}: the record fell {worst_lag} frames behind the hand");
+            }
+        }
+    }
+
+    /// The hand given in the next track's frames (the app caught up while
+    /// the record's still on this side): followed all the same.
+    #[test]
+    fn hand_in_the_neighbours_frames() {
+        let (a, b) = spliced(1.0, 1.0);
+        let la = a.frames() as f64;
+        let (mut d, sh) = deck(&a, 1.0);
+        sh.seek.store((la - 3000.0).to_bits(), Ordering::Relaxed);
+        *sh.next.lock().unwrap() = Some(b.clone());
+        run(&mut d, &sh, 1024);
+        sh.grab.store(true, Ordering::Relaxed);
+        // 1000 frames into b, given in b's frames.
+        for _ in 0..80 {
+            hold(&sh, &b, 1000.0, 0.0);
+            run(&mut d, &sh, 512);
+        }
+        assert!(Arc::ptr_eq(&d.track, &b));
+        assert!((d.pos - 1000.0).abs() < 2.0, "at {}", d.pos);
+    }
+
+    /// A throw over a splice: the record coasts on across the join (the
+    /// motor bringing it back to speed in the next track), smoothly.
+    #[test]
+    fn a_throw_carries_across() {
+        let (a, b) = spliced(1.0, 2.0);
+        let la = a.frames() as f64;
+        let (mut d, sh) = deck(&a, 1.0);
+        sh.seek.store((la - 5000.0).to_bits(), Ordering::Relaxed);
+        *sh.next.lock().unwrap() = Some(b.clone());
+        run(&mut d, &sh, 1024);
+        // Let go at 2.5x, half a second from the join.
+        d.speed = 2.5;
+        d.spinning_up = true;
+        let (out, speeds) = run(&mut d, &sh, (0.6 * SR) as usize);
+        assert!(Arc::ptr_eq(&d.track, &b));
+        assert!(speeds.iter().all(|&v| v >= 1.0), "the throw stalled");
+        assert_eq!(*speeds.last().unwrap(), 1.0);
+        let worst = worst_step(&out);
+        assert!(worst < 0.08, "a jump of {worst} in the output");
+    }
+
+    /// With nothing queued past the join (the tape's end, or a track not
+    /// ready), the hand meets the end of the track and the record stops
+    /// there, as before.
+    #[test]
+    fn hand_meets_the_end_without_a_neighbour() {
+        let (a, _) = spliced(1.0, 1.0);
+        let la = a.frames() as f64;
+        let (mut d, sh) = deck(&a, 1.0);
+        sh.seek.store((la - 2000.0).to_bits(), Ordering::Relaxed);
+        run(&mut d, &sh, 1024);
+        sh.grab.store(true, Ordering::Relaxed);
+        for _ in 0..80 {
+            hold(&sh, &a, la + 5000.0, 0.0);
+            run(&mut d, &sh, 512);
+        }
+        assert!(Arc::ptr_eq(&d.track, &a));
+        assert!(d.pos <= la - 1.0);
+        assert_eq!(sh.current.lock().unwrap().0, 0);
+    }
+
+    /// Off 1x, the interpolator reads on across the join into the next
+    /// track: through the join the output is the tape's tone as truly as
+    /// anywhere else, either way. (Reading silence past a track's end
+    /// instead leaves a tick there, worst on high frequencies: on a 5 kHz
+    /// tone, an error of about -24 dB right at the join.)
+    #[test]
+    fn varispeed_reads_across_the_join() {
+        for vs in [1.08, -1.08, 0.92] {
+            let (a, b) = spliced_at(5000.0, 0.5, 0.5);
+            let la = a.frames() as f64;
+            let (from, start) = if vs < 0.0 { (&b, 3000.0) } else { (&a, la - 3000.0) };
+            let (mut d, sh) = deck(from, vs);
+            sh.seek.store(start.to_bits(), Ordering::Relaxed);
+            *sh.prev.lock().unwrap() = Some(a.clone());
+            *sh.next.lock().unwrap() = Some(b.clone());
+            let (out, _) = run(&mut d, &sh, 6000);
+            assert!(!Arc::ptr_eq(&d.track, from), "{vs}: never crossed");
+            // Output frame k is tape position tape0 + vs * k (a's frames).
+            let tape0 = if vs < 0.0 { la + start } else { start };
+            let join = (3000.0 / vs.abs()) as usize;
+            let (mut near, mut far) = (0f32, 0f32);
+            for (k, &v) in out.iter().enumerate().skip(100) {
+                let p = tape0 + vs * k as f64;
+                let e = (v - ((TAU * 5000.0 * p / SR).sin() * 0.5) as f32).abs();
+                if k.abs_diff(join) < 200 { near = near.max(e) } else { far = far.max(e) }
+            }
+            assert!(near <= 1.5 * far.max(1e-4), "{vs}: off the tape's tone by {near} at the join, {far} elsewhere");
+        }
     }
 
     /// Winding back: the same, at speed.
@@ -1842,7 +2171,7 @@ mod tests {
                     }
                     (d.pos, i64::MAX)
                 };
-                let heard = crate::analysis::Heard { track: &t, end, rate, limit: f64::INFINITY };
+                let heard = crate::analysis::Heard { track: &t, end, rate, limit: f64::INFINITY, before: None, after: None };
                 app.update(&heard, pos, 1.0 / 60.0, Resolution::Third, Response::Fast);
                 ma.update(&heard, pos, 1.0 / 60.0);
                 if f >= 60 {

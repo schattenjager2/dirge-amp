@@ -128,6 +128,11 @@ impl Scope {
         self.last_pos = pos;
     }
 
+    /// Positions move by `d` frames (across a splice): carry on from there.
+    pub fn shift(&mut self, d: f64) {
+        self.last_pos += d;
+    }
+
     pub fn update<A: Audio + ?Sized>(&mut self, track: &A, pos: f64, p: &ScopeParams) {
         let key: Key = (
             p.points,
@@ -254,7 +259,7 @@ mod tests {
         // 100 Hz rising sawtooth, mono.
         let samples = (0..sr as usize).flat_map(|i| { let v = ((i % 480) as f32 / 480.0 - 0.5) * 0.8; [v, v] }).collect();
         let t = Track { name: "t".into(), sample_rate: sr, samples, info: Default::default() };
-        let heard = Heard { track: &t, end: i64::MAX, rate: sr as f64, limit: f64::INFINITY };
+        let heard = Heard { track: &t, end: i64::MAX, rate: sr as f64, limit: f64::INFINITY, before: None, after: None };
         let p = ScopeParams {
             span: 960.0,
             points: 960,
@@ -298,7 +303,7 @@ mod tests {
             })
             .collect();
         let t = Track { name: "t".into(), sample_rate: sr, samples, info: Default::default() };
-        let heard = Heard { track: &t, end: i64::MAX, rate: sr as f64, limit: f64::INFINITY };
+        let heard = Heard { track: &t, end: i64::MAX, rate: sr as f64, limit: f64::INFINITY, before: None, after: None };
         // The 60 Hz phase at each sweep's start: the trace projected on one
         // period of sine and cosine.
         let spread = |trigger: Trigger| {
@@ -342,7 +347,7 @@ mod tests {
         let sr = 48000u32;
         let samples = (0..sr as usize).flat_map(|i| { let v = (i as f32 * 0.01).sin() * 0.5; [v, -v * 0.5] }).collect();
         let t = Track { name: "t".into(), sample_rate: sr, samples, info: Default::default() };
-        let heard = Heard { track: &t, end: i64::MAX, rate: sr as f64, limit: f64::INFINITY };
+        let heard = Heard { track: &t, end: i64::MAX, rate: sr as f64, limit: f64::INFINITY, before: None, after: None };
         let p = ScopeParams {
             span: 960.0,
             points: 256,

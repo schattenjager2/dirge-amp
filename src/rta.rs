@@ -318,6 +318,13 @@ impl Rta {
     }
 
     /// Continue from `pos` with the filters as they are, not as a seek.
+    /// Positions move by `d` frames (across a splice): carry on from there.
+    pub fn shift(&mut self, d: f64) {
+        if let Some(n) = &mut self.next {
+            *n += d as i64;
+        }
+    }
+
     pub fn rebase(&mut self, pos: f64) {
         if self.next.is_some() {
             self.next = Some(pos.floor() as i64);
@@ -484,7 +491,7 @@ mod tests {
         let sr = 48000u32;
         for s in [0.92, 1.08] {
             let t = tone(1000.0 / s, sr, 1.0, 1.0);
-            let heard = crate::analysis::Heard { track: &t, end: i64::MAX, rate: sr as f64 * s, limit: f64::INFINITY };
+            let heard = crate::analysis::Heard { track: &t, end: i64::MAX, rate: sr as f64 * s, limit: f64::INFINITY, before: None, after: None };
             let mut r = Rta::new();
             r.update(&heard, t.frames() as f64 - 1.0, 0.016, Resolution::Third, Response::Fast);
             let i = bands(Resolution::Third).iter().position(|x| x.1 == "1k").unwrap();
@@ -496,7 +503,7 @@ mod tests {
         let mut r = Rta::new();
         r.update(&t, sr as f64, 0.016, Resolution::Third, Response::Fast);
         let w = r.weight;
-        let heard = crate::analysis::Heard { track: &t, end: i64::MAX, rate: sr as f64 * 1.04, limit: f64::INFINITY };
+        let heard = crate::analysis::Heard { track: &t, end: i64::MAX, rate: sr as f64 * 1.04, limit: f64::INFINITY, before: None, after: None };
         r.update(&heard, sr as f64 + 800.0, 0.016, Resolution::Third, Response::Fast);
         assert!(r.weight >= w, "time weighting restarted");
     }
@@ -506,7 +513,7 @@ mod tests {
     #[test]
     fn bars_at_a_crawl() {
         let t = tone(10000.0, 48000, 1.0, 1.0);
-        let heard = crate::analysis::Heard { track: &t, end: i64::MAX, rate: 48000.0 * 0.06, limit: f64::INFINITY };
+        let heard = crate::analysis::Heard { track: &t, end: i64::MAX, rate: 48000.0 * 0.06, limit: f64::INFINITY, before: None, after: None };
         let mut r = Rta::new();
         r.update(&heard, t.frames() as f64 - 1.0, 0.016, Resolution::Third, Response::Fast);
         let b = bands(Resolution::Third);

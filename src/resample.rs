@@ -100,6 +100,15 @@ impl Interpolator {
     /// moving `ratio` input frames per output frame (sign ignored).
     #[inline]
     pub fn at(&self, track: &Track, pos: f64, ratio: f64) -> (f32, f32) {
+        self.at_seam(track, None, None, pos, ratio)
+    }
+
+    /// As `at`, on a tape: `track` with the tracks spliced before and after
+    /// it (where there are), so near a join the kernel reads on across it
+    /// into the neighbour's samples, as the tape runs, rather than into
+    /// silence.
+    #[inline]
+    pub fn at_seam(&self, track: &Track, before: Option<&Track>, after: Option<&Track>, pos: f64, ratio: f64) -> (f32, f32) {
         // Kernel scale: zero crossings per input sample.
         let scale = self.rho / ratio.abs().max(1.0);
         let reach = NZ as f64 / scale;
@@ -143,11 +152,21 @@ impl Interpolator {
                 u += step;
             }
         } else {
-            // Near the ends: silence outside the track.
+            // Near the ends: on into the neighbour across the join, or
+            // silence where there's none.
+            let frame = |k: i64| -> (f32, f32) {
+                if k < 0 {
+                    before.map_or((0.0, 0.0), |t| t.frame(t.frames() as i64 + k))
+                } else if k >= frames {
+                    after.map_or((0.0, 0.0), |t| t.frame(k - frames))
+                } else {
+                    track.frame(k)
+                }
+            };
             let (mut k, mut u) = (c, u_left);
             while (u >> 32) < end {
                 let h = tab(u);
-                let (a, b) = track.frame(k);
+                let (a, b) = frame(k);
                 l += a as f64 * h;
                 r += b as f64 * h;
                 k -= 1;
@@ -156,7 +175,7 @@ impl Interpolator {
             let (mut k, mut u) = (c + 1, u_right);
             while (u >> 32) < end {
                 let h = tab(u);
-                let (a, b) = track.frame(k);
+                let (a, b) = frame(k);
                 l += a as f64 * h;
                 r += b as f64 * h;
                 k += 1;

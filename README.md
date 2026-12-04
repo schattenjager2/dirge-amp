@@ -392,6 +392,20 @@ rate, leaving it paused.
 - Audio runs in small buffers (512 frames requested) so the record answers
   the hand quickly; the displays follow the record, backwards included (the
   goniometer beam retraces its path, the RTA hears the reversed audio).
+- The tape has no walls between its tracks. Under the hand, or coasting
+  from a throw, the record runs on across a splice into the next track (or
+  back into the one before) as playback and the wind do: rock it back and
+  forth over a join and you hear the transition scratched, sample-smooth
+  through the join both ways. The interpolator and the instruments read on
+  across the join into the neighbour's samples, as the speakers do, rather
+  than into a moment of silence past a file's end (which leaves a tick, worst
+  on cymbals and hats: about -24 dB on a 5 kHz tone). The hand keeps its
+  place across the handover (the app follows a frame later, translating
+  where the hand is into the new track's frames), the instruments run on
+  through it rather than starting afresh, and a track let go as the record
+  goes back is kept, so rocking over a join decodes nothing again. The walls
+  that remain are the tape's two ends, and a splice into a track at another
+  sample rate or one not decoded yet.
 
 ## Varispeed
 

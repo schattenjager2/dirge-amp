@@ -597,6 +597,15 @@ impl Meters {
     }
 
     /// Continue from `pos` without treating the step as a seek.
+    /// Positions move by `d` frames (the same place on the tape, counted
+    /// in the next track's frames across a splice): carry on from there.
+    pub fn shift(&mut self, d: f64) {
+        self.last_pos += d;
+        if let Some(n) = &mut self.live.next {
+            *n += d as i64;
+        }
+    }
+
     pub fn rebase(&mut self, pos: f64) {
         self.last_pos = pos;
         // Loudness carries on from the silence just heard, not a replay.
@@ -739,7 +748,7 @@ mod tests {
     /// Run the live meters over `t` heard at `rate` (the file's rate times
     /// the speed) from `from` to `to` seconds of track time, at 60 fps.
     fn listen(t: &Track, rate: f64, end: i64, from: f64, to: f64) -> Meters {
-        let heard = crate::analysis::Heard { track: t, end, rate, limit: f64::INFINITY };
+        let heard = crate::analysis::Heard { track: t, end, rate, limit: f64::INFINITY, before: None, after: None };
         let sr = t.sample_rate as f64;
         let mut m = Meters::new();
         let mut pos = from * sr;
@@ -784,7 +793,7 @@ mod tests {
         assert!(m45.momentary.is_none());
         assert!(m45.short_term.is_some_and(|l| l > -25.0));
 
-        let heard = crate::analysis::Heard { track: &t, end: p as i64, rate: sr as f64, limit: f64::INFINITY };
+        let heard = crate::analysis::Heard { track: &t, end: p as i64, rate: sr as f64, limit: f64::INFINITY, before: None, after: None };
         let mut mt = Meters::new();
         let mut pos = p - 0.1 * sr as f64;
         let mut peaks = Vec::new();

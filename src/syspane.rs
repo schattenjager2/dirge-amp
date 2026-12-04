@@ -178,13 +178,14 @@ impl App {
         let mut parts = Vec::new();
         let mut total = 0;
         let playing = self.player.as_ref().map(|p| p.track.clone()).or_else(|| self.cur_track.clone());
-        let held: [(&str, Option<Arc<Track>>); 6] = [
+        let held: [(&str, Option<Arc<Track>>); 7] = [
             ("playing", playing),
             ("loading", self.loading.as_ref().and_then(|p| p.track.clone())),
             ("dropping", self.dropping.as_ref().and_then(|p| p.track.clone())),
             ("ahead", self.next.as_ref().and_then(|p| p.track.clone())),
             ("behind", self.behind.as_ref().and_then(|p| p.track.clone())),
             ("kept", self.prev.as_ref().and_then(|p| p.track.clone())),
+            ("spare", self.spare.as_ref().and_then(|p| p.track.clone())),
         ];
         for (role, t) in held {
             let Some(t) = t else { continue };
@@ -204,7 +205,7 @@ impl App {
         }
         // The analyses (loudness, envelope, bands, histograms), each once.
         let mut louds: Vec<Arc<crate::meters::FileLoudness>> = Vec::new();
-        let preps = [&self.loading, &self.dropping, &self.next, &self.behind, &self.prev];
+        let preps = [&self.loading, &self.dropping, &self.next, &self.behind, &self.prev, &self.spare];
         louds.extend(self.loudness.clone());
         louds.extend(preps.iter().filter_map(|p| p.as_ref().and_then(|p| p.loud.clone())));
         if let Some(s) = &self.survey {

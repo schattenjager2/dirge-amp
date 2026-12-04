@@ -992,6 +992,11 @@ struct App {
     /// instant; and the playing track's audio, to keep it so when it's left.
     prev: Option<Prep>,
     cur_track: Option<Arc<Track>>,
+    /// A track decoded ahead and then let go when the record went back over
+    /// a splice (it no longer followed), kept (still decoding, if it was)
+    /// so coming forward again doesn't decode it anew: rocking over a join
+    /// costs nothing.
+    spare: Option<Prep>,
     /// A needle drop sent to the running stream (Player::drop_on), adopted
     /// once the callback has taken it up.
     dropping: Option<Prep>,
@@ -1191,6 +1196,7 @@ impl App {
             drop_at: Instant::now(),
             next: None,
             prev: None,
+            spare: None,
             behind: None,
             cur_track: None,
             dropping: None,
@@ -1406,6 +1412,7 @@ impl App {
                     self.mark = None;
                     // The tracks kept or decoded ahead were the old tape's.
                     self.prev = None;
+                    self.spare = None;
                     self.behind = None;
                     self.cur_track = None;
                     self.next = None;
@@ -1436,12 +1443,14 @@ impl App {
         let winding = self.hold.is_some_and(|_| self.winding.is_some());
         let backwards = self.player.as_ref().is_some_and(|p| p.speed() < 0.0);
         let settled = self.loudness.as_ref().is_some_and(|l| l.complete());
+        // (A hand on the record may take it over a splice any moment.)
+        let held = self.grab.is_some();
         let want_behind = self.tape_pos.checked_sub(1);
         if self.behind.as_ref().is_some_and(|b| Some(b.index) != want_behind) {
             self.behind = None;
         }
         if let (Some(i), None) = (want_behind, &self.behind) {
-            if winding || backwards || settled {
+            if winding || backwards || settled || held {
                 self.behind = Some(match self.prev.take_if(|p| p.index == i) {
                     Some(p) => p,
                     None => Prep::spawn(i, &self.tape[i].path, self.k.crossover()),
@@ -1455,8 +1464,8 @@ impl App {
             }
         }
         let want = self.tape_pos + 1;
-        if want < self.tape.len() && self.next.is_none() && (winding || settled) {
-            self.next = Some(match self.prev.take_if(|p| p.index == want) {
+        if want < self.tape.len() && self.next.is_none() && (winding || settled || held) {
+            self.next = Some(match self.prev.take_if(|p| p.index == want).or_else(|| self.spare.take_if(|p| p.index == want)) {
                 Some(p) => p,
                 None => Prep::spawn(want, &self.tape[want].path, self.k.crossover()),
             });
@@ -1468,20 +1477,10 @@ impl App {
             }
         }
 
-        if advance == Advance::Gapless {
-            // Gapless: the player has carried on into the queued track.
-            if let Some(n) = self.next.take() {
-                eprintln!("{}: continuing (gapless)", n.name);
-                self.adopt(n);
-            }
-        } else if advance == Advance::GaplessBack {
-            // Backwards, gaplessly, into the track before (the next one,
-            // two ahead now, is let go; the one just left becomes next).
-            if let Some(b) = self.behind.take() {
-                eprintln!("{}: continuing back (gapless)", b.name);
-                self.next = None;
-                self.adopt(b);
-            }
+        if advance == Advance::Gapless || advance == Advance::GaplessBack {
+            // On across a splice, gaplessly (playing, wound, played
+            // backwards, or a hand on the record).
+            self.cross(advance == Advance::GaplessBack);
         } else if self.player.as_ref().is_some_and(|p| p.finished()) && want < self.tape.len() {
             // End of a track that couldn't be joined (different sample rate,
             // or not decoded in time): start the next one as soon as it's ready.
@@ -1489,8 +1488,73 @@ impl App {
         }
     }
 
-    /// Make `prep`'s analysis (and tape position) the current one.
+    /// The player has carried on across a splice (`back`: into the track
+    /// before): take up the track it's on, the one queued that way, found by
+    /// which track it is (not by counting: a hand rocking over the join
+    /// can cross and come back between two looks, and that's no change at
+    /// all). Everything that was going on carries on: a hand stays on the
+    /// record, and the instruments run on through the join, their places
+    /// moved to the new track's frames, as the tape did.
+    fn cross(&mut self, back: bool) {
+        let Some(on) = self.player.as_ref().map(|p| p.track.clone()) else { return };
+        let is = |p: &Option<Prep>| p.as_ref().and_then(|p| p.track.as_ref()).is_some_and(|t| Arc::ptr_eq(t, &on));
+        let prep = if is(&self.next) {
+            self.next.take()
+        } else if is(&self.behind) {
+            self.behind.take()
+        } else if is(&self.prev) {
+            self.prev.take()
+        } else {
+            None
+        };
+        let Some(prep) = prep else {
+            eprintln!("across a splice onto a track not held here (index unknown): left as it was");
+            return;
+        };
+        eprintln!("{}: continuing{} (gapless)", prep.name, if back { " back" } else { "" });
+        // Positions in the track left, in the new one's frames.
+        let left = self.cur_track.as_ref().map_or(0.0, |t| t.frames() as f64);
+        let d = if back { on.frames() as f64 } else { -left };
+        if back {
+            // The track two ahead now no longer follows (the one just left
+            // is next): kept spare, for coming forward again.
+            self.spare = self.next.take().map(|mut n| {
+                n.queued = None;
+                n
+            });
+        }
+        self.take_up(prep);
+        if let Some(g) = &mut self.grab {
+            g.pos0 += d;
+            g.prev += d;
+        }
+        self.last_pos += d;
+        if let Some(q) = &mut self.quiet {
+            q.0 += d;
+            q.1 += d;
+        }
+        if let Some(m) = &mut self.mirror {
+            *m += d as i64;
+        }
+        self.meters.shift(d);
+        self.rta.shift(d);
+        self.scope.shift(d);
+        // (The spectrogram draws a track's own history; the rolling
+        // histogram and the return map start afresh in the new track.)
+        self.sg.invalidate();
+        self.hist_roll.reset();
+        self.cycles = Cycles::default();
+    }
+
+    /// Make `prep`'s analysis (and tape position) the current one, from a
+    /// standstill: the views start afresh.
     fn adopt(&mut self, prep: Prep) {
+        self.take_up(prep);
+        self.reset_views();
+    }
+
+    /// Make `prep`'s analysis (and tape position) the current one.
+    fn take_up(&mut self, prep: Prep) {
         // Keep the track being left (see prev).
         if let Some(track) = self.cur_track.take().filter(|_| prep.index != self.tape_pos) {
             self.prev = Some(self.retire(track));
@@ -1507,7 +1571,6 @@ impl App {
         self.tempo_rx = self.tempo.is_none().then_some(prep.tempo_rx);
         self.art = prep.art;
         self.art_rx = self.art.is_none().then_some(prep.art_rx);
-        self.reset_views();
     }
 
     /// The playing track and its analysis, as a Prep to come back to (its
@@ -1559,6 +1622,7 @@ impl App {
         self.next = None;
         self.behind = None;
         self.prev = None;
+        self.spare = None;
         self.cur_track = None;
         self.dropping = None;
         self.space_at = None;
@@ -2010,7 +2074,10 @@ impl App {
             g.x = self.cursor[0];
         }
         let sr = p.track.sample_rate as f64;
-        let hand = (g.pos0 - (g.x - g.x0) as f64 * g.frames_per_px).clamp(0.0, p.track.frames() as f64);
+        // (On across a splice into a neighbour the player has; else to the
+        // track's ends.)
+        let (lo, hi) = p.reach();
+        let hand = (g.pos0 - (g.x - g.x0) as f64 * g.frames_per_px).clamp(lo, hi);
         let now = Instant::now();
         let dt = now.duration_since(g.at).as_secs_f64();
         g.at = now;
@@ -2431,6 +2498,16 @@ impl App {
                 }
             }
             "eject" => self.eject(),
+            // DIRGE_KEYS "at:S": the needle to S s into the track (testing;
+            // negative: S s before its end).
+            c if c.starts_with("at:") => {
+                if let (Ok(t), Some(p)) = (c[3..].parse::<f64>(), &self.player) {
+                    let sr = p.track.sample_rate as f64;
+                    let f = if t < 0.0 { p.track.frames() as f64 + t * sr } else { t * sr };
+                    p.seek_to(f);
+                    p.settle();
+                }
+            }
             // DIRGE_KEYS "sysdump": the sys-info pane's rows to stderr, read
             // now (testing: to check them against other tools).
             "sysdump" => {
@@ -2795,6 +2872,8 @@ impl App {
         let advanced;
         if let Some(player) = &self.player {
             let track = player.track.clone();
+            // (Across a splice, on into the neighbour, as the speakers go.)
+            let (before, after) = player.neighbours();
             // Two rates. `fsr`: the file's own, for tape time (overview,
             // metronome, spectrogram scroll). `sr`: frames per second as
             // heard, the file's rate times the platter's speed; the
@@ -2812,7 +2891,9 @@ impl App {
             } else {
                 resample::heard_limit(fsr, player.device_rate as f64, speed)
             };
-            let real = (player.audible_pos() - self.k.sync_ms / 1000.0 * sr).max(0.0);
+            // (Before this track's start only on into the one before, as a
+            // record pulled back over a splice is.)
+            let real = (player.audible_pos() - self.k.sync_ms / 1000.0 * sr).max(player.reach().0);
             tape_secs = Some(real / fsr);
             // The instruments hear what the speakers do. When the output goes
             // silent (paused, or a hand holding the record still), feed them
@@ -2829,7 +2910,7 @@ impl App {
                 }
                 (real, i64::MAX)
             };
-            let heard = analysis::Heard { track: &track, end: heard_end, rate: sr, limit };
+            let heard = analysis::Heard { track: &track, end: heard_end, rate: sr, limit, before: before.as_deref(), after: after.as_deref() };
             // Band focus applies to the left panel and correlation meter too
             // (the stack has no single stereo image, so it shows full range).
             let band = match self.k.band {
@@ -3018,7 +3099,7 @@ impl App {
             let q = self.quiet.get_or_insert((0.0, 0.0));
             q.1 += dt as f64 * sr;
             let pos = q.1;
-            let heard = analysis::Heard { track: &*COLD_TRACK, end: i64::MIN, rate: sr, limit: f64::INFINITY };
+            let heard = analysis::Heard { track: &*COLD_TRACK, end: i64::MIN, rate: sr, limit: f64::INFINITY, before: None, after: None };
             advanced = self.trace_beam(&heard, sr, pos);
             self.spectrum.tilt = TILT[self.k.tilt];
             self.spectrum.smoothing = SMOOTHING[self.k.smoothing];
@@ -3196,7 +3277,7 @@ impl App {
             let stem = std::path::Path::new(&t.name).file_stem().map_or(t.name.clone(), |s| s.to_string_lossy().into_owned());
             let title = i.display_title(&stem);
             self.card_title = if self.kept { format!("\u{25c6}  {title}") } else { title };
-            let pos = (p.audible_pos() / t.sample_rate as f64).max(0.0);
+            let pos = (p.audible_pos() / t.sample_rate as f64).clamp(0.0, t.duration_secs());
             self.card_more = self.tape_pos + 1 < self.tape.len();
             let lens: Vec<Option<f64>> = self.tape.iter().map(|e| e.secs).collect();
             self.card_tape = tape_played(&lens, self.tape_pos, pos, t.duration_secs());

@@ -91,7 +91,7 @@ fn compare(track: &Arc<Track>, speed: f64, from: f64, tones: bool) -> Worst {
     let rate = sr * speed.abs();
     // Off 1x the speakers' band ends where the playback filter does.
     let limit = if speed.abs() == 1.0 { f64::INFINITY } else { crate::resample::heard_limit(sr, sr, speed) };
-    let heard = Heard { track, end: i64::MAX, rate, limit };
+    let heard = Heard { track, end: i64::MAX, rate, limit, before: None, after: None };
     let mut w = Worst { spectrum: 0.0, spectrum_lf: 0.0, bars: 0.0, m: 0.0, s: 0.0, scope: 0.0 };
     let (mut sp_a, mut sp_t) = (Spectrum::new(8192, 4, crate::render::SPEC_COLS), Spectrum::new(8192, 4, crate::render::SPEC_COLS));
     sp_a.tilt = 0.0;
