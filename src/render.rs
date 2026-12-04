@@ -1230,11 +1230,17 @@ impl Renderer {
         fit.clamp(16, most)
     }
 
-    /// The waveform overview's columns: one a canvas pixel across the strip
-    /// (as the render below has it: the canvas less its side margins).
+    /// The waveform overview's columns: one a pixel on the screen across the
+    /// strip (as the render below has it: the canvas less its side margins,
+    /// as shown in the window), so each holds the peak and RMS of just the
+    /// tape under a pixel you see. (Finer columns, a canvas pixel each,
+    /// were filtered down to the window: in a small one, seven or so to a
+    /// pixel, averaged and only partly caught, they shimmered as they
+    /// scrolled, and a pixel showed less than its peak.)
     pub fn wave_cols(&self) -> usize {
         let (cw, ch) = (self.canvas_size.0 as f32, self.canvas_size.1 as f32);
-        ((cw - 0.12 * ch).floor() as usize).min(WAVE_COLS)
+        let shown = (self.config.width as f32 / cw).min(self.config.height as f32 / ch).min(1.0);
+        (((cw - 0.12 * ch) * shown).floor() as usize).min(WAVE_COLS)
     }
 
     /// The overview strip on the canvas (x, y, w, h), when it was drawn last frame.
