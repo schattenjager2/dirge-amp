@@ -1022,6 +1022,11 @@ impl Player {
         snap.pos + self.elapsed(&snap) * self.track.sample_rate as f64 * snap.speed + self.engine_offset(&snap)
     }
 
+    /// The heads off the tape (fast wind; until they're back down).
+    pub fn heads_up(&self) -> bool {
+        self.shared.heads_up.load(Ordering::Relaxed)
+    }
+
     /// Whether the speakers are getting silence: paused, stopped at the
     /// end, or the record held (or barely moving) under a hand. The output
     /// fades out below QUIET_SPEED, so that's the line.

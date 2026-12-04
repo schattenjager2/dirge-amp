@@ -2880,6 +2880,7 @@ impl App {
         if let Some(player) = &self.player {
             let track = player.track.clone();
             let p_speed = player.speed();
+            let p_lifted = player.heads_up();
             // (Across a splice, on into the neighbour, as the speakers go.)
             let (before, after) = player.neighbours();
             // Two rates. `fsr`: the file's own, for tape time (overview,
@@ -3022,6 +3023,19 @@ impl App {
                 let mean = ((speed + self.ov_speed) * 0.5).clamp(-audio::CUE_SPEED, audio::CUE_SPEED);
                 ov_travel = (mean * frame_dt as f64 / dt) as f32;
                 self.ov_speed = speed;
+                // The heads lifted (fast wind): the matrix runs as a
+                // ticker. Its lamps stand still and the picture steps
+                // through them a column at a time, the tape placed at the
+                // start of the column it's in (splices, ends and mark
+                // with it), so nothing on the glass moves and nothing
+                // strobes; and it reads as what it is, the tape off the
+                // heads, going by too fast to hear.
+                let t = if p_lifted && !bands {
+                    ov_travel = 0.0;
+                    k_now * dt
+                } else {
+                    t
+                };
                 // Splices (every track's start but the tape's first), in
                 // columns from the needle.
                 ov_splices = tracks
