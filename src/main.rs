@@ -100,6 +100,9 @@ const TIMEBASE_MS: [f64; 5] = [5.0, 10.0, 20.0, 50.0, 100.0];
 const DEPTH: [u32; 4] = [4, 16, 64, 256];
 const SPAN_S: [f64; 4] = [5.0, 10.0, 20.0, 60.0];
 const OVERVIEW_S: [f64; 4] = [15.0, 30.0, 60.0, 120.0];
+/// The band split goes to the overview in pieces this often (s) as it's
+/// made, so the lanes and the waveform print in.
+const PRINT_S: f64 = 0.1;
 /// The waveform's timing marks for each span (s): a short tick every
 /// first, a long one every second, counted from each track's start.
 const WAVE_TICK_S: [[f32; 2]; 4] = [[1.0, 10.0], [1.0, 10.0], [2.0, 10.0], [5.0, 30.0]];
@@ -540,7 +543,16 @@ impl Prep {
                 let t = Instant::now();
                 let mut loud = FileLoudness::analyze(&track);
                 let _ = ltx.send(loud.clone());
-                loud.compute_bands(&track, xo);
+                // The band split (the lanes', the waveform's) as it goes, a
+                // piece every PRINT_S, so they print in from the file's
+                // start rather than all at once after a wait.
+                let mut sent = Instant::now();
+                loud.compute_bands(&track, xo, |l| {
+                    if sent.elapsed().as_secs_f64() >= PRINT_S {
+                        let _ = ltx.send(l.clone());
+                        sent = Instant::now();
+                    }
+                });
                 let _ = ltx.send(loud.clone());
                 loud.hist = Some([
                     hist::Histogram::of_track(&track, hist::Scale::Linear),
@@ -2945,6 +2957,9 @@ impl App {
         let mut ov_ends: (Option<f32>, Option<f32>) = (None, None);
         let mut ov_bands = false;
         let mut ov_wave = false;
+        // Whether the overview has its data for the track (or the strip is
+        // drawn empty, waiting).
+        let mut ov_data = false;
         // (The waveform's timing marks: see below; none by default.)
         let mut ov_ruler = [-1e9, 0.0, 0.0, 0.0];
         let mut ov_n = 0;
@@ -3068,10 +3083,16 @@ impl App {
             }
             self.splice_seen = Some((anchor, tt));
             // The overview's data: the envelope (dots), or the band split
-            // (lanes), each as soon as its stage of the analysis is in.
+            // (lanes, waveform), each as soon as its stage of the analysis
+            // is in (the band split as it goes: it comes in a piece at a
+            // time). The strip itself (where the needle is, splices, the
+            // tape's ends, the mark, the timing marks) needs none of it:
+            // it's drawn from the first frame, the columns empty until
+            // their data comes.
             let mode = self.k.overview;
             let ready = self.loudness.clone().filter(|f| mode == OverviewMode::Dots || f.has_bands());
-            if let Some(file) = ready {
+            ov_data = ready.is_some();
+            if mode != OverviewMode::Off {
                 // Columns anchored to tape time (0 at the anchor track's
                 // start), so they run on across splices; "now" sits
                 // mid-panel.
@@ -3095,7 +3116,7 @@ impl App {
                     .filter_map(|&(i, s, l)| {
                         let (_, rate) = l?;
                         let file: &FileLoudness = if i == cur {
-                            &file
+                            ready.as_ref()?
                         } else {
                             match slots.get(i) {
                                 Some(survey::Slot::Ready { loud, .. }) if !bands || loud.has_bands() => loud,
@@ -3303,8 +3324,7 @@ impl App {
             self.rta_cols.resize(rta::bands(self.k.bars_res).len(), [rta::SILENT_DB, rta::SILENT_DB, 0.0, 0.0]);
             bars_on = true;
         }
-        let ov_waiting = ov_frac.is_none();
-        if ov_waiting && self.k.overview != OverviewMode::Off {
+        if ov_frac.is_none() && self.k.overview != OverviewMode::Off {
             let bands = matches!(self.k.overview, OverviewMode::Bands | OverviewMode::Wave);
             let wave = self.k.overview == OverviewMode::Wave;
             let n = if wave { self.wave_cols() } else { self.ov_cols(bands) };
@@ -3319,6 +3339,7 @@ impl App {
         // The overview warms up (OV_WARM_S) when its data arrives after it
         // stood cold; data already in hand (a gapless next track, a mode
         // switch) shows at once.
+        let ov_waiting = !ov_data;
         if ov_waiting {
             self.ov_warm = None;
         } else if self.ov_was_cold {

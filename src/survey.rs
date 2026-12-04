@@ -71,7 +71,7 @@ impl Survey {
                             if sh.stop.load(Ordering::Relaxed) {
                                 return;
                             }
-                            loud.compute_bands(&t, xo);
+                            loud.compute_bands(&t, xo, |_| {});
                             Slot::Ready { frames, rate, loud: Arc::new(loud) }
                         }
                         Err(_) => Slot::Failed,

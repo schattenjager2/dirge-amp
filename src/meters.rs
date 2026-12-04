@@ -279,14 +279,17 @@ impl FileLoudness {
     /// Split the file into the three crossover bands (in padded chunks, so
     /// the zero-phase filters never hold the whole file) and store each
     /// band's mean square per block.
-    pub fn compute_bands(&mut self, track: &Track, xo: crate::analysis::Crossover) {
+    /// They fill in from the file's start, a chunk at a time; `progress`
+    /// sees the analysis after each chunk (what's done so far), so it can
+    /// be shown as it comes.
+    pub fn compute_bands(&mut self, track: &Track, xo: crate::analysis::Crossover, mut progress: impl FnMut(&FileLoudness)) {
         let frames = track.frames() as i64;
         let bl = self.block_len as i64;
         let chunk = bl * 1000; // 10 s
         let pad = (track.sample_rate as i64 / 2).max(1);
-        let mut out = Vec::with_capacity(self.env_ms.len());
+        self.bands = Vec::with_capacity(self.env_ms.len());
         let wl = self.wave_len as i64;
-        let mut wave = Vec::with_capacity((frames / wl + 1) as usize);
+        self.wave = Vec::with_capacity((frames / wl + 1) as usize);
         let mut acc = WaveAcc::default();
         let mut a = 0;
         while a < frames {
@@ -299,7 +302,7 @@ impl FileLoudness {
                 let j = (i - (a - pad)) as usize;
                 acc.add(l, r, [bands[0].data[j], bands[1].data[j], bands[2].data[j]]);
                 if (i + 1) % wl == 0 || i + 1 == frames {
-                    wave.push(acc.take());
+                    self.wave.push(acc.take());
                 }
             }
             let mut s = a;
@@ -315,13 +318,12 @@ impl FileLoudness {
                         .sum();
                     ms[k] = (sum / (e - s) as f64) as f32;
                 }
-                out.push(ms);
+                self.bands.push(ms);
                 s = e;
             }
             a = b;
+            progress(self);
         }
-        self.bands = out;
-        self.wave = wave;
     }
 
     /// Every stage is in (the histograms come last).
@@ -790,7 +792,7 @@ mod tests {
 
     fn waved(t: &Track) -> FileLoudness {
         let mut f = FileLoudness::analyze(t);
-        f.compute_bands(t, xo());
+        f.compute_bands(t, xo(), |_| {});
         f
     }
 

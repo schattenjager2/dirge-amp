@@ -217,6 +217,11 @@ by what's sounding, so a kick, a hat and a vocal read at a glance.
   the frame's travel (the dots take all of it), enough that the fine
   columns don't judder and break up, and no more, so they stay clear. The
   rails and playhead, the glass, stay sharp.
+- A tape dropped in shows at once, ruled and running (its splices, ends
+  and timing marks need no analysis), and the waveform prints in from the
+  file's start as the analysis gets through it, a piece every tenth of a
+  second: the empty stretch is exactly what hasn't been measured yet. (The
+  lanes do the same.)
 - The left channel up from the centre line, the right down. The peak is
   the outer edge, dimmer; the RMS the body, in full. Linear, full height at
   full scale, no per-track gain: a brickwalled master is a slab with its
