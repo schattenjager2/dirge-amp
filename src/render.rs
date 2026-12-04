@@ -85,13 +85,16 @@ pub const BAND_COLS: usize = 1024;
 /// The waveform overview's most columns (one a canvas pixel; two vec4s
 /// each in the data buffer).
 pub const WAVE_COLS: usize = 4096;
+/// The waveform's columns run this many past the ones in view at each end,
+/// for a frame's travel to read (half the most travel drawn).
+pub const WAVE_MARGIN: usize = 32;
 /// The dots' columns run this many past the ones in view at each end
 /// (OverviewView::cols), for a frame's travel to read (overview.wgsl).
 pub const OV_MARGIN: usize = 16;
 /// The lamp test's worm slots in the overview's data buffer (vec4s): past
 /// the columns, each a header and up to WORM_MAX lamps' steps. Mirrored in
 /// overview.wgsl (WORM_AT, WORM_SLOT).
-const WORM_AT: usize = 2 * (WAVE_COLS + 3);
+const WORM_AT: usize = 2 * (WAVE_COLS + 3 + 2 * WAVE_MARGIN);
 const WORM_MAX: usize = 8192;
 const WORM_SLOT: usize = 1 + WORM_MAX / 4;
 /// The lamp test's timing and number of paths, as overview.wgsl has them
@@ -1723,7 +1726,7 @@ impl Renderer {
             if rows % 2 == 0 {
                 rows -= 1;
             }
-            let n = ov.cols.len().min(if ov.wave { 2 * (cols + 3) } else { cols + 3 + if ov.bands { 0 } else { 2 * OV_MARGIN } });
+            let n = ov.cols.len().min(if ov.wave { 2 * (cols + 3 + 2 * WAVE_MARGIN) } else { cols + 3 + if ov.bands { 0 } else { 2 * OV_MARGIN } });
             self.queue.write_buffer(&self.ov_sbuf, 0, bytes(&ov.cols[..n]));
             if let (Some((clock, _)), false) = (ov.lamp_test, ov.bands) {
                 // (As the shader counts them: the whole columns that fit.)
@@ -1745,7 +1748,13 @@ impl Renderer {
                     splice_at(4),
                     [ov.head.unwrap_or(0.0), ov.head.is_some() as u32 as f32, ov.tail.unwrap_or(0.0), ov.tail.is_some() as u32 as f32],
                     [ov.lamp_test.map_or(0.0, |l| l.0), ov.lamp_test.map_or(0.0, |l| l.1), ov.hover, ov.latch],
-                    [ov.lamp_seed as f32, ov.lamp_path.map_or(0.0, |k| k as f32 + 1.0), if ov.bands { 0.0 } else { ov.travel.clamp(-(OV_MARGIN as f32), OV_MARGIN as f32) }, 0.0],
+                    [ov.lamp_seed as f32, ov.lamp_path.map_or(0.0, |k| k as f32 + 1.0), if ov.wave {
+                        ov.travel.clamp(-2.0 * WAVE_MARGIN as f32, 2.0 * WAVE_MARGIN as f32)
+                    } else if ov.bands {
+                        0.0
+                    } else {
+                        ov.travel.clamp(-(OV_MARGIN as f32), OV_MARGIN as f32)
+                    }, 0.0],
                     ov.ruler,
                 ]),
             );

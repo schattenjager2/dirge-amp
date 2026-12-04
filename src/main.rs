@@ -3106,10 +3106,10 @@ impl App {
                     })
                     .collect();
                 let k_now = (t / dt).floor();
-                let margin = if bands { 0 } else { render::OV_MARGIN };
+                let margin = if wave { render::WAVE_MARGIN } else if bands { 0 } else { render::OV_MARGIN };
                 let first = k_now - (n / 2) as f64 - 1.0 - margin as f64;
                 if wave {
-                    meters::wave_columns(&files, span_s, n, first as i64, n + 3, &mut self.ov_cols);
+                    meters::wave_columns(&files, span_s, n, first as i64, n + 3 + 2 * margin, &mut self.ov_cols);
                 } else {
                     meters::tape_columns(&files, span_s, n, first as i64, n + 3 + 2 * margin, bands, &mut self.ov_cols);
                 }
@@ -3309,7 +3309,7 @@ impl App {
             let wave = self.k.overview == OverviewMode::Wave;
             let n = if wave { self.wave_cols() } else { self.ov_cols(bands) };
             self.ov_cols.clear();
-            let len = if wave { 2 * (n + 3) } else { n + 3 + if bands { 0 } else { 2 * render::OV_MARGIN } };
+            let len = if wave { 2 * (n + 3 + 2 * render::WAVE_MARGIN) } else { n + 3 + if bands { 0 } else { 2 * render::OV_MARGIN } };
             self.ov_cols.resize(len, [0.0; 4]);
             ov_frac = Some(0.0);
             ov_bands = bands;

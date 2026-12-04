@@ -197,7 +197,7 @@ fn path_strips(x: i32, y: i32, w: i32, h: i32, k: i32) -> i32 {
 // The worm: a path made in lamp.rs, different every round, handed over in
 // the data buffer past the columns: two slots (this round's and the next
 // one's), each a header (columns, rows, round) and the lamps' steps.
-const WORM_AT: i32 = 8198;      // the slots' start, in vec4s (2 * (WAVE_COLS + 3))
+const WORM_AT: i32 = 8326;      // the slots' start, in vec4s (2 * (WAVE_COLS + 3 + 2 * WAVE_MARGIN))
 const WORM_SLOT: i32 = 2049;    // a slot: the header, then WORM_MAX / 4
 fn path_worm(x: i32, y: i32, w: i32, h: i32, round: i32) -> i32 {
     let base = WORM_AT + (round % 2) * WORM_SLOT;
@@ -445,14 +445,16 @@ fn band_lanes(px: vec2<f32>) -> vec4<f32> {
 // (a quiet column is shorter, not muddier). Columns are hard-edged: a
 // pixel takes the one or two it covers, by how much of each, so nothing is
 // interpolated and nothing shimmers as the tape scrolls.
-const WAVE_PEAK: f32 = 0.40; // the peak's edge, against the body's light
+const WAVE_PEAK: f32 = 0.40;
+// The columns past the ones in view, each end, for the travel (render.rs).
+const WAVE_MARGIN: i32 = 32; // the peak's edge, against the body's light
 
 // Column `rel` (from the current one) at height px.y: its colour, and how
 // lit (a).
 fn wave_at(rel: i32, y: f32, xcol: f32) -> vec4<f32> {
     let n = i32(u.p.x);
-    let i = rel + n / 2 + 1;
-    if (i < 0 || i >= n + 3) {
+    let i = rel + n / 2 + 1 + WAVE_MARGIN;
+    if (i < 0 || i >= n + 3 + 2 * WAVE_MARGIN) {
         return vec4<f32>(0.0);
     }
     let a = cols[2 * i];
@@ -528,25 +530,74 @@ fn ticks(px: vec2<f32>, d: f32) -> f32 {
     return cov(dx, lw * 0.5) * select(0.22, 0.32, long);
 }
 
+// The waveform's own ink at `px` (its two columns, box-filtered), as
+// premultiplied colour: the tape `off` px on along its travel.
+fn wave_ink(px: vec2<f32>, off: f32) -> vec4<f32> {
+    let r = u.rect;
+    let pitch = u.p.z;
+    let xc = r.x + r.z * 0.5;
+    let x = px.x + off;
+    // The pixel's span in columns, and the two columns it can cover.
+    let x0 = (x - 0.5 - xc) / pitch + u.p.y;
+    let k = floor(x0);
+    let w0 = clamp((k + 1.0 - x0) * pitch, 0.0, 1.0);
+    // (Where each column is on the glass, for played or not.)
+    let cx = xc + (k + 0.5 - u.p.y) * pitch - off;
+    let c0 = wave_at(i32(k), px.y, cx);
+    let c1 = wave_at(i32(k) + 1, px.y, cx + pitch);
+    return vec4<f32>(c0.rgb * c0.a * w0 + c1.rgb * c1.a * (1.0 - w0), c0.a * w0 + c1.a * (1.0 - w0));
+}
+
 fn band_wave(px: vec2<f32>) -> vec4<f32> {
     let r = u.rect;
     let pitch = u.p.z;
     let lw = u.q.x;
     let xc = r.x + r.z * 0.5;
     let yc = r.y + r.w * 0.5;
+    let half = r.w * 0.5 - lw;
+    let grid = u.q.y > 0.5;
+
+    // Everything on the tape (the waveform, its timing marks, splices,
+    // ends, the mark) is drawn as the eye sees it go by: spread along the
+    // frame's travel (v.z, columns; centred on now), as the dots are, so
+    // fine columns under a scratch don't judder and break up. The rails,
+    // the centre line and the playhead are the glass: they stay sharp.
+    let travel = u.v.z * pitch;
+    let ns = i32(clamp(ceil(abs(travel) / BLUR_STEP_PX), 1.0, f32(BLUR_MAX)));
+    var ink = vec4<f32>(0.0);
+    var tk = 0.0;
+    var sp = 0.0;
+    var en = 0.0;
+    var mk = 0.0;
+    for (var s = 0; s < ns; s++) {
+        let tau = select((f32(s) + 0.5) / f32(ns) - 0.5, 0.0, ns == 1);
+        let off = travel * tau;
+        let p = vec2<f32>(px.x + off, px.y);
+        ink += wave_ink(px, off);
+        if (grid) {
+            tk += ticks(p, abs(px.y - yc) - half);
+        }
+        sp += splices(p);
+        en += ends(p);
+        mk += mark(p);
+    }
+    let w = 1.0 / f32(ns);
+    ink *= w;
+    tk *= w;
+    sp *= w;
+    en *= w;
+    mk *= w;
 
     var col = theme.bg.rgb;
     var drawn = false;
-    if (u.q.y > 0.5) {
+    if (grid) {
         // The centre line; the rails at full scale, top and bottom; and the
         // timing marks hanging off them, fixed to the tape (they scroll
         // with it), counted from each track's start as the card's clock
         // is, a short tick every u.t.z s and a long one every u.t.w s.
         col = stroke(col, cov(px.y - yc, lw * 0.35) * 0.10, theme.grid.rgb);
-        let half = r.w * 0.5 - lw;
         let rail = cov(abs(px.y - yc) - half, lw * 0.5);
         col = stroke(col, rail * 0.20, theme.grid.rgb);
-        let tk = ticks(px, abs(px.y - yc) - half);
         col = stroke(col, tk, theme.grid.rgb);
         drawn = true;
     }
@@ -554,41 +605,29 @@ fn band_wave(px: vec2<f32>) -> vec4<f32> {
     // as the lanes' baselines do.
     let held = max(0.7 * u.w.z, LATCH_LIT * u.w.w);
     if (held > 0.0) {
-        let ink = mix(theme.grid.rgb, theme.trace.rgb, u.w.w);
-        col = stroke(col, cov(px.y - yc, lw * 0.5) * held, ink);
+        let lit = mix(theme.grid.rgb, theme.trace.rgb, u.w.w);
+        col = stroke(col, cov(px.y - yc, lw * 0.5) * held, lit);
         drawn = true;
     }
-    // The pixel's span in columns, and the two columns it can cover.
-    let x0 = (px.x - 0.5 - xc) / pitch + u.p.y;
-    let k = floor(x0);
-    let w0 = clamp((k + 1.0 - x0) * pitch, 0.0, 1.0);
-    let cx = xc + (k + 0.5 - u.p.y) * pitch;
-    let c0 = wave_at(i32(k), px.y, cx);
-    let c1 = wave_at(i32(k) + 1, px.y, cx + pitch);
-    if (c0.a > 0.0 || c1.a > 0.0) {
-        let lit = c0.a * w0 + c1.a * (1.0 - w0);
-        let tint = (c0.rgb * c0.a * w0 + c1.rgb * c1.a * (1.0 - w0)) / max(lit, 1e-6);
-        col = stroke(col, lit, tint);
+    if (ink.a > 0.0) {
+        col = stroke(col, ink.a, ink.rgb / ink.a);
         drawn = true;
     }
     // A file held over the window, a drop's latch (a splice in a wind):
     // the panel, between the rails.
     let warm = max(HOVER_PANEL * u.w.z, LATCH_PANEL * u.w.w);
-    if (warm > 0.0 && abs(px.y - yc) <= r.w * 0.5 - lw) {
+    if (warm > 0.0 && abs(px.y - yc) <= half) {
         col = stroke(col, warm, theme.trace.rgb);
         drawn = true;
     }
-    let sp = splices(px);
     if (sp > 0.0) {
         col = stroke(col, sp, theme.grid.rgb);
         drawn = true;
     }
-    let en = ends(px);
     if (en > 0.0) {
         col = stroke(col, en, theme.grid.rgb);
         drawn = true;
     }
-    let mk = mark(px);
     if (mk > 0.0) {
         col = stroke(col, mk, theme.grid.rgb);
         drawn = true;
