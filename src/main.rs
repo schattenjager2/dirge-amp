@@ -3543,6 +3543,7 @@ impl App {
             grid: self.k.grid,
             layout: self.k.layout,
             compact: self.k.compact,
+            case: self.popped.is_some(),
             left: self.k.left,
             right: self.k.right,
             wave: &self.scope.out,

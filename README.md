@@ -398,6 +398,16 @@ where and how it was; **f** goes fullscreen from either. The view itself is
 the same, only smaller (the file card is drawn larger to stay readable);
 **tab** down to one panel for a quieter corner.
 
+With no frame of its own, the window's edge is finished as a case's: the
+canvas's background is already the chassis the screens sit in, so it only
+gets an edge, a line darker than anything around it (parting it from a
+bright desktop) and a hairline inside a little lighter than the chassis
+(parting it from a dark one). Each is a logical pixel wide, the same on all
+four sides, and quieter than the panels' own rims; each theme has its own
+(Plotter: a dark rule and the board a shade lighter; Bitmap: a dotted rule).
+With a title bar or full screen, the window manager's frame or the monitor's
+bezel does that job, so there's no edge.
+
 The dot displays keep their dot size, as a physical panel would: in any small
 window the overview and the metronome keep their dots at least 5 and 4 px
 apart, so the overview shows fewer, coarser columns over the same span (each

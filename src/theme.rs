@@ -279,6 +279,25 @@ impl Theme {
         self.spec().bg
     }
 
+    /// The case's edge, when the window has no frame of its own (popped
+    /// out): the canvas's background is already the chassis the screens
+    /// are set into, so it only needs finishing. An outer line darker
+    /// than anything around it, to part it from a bright desktop, and a
+    /// hairline inside lifted a little from the chassis, to part it from
+    /// a dark one: an edge, the same on all four sides (no light falling
+    /// from anywhere), quieter than the panels' own rims. Linear.
+    pub fn case_edge(self) -> ([f32; 3], [f32; 3]) {
+        let s = self.spec();
+        if s.ink {
+            // Slate board: a dark rule, then the board a shade lighter.
+            (s.bg.map(|v| v * 0.12), s.bg.map(|v| v * 1.25))
+        } else {
+            // Black, then the chassis lit by a little of the grid's light
+            // (1-bit: half its pixels on, see present.wgsl).
+            ([0.0; 3], std::array::from_fn(|i| s.bg[i] + s.grid[i] * 0.03))
+        }
+    }
+
     /// Slow phosphor layer decay time, as a multiple of the persistence setting.
     pub fn after_decay(self) -> f32 {
         self.spec().after_decay

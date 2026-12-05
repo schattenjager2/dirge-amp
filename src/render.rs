@@ -339,6 +339,9 @@ impl LayoutMode {
 pub struct FrameParams<'a> {
     /// Compact mode: overview, one instrument, the folded card.
     pub compact: bool,
+    /// The window has no frame (popped out): the canvas's edge is finished
+    /// as a case's (Theme::case_edge).
+    pub case: bool,
     /// New beam segments, in goniometer texture pixels.
     pub segments: &'a [Segment],
     /// Multiply factor for the accumulation texture; None leaves it untouched
@@ -721,7 +724,7 @@ impl Renderer {
         let wave_ubuf = buf("wave u", 64, uni);
         let wave_sbuf =
             buf("wave data", (WAVE_MAX_POINTS * MAX_WAVE_LANES * 16) as u64, wgpu::BufferUsages::STORAGE);
-        let present_ubuf = buf("present u", 48, uni);
+        let present_ubuf = buf("present u", 80, uni);
         let overlay_ubuf = buf("overlay u", 32, uni);
         let theme_ubuf = buf("theme u", 224, uni);
         let meter_ubuf = buf("meter u", 160, uni);
@@ -2139,6 +2142,9 @@ impl Renderer {
         self.viewport = [vx, vy, vw, vh];
         self.ov_rect = ov_rect;
         self.frame_no = self.frame_no.wrapping_add(1);
+        // The case's edge: two lines, each a logical pixel (whole screen px).
+        let edge = if p.case { self.window.scale_factor().round().max(1.0) as f32 } else { 0.0 };
+        let (edge_out, edge_in) = p.theme.case_edge();
         q.write_buffer(
             &self.present_ubuf,
             0,
@@ -2150,7 +2156,9 @@ impl Renderer {
                     self.canvas_size.0 as f32,
                     self.canvas_size.1 as f32,
                 ],
-                [p.theme.one_bit() as u32 as f32, (vh / BITMAP_LINES).floor().max(1.0), 0.0, 0.0],
+                [p.theme.one_bit() as u32 as f32, (vh / BITMAP_LINES).floor().max(1.0), edge, 0.0],
+                [edge_out[0], edge_out[1], edge_out[2], 0.0],
+                [edge_in[0], edge_in[1], edge_in[2], 0.0],
             ]),
         );
 

@@ -5,7 +5,10 @@
 struct PresentU {
     view: vec4<f32>, // letterboxed viewport in window px
     p: vec4<f32>,    // x: frame number, y: manual sRGB encode, z/w: canvas size
-    b: vec4<f32>,    // x: 1-bit (on/off pixels, ordered dither), y: its block size (px)
+    b: vec4<f32>,    // x: 1-bit (on/off pixels, ordered dither), y: its block size (px),
+                     // z: the case's edge, each line's width (px; 0: none)
+    edge_out: vec4<f32>, // the case's outer line (linear)
+    edge_in: vec4<f32>,  // its hairline inside
 };
 @group(0) @binding(0) var<uniform> u: PresentU;
 @group(0) @binding(1) var tex: texture_2d<f32>;
@@ -75,8 +78,32 @@ fn bayer(c: vec2<u32>) -> f32 {
     return (f32(v) + 0.5) / 64.0;
 }
 
+// Which line of the case's edge this pixel is on: 0 none, 1 outer, 2 the
+// hairline inside (Theme::case_edge). Measured from the canvas's own edges,
+// so it frames the canvas wherever it sits.
+fn edge_line(fp: vec2<f32>) -> u32 {
+    let w = u.b.z;
+    if (w <= 0.0) {
+        return 0u;
+    }
+    let q = fp - u.view.xy;
+    let d = min(min(q.x, q.y), min(u.view.z - q.x, u.view.w - q.y));
+    return select(select(0u, 2u, d < 2.0 * w), 1u, d < w);
+}
+
 @fragment
 fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
+    let line = edge_line(fp.xy);
+    if (line > 0u) {
+        var e = select(u.edge_in.rgb, u.edge_out.rgb, line == 1u);
+        if (u.b.x > 0.5) {
+            // 1-bit: the outer line off; the hairline's grey as half its
+            // pixels on, alternating, as a 1-bit screen drew a grey rule.
+            let p = vec2<u32>(fp.xy);
+            e = vec3<f32>(select(0.0, f32((p.x + p.y) & 1u), line == 2u));
+        }
+        return vec4<f32>(select(e, srgb(e), u.p.y > 0.5), 1.0);
+    }
     let uv = (fp.xy - u.view.xy) / u.view.zw;
     let o = 0.25 / u.view.zw; // a quarter of a screen pixel, in uv
     var c = canvas(uv, o);
