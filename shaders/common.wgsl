@@ -9,7 +9,7 @@ struct Theme {
     trace: vec4<f32>,
     hot: vec4<f32>,   // w: tone-mapped level where the hot color takes over
     after: vec4<f32>, // slow phosphor layer color; w: weight (0 = none)
-    left: vec4<f32>,
+    left: vec4<f32>,  // w: the channels wear left / right (channel_hue)
     right: vec4<f32>,
     peak: vec4<f32>,
     neg: vec4<f32>,
@@ -26,6 +26,13 @@ fn is_ink() -> bool {
 
 fn stereo_hue() -> bool {
     return theme.mode.y > 0.5;
+}
+
+// The channels themselves (the scope's two lanes, the L / R meter bars) in
+// the left / right colours: every channel-coded theme, and the ones where
+// only the channels are (Theme::channel_hue).
+fn channel_hue() -> bool {
+    return stereo_hue() || theme.left.w > 0.5;
 }
 
 // A crisp stroke with anti-aliased coverage `c`. Emissive: the stroke's light

@@ -50,6 +50,11 @@ struct Spec {
     neg: [f32; 3],
     ink: bool,
     stereo_hue: bool,
+    /// The channels themselves wear `left` and `right` (the scope's two
+    /// lanes, the L / R meter bars), and nothing else does, as on a colour
+    /// scope or a two-pen recorder: a hue apart at the same perceived
+    /// lightness (OKLab L), so neither reads louder.
+    channel_hue: bool,
     /// Band overview lanes (low, mid, high). Single-color phosphors separate
     /// them by brightness; themes with more than one emitter or ink use
     /// their own colors (P7's two phosphor layers, Stereo Pair's red and
@@ -91,12 +96,16 @@ impl Theme {
                     after: none,
                     after_weight: 0.0,
                     after_decay: 1.0,
+                    // Left the trace's ice; right turned toward lavender
+                    // (Stereo Pair's L blue / R red, at a whisper), clear of
+                    // the band colours, at the same OKLab lightness (0.923).
                     left: trace,
-                    right: trace,
+                    right: [0.76, 0.765, 1.0],
                     peak: [0.41, 0.43, 0.45],
                     neg: [1.0, 0.45, 0.30],
                     ink: false,
                     stereo_hue: false,
+                    channel_hue: true,
                     // The bands for legibility: the bass warm (a soft coral,
                     // of the warning colour's family but gentler), the mids
                     // white, the highs a clear blue (the deep one Ice's lows
@@ -122,6 +131,7 @@ impl Theme {
                     neg: [0.95, 0.62, 0.18],
                     ink: false,
                     stereo_hue: false,
+                    channel_hue: false,
                     bands: [[0.06, 0.62, 0.22], trace, [0.72, 1.0, 0.78]],
                 }
             }
@@ -143,6 +153,7 @@ impl Theme {
                     neg: [1.0, 0.50, 0.30],
                     ink: false,
                     stereo_hue: false,
+                    channel_hue: false,
                     bands: [[0.62, 0.86, 0.10], trace, [0.92, 0.95, 1.0]],
                 }
             }
@@ -164,6 +175,7 @@ impl Theme {
                     neg: [1.0, 0.72, 0.25],
                     ink: false,
                     stereo_hue: true,
+                    channel_hue: false,
                     bands: [[1.0, 0.38, 0.34], trace, [0.40, 0.58, 1.0]],
                 }
             }
@@ -185,6 +197,7 @@ impl Theme {
                     neg: [1.0, 0.18, 0.05],
                     ink: false,
                     stereo_hue: false,
+                    channel_hue: false,
                     bands: [[1.0, 0.36, 0.03], trace, [1.0, 0.80, 0.45]],
                 }
             }
@@ -204,12 +217,15 @@ impl Theme {
                     after: none,
                     after_weight: 0.0,
                     after_decay: 1.0,
+                    // A two-pen recorder: the blue-black ink for left, an
+                    // oxblood for right, as dark (OKLab L 0.508).
                     left: ink,
-                    right: ink,
+                    right: [0.25, 0.092, 0.076],
                     peak: [0.85, 0.22, 0.18],
                     neg: [0.85, 0.22, 0.18],
                     ink: true,
                     stereo_hue: false,
+                    channel_hue: true,
                     bands: [[0.85, 0.22, 0.18], ink, [0.16, 0.34, 0.85]],
                 }
             }
@@ -235,6 +251,7 @@ impl Theme {
                     neg: white,
                     ink: false,
                     stereo_hue: false,
+                    channel_hue: false,
                     bands: [[0.40, 0.40, 0.40], [0.70, 0.70, 0.70], white],
                 }
             }
@@ -264,7 +281,7 @@ impl Theme {
             v(s.trace, 0.0),
             v(s.hot, s.hot_start),
             v(s.after, s.after_weight),
-            v(s.left, 0.0),
+            v(s.left, s.channel_hue as u32 as f32),
             v(s.right, 0.0),
             v(s.peak, 0.0),
             v(s.neg, 0.0),

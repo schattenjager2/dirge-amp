@@ -102,9 +102,11 @@ fn fs(@builtin(position) fp: vec4<f32>) -> Out {
         col = wash(col, g, theme.grid.rgb);
     }
 
+    // L and R in their channels' colours where the theme has them; the
+    // loudness bars (momentary, short-term) are the sum, so stay neutral.
     var tint_l = theme.trace.rgb;
     var tint_r = theme.trace.rgb;
-    if (stereo_hue()) {
+    if (channel_hue()) {
         tint_l = theme.left.rgb;
         tint_r = theme.right.rgb;
     }

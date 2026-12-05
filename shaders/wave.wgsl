@@ -53,10 +53,11 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
     let yc = y0 + lane_h * 0.5;
     let fs_px = lane_h * 0.5 * u.q.x; // px from center to full scale
     var col = theme.panel.rgb;
-    // Lane color: channel-coded themes give L/R their colors; mid stays
-    // neutral and side, carrying both channels' difference, sits between.
+    // Lane color: channel-coded themes (and Ice's and Plotter's channels) give
+    // L/R their colors; mid stays neutral and side, carrying both channels'
+    // difference, sits between.
     var tint = theme.trace.rgb;
-    if (stereo_hue() && lanes == 2) {
+    if (channel_hue() && lanes == 2) {
         if (u.m.x > 0.5) {
             tint = select(mix(theme.left.rgb, theme.right.rgb, 0.5), theme.trace.rgb, ch == 0);
         } else {

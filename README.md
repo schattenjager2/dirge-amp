@@ -86,12 +86,12 @@ noise, flicker, chromatic aberration).
 
 | theme | reference | behavior |
 | --- | --- | --- |
-| Ice | modern lab analyzer | cool, neutral; hot traces go white |
+| Ice | modern lab analyzer | cool, neutral; hot traces go white; as a colour scope's channels, the right channel (the scope's lane, the R meter bar) turned a little toward lavender, at the same lightness (nothing else is channel-coloured; the loudness bars are the sum) |
 | P31 | green phosphor of classic analog scopes | stays green when hot; green is where the eye resolves most detail in dim light; a monochrome display, so album art shows as its brightness in the phosphor's light, as on a green-screen monitor |
 | P7 | two-layer radar phosphor | fast blue-white flash plus slow yellow-green afterglow (4x the persistence time): hue shows the signal's age; a monochrome display, so album art shows as its brightness in the flash's light, and when the cover changes the old one lingers as a yellow-green ghost, fading to a tenth in 1.5 s (P7 drew radar and vector graphics, so a cover on one is a what-if, worked from its physics) |
 | Stereo Pair | channel color coding, RCA convention | right red, left blue; goniometer beam hue follows stereo position; mid/side lanes: mid neutral, side between |
 | Sodium | amber gas discharge | narrow-band amber that deepens rather than whitening |
-| Plotter | pen plotter on slate-grey chart paper (the light theme, kept well below white to avoid glare) | ink absorbs light (Beer-Lambert): slow pen movement pools darker, crossings darken; peak hold in red pen |
+| Plotter | pen plotter on slate-grey chart paper (the light theme, kept well below white to avoid glare) | ink absorbs light (Beer-Lambert): slow pen movement pools darker, crossings darken; peak hold in red pen; as a two-pen recorder, the right channel (the scope's lane, the R meter bar) in an oxblood ink, as dark as the left's blue-black |
 | Bitmap | 1-bit bitmap display, white on black | every pixel fully on or off; greys are the share of pixels lit (8x8 ordered dither on the perceptual scale, fixed to the screen, so a still picture never crawls); its pixel is a 1080-line display's, so a sharper screen draws it in blocks; levels by brightness as a single-color phosphor (no hue: stereo position isn't colored); two exceptions, drawn in smooth grey: text, at the screen's resolution so the small type stays legible (axis labels knocked out of what's under them), and the dot displays (dot-matrix overview, metronome, strobe), where dithered moving dots would shimmer |
 
 ## Meter strip
