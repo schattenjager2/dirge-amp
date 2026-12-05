@@ -3533,8 +3533,13 @@ impl App {
                 self.card_fields = vec![("TAPE".into(), "reading\u{2026}".into())];
                 self.card_file_fields = 1;
             } else {
+                // What it takes, and where its manual is: a legend, as on a
+                // deck's lid, gone when the card becomes a tape's.
                 self.card_title = "NO TAPE".into();
-                self.card_fields = vec![("LOAD".into(), "drop audio, a folder or a playlist".into())];
+                self.card_fields = vec![
+                    ("LOAD".into(), "drop audio, a folder or a playlist".into()),
+                    ("HELP".into(), "i".into()),
+                ];
                 self.card_file_fields = 1;
             }
         }

@@ -323,7 +323,9 @@ no seekbar):
 It's hidden when the bottom margin is too small for it.
 
 With nothing loaded, the card reads **NO TAPE** and what it takes (drop
-audio, a folder or a playlist); while a drop is being read it reads
+audio, a folder or a playlist), and beside it **HELP** **i**: a legend, as
+on a deck's lid, for whoever wants the way in (gone once a tape is in, when
+the card is the tape's); while a drop is being read it reads
 **LOADING**. The instruments stay on, idle, like a deck waiting for a
 cassette: they're fed silence on a running clock, exactly as when a tape is
 paused, so each shows what it shows with its input unplugged: the beam
