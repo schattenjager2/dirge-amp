@@ -565,7 +565,9 @@ meter. The card's LEVEL field says what it is.
   (`+2.1 dB · peak` when that holds it back); a tape already over that
   isn't raised at all. The tape is measured in the background when it's
   dropped (the overview's survey: an album in a few seconds); playback starts at once at its own
-  level (`···`) and glides to the matched level over half a second.
+  level (`···`) and glides to the matched level over 0.8 s, evenly in
+  decibels, so the change is heard at one rate, not as a cut at its end.
+  (Every level change glides this way, the keys' too, only quicker.)
 - **dim** (**U**): 20 dB down from either, for the phone; again to come back.
   Not saved between runs.
 

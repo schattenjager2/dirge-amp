@@ -1053,7 +1053,7 @@ const WIND_HOLD_S: f64 = 0.25;
 const CUE_DB: f64 = -12.0;
 /// How fast the level goes to and from the cue's (s).
 const CUE_LEVEL_S: f64 = 0.08;
-const LEVEL_ARRIVE_S: f64 = 0.5;
+const LEVEL_ARRIVE_S: f64 = 0.8;
 
 /// The gain level matching gives a tape of loudness `lufs` and loudest true
 /// peak `peak` (dB), and whether the peak ceiling held it back: down as far

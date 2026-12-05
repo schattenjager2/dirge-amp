@@ -1055,8 +1055,8 @@ impl Player {
     /// Set the speed the motor holds the platter at while playing: 1 is
     /// normal, negative plays in reverse. The motor ramps to it.
     /// Set the listening level: linear `gain` (1 = unity: the file's own
-    /// samples, untouched), reached over `ramp` s (a straight line, so no
-    /// step is ever audible).
+    /// samples, untouched), reached over `ramp` s, evenly in decibels (so
+    /// the change is heard at one rate throughout, and no step is audible).
     pub fn set_gain(&self, gain: f64, ramp: f64) {
         self.shared.gain_ramp.store(ramp.to_bits(), Ordering::Relaxed);
         self.shared.gain.store(gain.to_bits(), Ordering::Relaxed);
@@ -1260,7 +1260,7 @@ impl Deck {
             mute: false,
             gain: f64::from_bits(shared.gain.load(Ordering::Relaxed)),
             gain_target: f64::from_bits(shared.gain.load(Ordering::Relaxed)),
-            gain_step: 0.0,
+            gain_step: 1.0,
             mono: if shared.mono.load(Ordering::Relaxed) { 1.0 } else { 0.0 },
             before: None,
             after: None,
@@ -1433,14 +1433,18 @@ impl Deck {
         }
         let ahead0 = now.saturating_duration_since(hand_at).as_secs_f64();
         let (step, torque) = (self.step, self.torque);
-        // A new listening level: a straight ramp to it over the time asked
-        // (a whole frame's worth at least, so even "now" doesn't click).
+        // A new listening level: a ramp to it over the time asked, even in
+        // decibels, as the ear hears it (a straight line in amplitude puts
+        // most of a big cut's drop at the end, where it reads as a cut); a
+        // whole frame's worth at least, so even "now" doesn't click.
         let mono_target = if shared.mono.load(Ordering::Relaxed) { 1.0 } else { 0.0 };
         let target = f64::from_bits(shared.gain.load(Ordering::Relaxed));
         if target != self.gain_target {
             let ramp = f64::from_bits(shared.gain_ramp.load(Ordering::Relaxed)).max(0.005);
             self.gain_target = target;
-            self.gain_step = (target - self.gain).abs() / (ramp * self.dev_sr);
+            // (The factor each sample is multiplied by; gains are never 0.)
+            let (from, to) = (self.gain.max(1e-9), target.max(1e-9));
+            self.gain_step = (to / from).powf(1.0 / (ramp * self.dev_sr));
         }
 
         for (n, frame) in data.chunks_exact_mut(self.channels).enumerate() {
@@ -1565,8 +1569,9 @@ impl Deck {
             };
             // The listening level, ramped to its target (see set_gain).
             if self.gain != self.gain_target {
-                let d = self.gain_target - self.gain;
-                self.gain = if d.abs() <= self.gain_step { self.gain_target } else { self.gain + self.gain_step.copysign(d) };
+                let next = self.gain * self.gain_step;
+                let past = if self.gain_step > 1.0 { next >= self.gain_target } else { next <= self.gain_target };
+                self.gain = if past { self.gain_target } else { next };
             }
             let (l, r) = if self.gain == 1.0 { (l, r) } else { ((l as f64 * self.gain) as f32, (r as f64 * self.gain) as f32) };
             // Mono: the two channels' average (centered sound keeps its
@@ -2353,8 +2358,9 @@ mod tests {
         assert!(buf.chunks(2).all(|f| f[0] == l && f[1] == r), "back to stereo: exactly the file");
     }
 
-    /// A gain change is a straight ramp over the time asked: no step larger
-    /// than that ramp's, and it lands exactly on the target.
+    /// A gain change is a ramp even in decibels over the time asked: every
+    /// sample's change the same in dB, halfway in dB at half the time, and
+    /// it lands exactly on the target.
     #[test]
     fn gain_ramps_without_steps() {
         let t = Arc::new(Track { name: "t".into(), sample_rate: SR as u32, samples: vec![0.5; 2 * 48000], info: Default::default() });
@@ -2370,9 +2376,12 @@ mod tests {
             d.render(&shared, &mut buf, Instant::now(), 0.0);
             out.extend(buf.chunks(2).map(|f| f[0] as f64));
         }
-        let max_step = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
-        let allowed = 0.5 * 0.9 / (0.03 * SR) * 1.01;
+        let max_step = out.windows(2).map(|w| (w[1] / w[0]).ln().abs()).fold(0.0, f64::max);
+        let allowed = 0.1f64.ln().abs() / (0.03 * SR) * 1.01;
         assert!(max_step <= allowed, "step {max_step} > {allowed}");
+        let half = (0.015 * SR) as usize;
+        let mid = 0.5 * 0.1f64.sqrt(); // -10 dB of the -20
+        assert!((out[half] / mid).ln().abs() < 0.01, "halfway {} (want {mid})", out[half]);
         let reach = (0.03 * SR) as usize + 2;
         assert!((out[reach] - 0.05).abs() < 1e-6 && (out[out.len() - 1] - 0.05).abs() < 1e-6, "{} {}", out[reach], out[out.len() - 1]);
     }
