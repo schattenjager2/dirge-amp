@@ -473,11 +473,13 @@ dependencies = [
  "image",
  "libc",
  "pollster",
+ "raw-window-handle",
  "realfft",
  "symphonia",
  "symphonia-metadata",
  "wgpu",
  "winit",
+ "x11rb",
 ]
 
 [[package]]

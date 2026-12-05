@@ -1,6 +1,7 @@
 mod aiff;
 mod analysis;
 mod art;
+mod aspect;
 mod lame;
 mod lamp;
 mod survey;
@@ -3904,6 +3905,8 @@ impl ApplicationHandler for App {
                 WindowLevel::Normal
             });
         let window = Arc::new(el.create_window(attrs).expect("create window"));
+        // Resizing keeps the canvas's shape: no bars to chase away.
+        aspect::hold(&window, self.canvas);
         match Renderer::new(window.clone(), self.canvas) {
             Ok(r) => self.renderer = Some(r),
             Err(e) => {

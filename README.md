@@ -21,7 +21,10 @@ chunk played as noise, or the last packet lost where the sound ends the file)
 and skips the ID3 chunk where an AIFF's tags and cover live; checked against
 real files sample for sample. Rendering happens on a fixed-size canvas
 (default 3840x2160) that is filtered down to the window, so a 1080p capture
-is supersampled and the look doesn't change with window size.
+is supersampled and the look doesn't change with window size. On X11 the
+window keeps the canvas's shape as you resize it (an ICCCM aspect hint the
+window manager enforces), so the canvas always fills it; maximised, full
+screen on an odd-shaped screen, or on Wayland, it is letterboxed instead.
 
 ## Keys
 
