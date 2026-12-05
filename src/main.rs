@@ -1067,6 +1067,14 @@ fn match_gain(lufs: f64, peak: f64) -> (f64, bool) {
 /// How long the overview takes to come up when its data arrives (s), like
 /// a display's filaments warming.
 const OV_WARM_S: f32 = 0.35;
+/// The dot displays' unlit dots (a fraction of the grid colour): as a
+/// cold deck stands, in room light, and with a tape in, when the lit dots
+/// beside them pull the eye's contrast down and they recede. Not a change
+/// in the panel, the eye's: the matrix comes into focus as a tape goes in.
+const UNLIT_COLD: f32 = 0.07;
+const UNLIT_LOADED: f32 = 0.025;
+/// Its time constant (s), so the step takes about the overview's warm-up.
+const UNLIT_TAU_S: f32 = 0.12;
 /// The window size `C` shrinks to (logical px), and the starting size.
 const COMPACT_SIZE: (f64, f64) = (640.0, 360.0);
 const START_SIZE: (f64, f64) = (1600.0, 900.0);
@@ -1174,6 +1182,8 @@ struct App {
     /// (0-1) following it: quick to come, slower to go.
     drag_over: bool,
     drag_glow: f32,
+    /// The dot displays' unlit dots, easing between UNLIT_COLD and UNLIT_LOADED.
+    unlit: f32,
     /// The platter's speed when the overview was last drawn (its travel
     /// over a frame takes the mean of the frame's two ends).
     ov_speed: f64,
@@ -1380,6 +1390,7 @@ impl App {
             gain_ramp: LEVEL_RAMP_S,
             drag_over: false,
             drag_glow: 0.0,
+            unlit: UNLIT_COLD,
             ov_speed: 0.0,
             splice_seen: None,
             splice_at: None,
@@ -3400,6 +3411,8 @@ impl App {
 
         let tau = if self.drag_over { DRAG_GLOW_IN_S } else { DRAG_GLOW_OUT_S };
         self.drag_glow += (self.drag_over as u32 as f32 - self.drag_glow) * (1.0 - (-dt / tau).exp());
+        let unlit = if self.player.is_some() { UNLIT_LOADED } else { UNLIT_COLD };
+        self.unlit += (unlit - self.unlit) * (1.0 - (-dt / UNLIT_TAU_S).exp());
         let x = self.ov_warm.map_or(1.0, |t| (now.duration_since(t).as_secs_f32() / OV_WARM_S).min(1.0));
         let ov_warm = x * x * (3.0 - 2.0 * x);
         // An empty deck (nothing in it, nothing on its way) runs the dot
@@ -3541,6 +3554,7 @@ impl App {
             db_range: (analysis::DB_TOP, analysis::DB_BOTTOM),
             f_range: (analysis::F_MIN, analysis::F_MAX),
             grid: self.k.grid,
+            unlit: self.unlit,
             layout: self.k.layout,
             compact: self.k.compact,
             case: self.popped.is_some(),

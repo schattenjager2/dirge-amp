@@ -24,7 +24,7 @@ struct OvU {
     s1: vec4<f32>,
     e: vec4<f32>, // the tape's head (x, y: known) and tail (z, w: known), in columns from the needle
     w: vec4<f32>, // x: the lamp test's clock (s; on a cold deck), y: its level (0: none); z: a file held over the window (0-1); w: a drop's latch (the card's, 0-1)
-    v: vec4<f32>, // x: the lamp test's shuffle (a whole number under 2^24); y: its path, fixed (0: shuffled); z: the tape's travel over this frame (columns, dots)
+    v: vec4<f32>, // x: the lamp test's shuffle (a whole number under 2^24); y: its path, fixed (0: shuffled); z: the tape's travel over this frame (columns, dots); w: the unlit dots, a fraction of the grid colour (dots, metronome, strobe)
     t: vec4<f32>, // the waveform's timing marks: x: where the track at the left edge started (columns from the needle; -1e9: the leader), y: seconds a column, z: short tick, w: long tick (s)
     x: vec4<f32>, // the waveform's colour: the bands' weights (low, mid, high; amplitude) before they mix
 };
@@ -680,7 +680,7 @@ fn metronome(px: vec2<f32>) -> vec4<f32> {
     }
     var col = theme.bg.rgb;
     if (u.q.y > 0.5) {
-        col = stroke(col, c * 0.07, theme.grid.rgb);
+        col = stroke(col, c * u.v.w, theme.grid.rgb);
     }
     let v = cols[ci];
     var lit = 0.0;
@@ -739,7 +739,7 @@ fn strobe(px: vec2<f32>) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     var col = theme.bg.rgb;
-    col = stroke(col, c * 0.07, theme.grid.rgb);
+    col = stroke(col, c * u.v.w, theme.grid.rgb);
     if (u.p.w > 0.5) {
         col = stroke(col, min(lit, 1.0) * 0.75, theme.trace.rgb);
     }
@@ -840,7 +840,7 @@ fn tape(px0: vec2<f32>, off: f32) -> vec4<f32> {
     if (c > 0.0) {
         if (u.q.y > 0.5) {
             // Unlit dots stay faintly visible, as on a real dot display.
-            col = stroke(col, c * 0.07, theme.grid.rgb);
+            col = stroke(col, c * u.v.w, theme.grid.rgb);
             drawn = true;
         }
         if (u.w.z > 0.0) {

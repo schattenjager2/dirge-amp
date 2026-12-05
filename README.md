@@ -121,8 +121,12 @@ slice of track time; dots grow from the center line, dim out to the slice's
 peak and bright out to its RMS (the same language as the meter strip), with
 the outermost dots partially lit so levels aren't rounded. Linear amplitude,
 as in DJ software. Computed from 10 ms blocks in the background analysis pass.
-Unlit dots stay faintly visible, like a real dot display; in Stereo Pair each
-column's hue shows its stereo balance.
+Unlit dots stay faintly visible, like a real dot display: plainly on a cold
+deck, a panel in room light, and receding when a tape goes in, as the eye's
+contrast falls to the lit dots beside them; the matrix comes into focus over
+about the overview's warm-up (the metronome's and the strobe's dots with it;
+**g** still turns off the matrix's and the metronome's). In Stereo Pair each column's hue shows its
+stereo balance.
 
 ### One tape, no cuts
 

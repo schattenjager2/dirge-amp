@@ -357,6 +357,9 @@ pub struct FrameParams<'a> {
     pub db_range: (f32, f32),
     pub f_range: (f32, f32),
     pub grid: bool,
+    /// The dot displays' unlit dots, a fraction of the grid colour (main.rs
+    /// UNLIT_COLD / UNLIT_LOADED).
+    pub unlit: f32,
     pub layout: LayoutMode,
     pub left: LeftPanel,
     pub right: RightPanel,
@@ -1771,7 +1774,7 @@ impl Renderer {
                         0.0
                     } else {
                         ov.travel.clamp(-(OV_MARGIN as f32), OV_MARGIN as f32)
-                    }, 0.0],
+                    }, p.unlit],
                     ov.ruler,
                     [ov.band_weights[0], ov.band_weights[1], ov.band_weights[2], 0.0],
                 ]),
@@ -1824,6 +1827,7 @@ impl Renderer {
                         [0.0; 4],
                         [0.0; 4],
                         lamp_w,
+                        [0.0, 0.0, 0.0, p.unlit],
                     ]),
                 );
                 // The pitch readout: in the margin to its left, in line with
@@ -1875,6 +1879,7 @@ impl Renderer {
                     [0.0; 4],
                     [0.0; 4],
                     lamp_w,
+                    [0.0, 0.0, 0.0, p.unlit],
                 ]),
             );
             Some(rect)
