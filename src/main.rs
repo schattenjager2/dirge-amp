@@ -1222,6 +1222,12 @@ struct App {
     /// A needle drop waiting for its track to load: (tape index, frame,
     /// whether the record was turning: a drop doesn't start or stop it).
     needle_to: Option<(usize, f64, bool)>,
+    /// The deck was last paused by hand (space, or the pause command), not
+    /// stopped by the music running out: a new tape dropped in stays paused.
+    /// Into a deck that ran out (or a cold one), it plays.
+    hand_paused: bool,
+    /// A new tape's first track waiting to load: whether it starts playing.
+    tape_play: Option<bool>,
     /// The mark (`Q` sets it, `q` returns to it): one place on the tape, as
     /// (tape index, frame), like a deck's counter memory. Gone with the tape.
     mark: Option<(usize, f64)>,
@@ -1382,6 +1388,8 @@ impl App {
             ov_anchor: None,
             ov_tape: None,
             needle_to: None,
+            hand_paused: false,
+            tape_play: None,
             mark: None,
             hold: None,
             winding: None,
@@ -1535,6 +1543,9 @@ impl App {
                     self.ov_anchor = None;
                     self.needle_to = None;
                     self.mark = None;
+                    // Paused by hand, it stays paused; otherwise it plays
+                    // (the deck had run out, was playing, or was cold).
+                    self.tape_play = Some(!self.hand_paused);
                     // The tracks kept or decoded ahead were the old tape's.
                     self.prev = None;
                     self.spare = None;
@@ -1766,6 +1777,8 @@ impl App {
         self.ov_anchor = None;
         self.ov_tape = None;
         self.needle_to = None;
+        self.hand_paused = false;
+        self.tape_play = None;
         self.mark = None;
         self.kept = false;
         self.loudness = None;
@@ -1826,6 +1839,7 @@ impl App {
         prep.poll();
         if prep.failed {
             self.loading = None;
+            self.tape_play = None;
             return;
         }
         let Some(track) = prep.track.clone() else { return };
@@ -1833,10 +1847,13 @@ impl App {
         eprintln!("{}: {} Hz, {:.1} s", track.name, track.sample_rate, track.duration_secs());
         // Dropped onto this track past a splice: the needle goes down there.
         let (from, playing) = self.needle_to.take().filter(|&(i, ..)| i == prep.index).map_or((0.0, true), |(_, f, pl)| (f, pl));
+        // A new tape: play / pause as poll_tape decided, not as the old one was.
+        let tape_play = self.tape_play.take();
+        let playing = tape_play.unwrap_or(playing);
         // At the stream's rate, the record changes under the needle without
         // stopping the stream (adopted when the callback takes it up).
         if let Some(p) = &mut self.player {
-            if p.drop_on(track.clone(), from) {
+            if p.drop_on(track.clone(), from, tape_play == Some(true)) {
                 let_go(self.next.take());
                 self.dropping = Some(prep);
                 return;
@@ -1873,6 +1890,7 @@ impl App {
                     p.seek_to(0.0);
                 }
                 p.toggle_pause();
+                self.hand_paused = !p.is_playing();
             }
         }
     }
@@ -2633,6 +2651,12 @@ impl App {
                 }
             }
             "eject" => self.eject(),
+            // DIRGE_KEYS "playing?": play / pause, and why, to stderr (testing).
+            "playing?" => {
+                if let Some(p) = &self.player {
+                    eprintln!("playing? {} (hand paused {}) {:.1} s into {}", p.is_playing(), self.hand_paused, p.audible_pos() / p.track.sample_rate as f64, p.track.name);
+                }
+            }
             // DIRGE_KEYS "at:S": the needle to S s into the track (testing;
             // negative: S s before its end).
             c if c.starts_with("at:") => {
@@ -2659,6 +2683,7 @@ impl App {
             "pause" => {
                 if let Some(p) = &self.player {
                     p.toggle_pause();
+                    self.hand_paused = !p.is_playing();
                 }
             }
             "F" => self.toggle_pop_out(),

@@ -485,6 +485,9 @@ struct ClockSnap {
 
 struct Shared {
     playing: AtomicBool,
+    /// A needle drop that sets the record turning when it's taken (a new
+    /// tape into a deck that ran out, not one paused by hand).
+    drop_play: AtomicBool,
     /// Varispeed: the speed the motor holds the platter at while playing
     /// (f64 bits; 1 = normal, negative = reverse).
     varispeed: AtomicU64,
@@ -649,6 +652,7 @@ impl Shared {
     fn new(track: Arc<Track>, varispeed: f64, gain: f64, mono: bool) -> Self {
         Shared {
             playing: AtomicBool::new(true),
+            drop_play: AtomicBool::new(false),
             varispeed: AtomicU64::new(varispeed.to_bits()),
             gain: AtomicU64::new(gain.to_bits()),
             gain_ramp: AtomicU64::new(0f64.to_bits()),
@@ -886,11 +890,15 @@ impl Player {
     /// stream: the callback swaps the record at its next buffer, so there's
     /// no gap, only the cut. Only for a track at the stream's rate (returns
     /// false otherwise). Anything queued to follow is dropped: it followed
-    /// the old track. poll_advance reports it (Advance::Dropped).
-    pub fn drop_on(&mut self, track: Arc<Track>, from: f64) -> bool {
+    /// the old track. poll_advance reports it (Advance::Dropped). `play`
+    /// sets a stopped record turning as it goes down; false leaves play /
+    /// pause as it is.
+    pub fn drop_on(&mut self, track: Arc<Track>, from: f64, play: bool) -> bool {
         if track.sample_rate != self.track.sample_rate {
             return false;
         }
+        // (Before the drop itself: the callback reads it on taking that.)
+        self.shared.drop_play.store(play, Ordering::Relaxed);
         *self.shared.next.lock().unwrap() = None;
         *self.shared.prev.lock().unwrap() = None;
         self.drop_from = self.audible_pos();
@@ -1347,6 +1355,11 @@ impl Deck {
             let gone = std::mem::replace(&mut *shared.current.lock().unwrap(), (self.generation, self.track.clone())).1;
             self.retire(shared, Some(gone));
             self.edge = 0;
+            // (Taken with the drop, so a record that had run out isn't
+            // stopped again at the old track's end.)
+            if shared.drop_play.swap(false, Ordering::Relaxed) {
+                shared.playing.store(true, Ordering::Relaxed);
+            }
         }
         // The neighbours as queued now (kept if the queue's busy).
         let mut gone = [None, None];
