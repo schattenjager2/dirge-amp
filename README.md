@@ -620,7 +620,9 @@ To change tracks, hold **space**: the track list appears (titles and lengths;
 the artist only when it differs between tracks), ▸ on the cue and • on the
 track playing. When every track is tagged with the same album, it heads the
 list as on a J-card (with the artist, when that's shared too); with any
-doubt (an untagged track, a second album) there's no heading. **↑ / ↓** move the cue while the music keeps playing;
+doubt (an untagged track, a second album) there's no heading. After it, past
+a dot, the line also gives the time into the whole tape and its total
+(`Album · 12:07 / 47:31`), when every track's length is known. **↑ / ↓** move the cue while the music keeps playing;
 **releasing space drops the needle** on the cued track (the current one plays
 on until the new one is decoded, then cuts over). **Esc** while holding
 cancels. A quick tap of space is still play / pause (it acts on release, once

@@ -1120,6 +1120,9 @@ struct App {
     /// The tape: the dropped tracks, in order, and which one is playing.
     tape: Vec<audio::TapeEntry>,
     tape_pos: usize,
+    /// Where the needle is in the playing track (s; the last frame's), for
+    /// the tape pane's running time.
+    tape_secs: Option<f64>,
     tape_rx: Option<Receiver<Vec<audio::TapeEntry>>>,
     /// Files from the drop in progress (a multi-file drop arrives as one
     /// event per file).
@@ -1350,6 +1353,7 @@ impl App {
             loading: None,
             tape: Vec::new(),
             tape_pos: 0,
+            tape_secs: None,
             tape_rx: None,
             drops: Vec::new(),
             drop_at: Instant::now(),
@@ -2491,12 +2495,29 @@ impl App {
             .collect();
         let w = titles.iter().map(|t| t.chars().count()).max().unwrap_or(0).min(56);
         let start = cue.saturating_sub(TAPE_ROWS / 2).min(self.tape.len().saturating_sub(TAPE_ROWS));
-        // The album heads the list, as on a J-card, when the tape is one.
+        // The album heads the list, as on a J-card, when the tape is one;
+        // after it (past a middle dot), the time into the tape and its total
+        // (when every length is known). Across a splice the needle may be
+        // a moment into the neighbour, which the sum follows.
         let heading = tape_heading(&self.tape.iter().map(|e| (e.artist.as_deref(), e.album.as_deref())).collect::<Vec<_>>());
-        let head = heading.map(|h| {
+        let total: Option<f64> = self.tape.iter().map(|e| e.secs).sum();
+        let clock = total.map(|t| {
+            let before: f64 = self.tape.iter().take(self.tape_pos).filter_map(|e| e.secs).sum();
+            match self.tape_secs {
+                Some(s) => format!("{} / {}", mmss((before + s).clamp(0.0, t)), mmss(t)),
+                None => mmss(t),
+            }
+        });
+        let head = (heading.is_some() || clock.is_some()).then(|| {
             // (Its own width, the pane widening for it, up to a card title's.)
+            let h = heading.unwrap_or_default();
             let h: String = if h.chars().count() > 64 { h.chars().take(63).chain(['…']).collect() } else { h };
-            [(String::new(), h), (String::new(), String::new())]
+            let line = match clock {
+                Some(c) if h.is_empty() => c,
+                Some(c) => format!("{h} \u{b7} {c}"),
+                None => h,
+            };
+            [(String::new(), line), (String::new(), String::new())]
         });
         head.into_iter()
             .flatten()
@@ -3486,6 +3507,7 @@ impl App {
             *c = [*cur, *pk];
         }
 
+        self.tape_secs = tape_secs;
         self.strobe.update(now, tape_secs, self.platter.ratio());
         // The pitch readout beside it: the set speed, as a turntable's,
         // under the platter's when that's not normal ("½" over "−0.5%",
