@@ -487,6 +487,7 @@ rate, leaving it paused.
   goes back is kept, so rocking over a join decodes nothing again. The walls
   that remain are the tape's two ends, and a splice into a track at another
   sample rate or one not decoded yet.
+- A Pioneer DDJ-200, if one is plugged in, is a hand too (`src/controller.rs`): touch a platter's top and turn it (one turn is a 33 1/3 record's turn, 1.8 s), and either Play plays / pauses.
 
 ## Varispeed
 

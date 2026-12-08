@@ -11,6 +11,7 @@ mod hist;
 mod card;
 mod labels;
 mod meters;
+mod controller;
 mod audio;
 mod render;
 mod resample;
@@ -946,6 +947,14 @@ struct Grab {
     prev: f64,
     at: Instant,
     vel: f64,
+    /// A controller's platter is the hand (not the mouse): its steps
+    /// turned since it was touched.
+    platter: Option<i64>,
+    /// The platter pushed by its edge, untouched: where the motor alone
+    /// would have the record now (frames, carried along at the set speed,
+    /// or still while paused; the steps add to it), and when the edge last
+    /// moved.
+    edge: Option<(f64, Instant)>,
 }
 
 /// The hand's velocity is smoothed over this long (s) before it's sent to
@@ -1081,6 +1090,9 @@ const START_SIZE: (f64, f64) = (1600.0, 900.0);
 /// How far the record moves per (logical) px of hand movement, whatever the
 /// overview's span: 100 px is 0.6 s, about how far a hand moves vinyl.
 const SCRATCH_S_PER_PX: f64 = 0.006;
+/// A platter pushed by its edge: the push is over once the edge has been
+/// still this long (s). (At a slow push the steps come 50 ms or more apart.)
+const EDGE_IDLE_S: f64 = 0.25;
 /// The lamp test waits this long after the deck stands empty (s): the
 /// display powering up first.
 const LAMP_TEST_AFTER_S: f32 = 0.5;
@@ -1156,6 +1168,10 @@ struct App {
     grab: Option<Grab>,
     /// DIRGE_KEYS "scratch" waiting for the overview strip to be drawn.
     scratch_pending: bool,
+    /// A DJ controller's platters and Play (unadvertised; see controller.rs),
+    /// and which platters are touched.
+    controller: Receiver<controller::Control>,
+    touched: [bool; 2],
     /// Varispeed: speed magnitude (1 ± VARISPEED_RANGE) and direction. Kept
     /// here so it carries on into the next track; not saved between runs.
     speed: f64,
@@ -1368,6 +1384,8 @@ impl App {
             cursor: [0.0; 2],
             grab: None,
             scratch_pending: false,
+            controller: controller::watch(),
+            touched: [false; 2],
             last_press: None,
             wheel: 0.0,
             wheel_aim: None,
@@ -1670,6 +1688,9 @@ impl App {
         if let Some(g) = &mut self.grab {
             g.pos0 += d;
             g.prev += d;
+            if let Some((ride, _)) = &mut g.edge {
+                *ride += d;
+            }
         }
         self.last_pos += d;
         if let Some(q) = &mut self.quiet {
@@ -1889,13 +1910,7 @@ impl App {
                 self.load(c);
             }
         } else if held.is_some() {
-            if let Some(p) = &self.player {
-                if !p.is_playing() && p.audible_pos() >= p.track.frames() as f64 - 1.0 {
-                    p.seek_to(0.0);
-                }
-                p.toggle_pause();
-                self.hand_paused = !p.is_playing();
-            }
+            self.play_pause();
         }
     }
 
@@ -1903,6 +1918,9 @@ impl App {
     /// the record under the playhead (right pulls earlier audio back: plays
     /// backwards); holding still stops it.
     fn hand_down(&mut self) {
+        if self.grab.is_some() {
+            return;
+        }
         let (Some(r), Some(p)) = (&self.renderer, &self.player) else { return };
         let Some([x, y]) = r.window_to_canvas(self.cursor[0], self.cursor[1]) else { return };
         let Some(rect) = r.overview_rect() else { return };
@@ -1913,7 +1931,7 @@ impl App {
         p.set_grab(true);
         let fpp = self.frames_per_px(p.track.sample_rate);
         let x = self.cursor[0];
-        self.grab = Some(Grab { x0: x, pos0, frames_per_px: fpp, x, synthetic: None, prev: pos0, at: Instant::now(), vel: 0.0 });
+        self.grab = Some(Grab { x0: x, pos0, frames_per_px: fpp, x, synthetic: None, prev: pos0, at: Instant::now(), vel: 0.0, platter: None, edge: None });
     }
 
     /// A press on the overview strip: the second of a double-click lifts the
@@ -2003,7 +2021,7 @@ impl App {
     /// (only when it changes), so it follows a tape going in or the strip
     /// going away under a still pointer too.
     fn update_cursor(&mut self) {
-        let want = if self.grab.is_some() {
+        let want = if self.mouse_held() {
             CursorIcon::Grabbing
         } else if let Some(e) = self.edge.filter(|_| self.popped.is_some()) {
             CursorIcon::from(e)
@@ -2203,6 +2221,8 @@ impl App {
             prev: pos0,
             at: Instant::now(),
             vel: 0.0,
+            platter: None,
+            edge: None,
         });
     }
 
@@ -2214,10 +2234,120 @@ impl App {
         }
     }
 
+    /// The mouse's hand on the record, not a platter's.
+    fn mouse_held(&self) -> bool {
+        self.grab.as_ref().is_some_and(|g| g.platter.is_none())
+    }
+
+    /// The mouse let go (or the window lost focus): its hand comes off the
+    /// record; a platter's stays, wherever the focus is.
+    fn mouse_up(&mut self) {
+        if self.mouse_held() {
+            self.hand_up();
+        }
+    }
+
+    /// Each frame: a controller's messages. Touching a platter puts a hand
+    /// on the record (unless the mouse has it) as the mouse does, and
+    /// turning it moves the record one turn of a 33 1/3 record per turn;
+    /// the last platter let go lets go of the record.
+    fn platter_poll(&mut self) {
+        while let Ok(m) = self.controller.try_recv() {
+            match m {
+                controller::Control::Play => self.play_pause(),
+                controller::Control::Touch(d, down) => {
+                    self.touched[d] = down;
+                    let any = self.touched.iter().any(|&t| t);
+                    if let Some(g) = self.grab.as_mut().filter(|g| any && g.edge.is_some()) {
+                        // A hand comes down on a platter being pushed: it
+                        // holds the record where the push had it.
+                        g.edge = None;
+                        g.pos0 = g.prev;
+                        g.platter = Some(0);
+                    } else if any && self.grab.is_none() {
+                        self.platter_down(false);
+                    } else if !any && self.grab.as_ref().is_some_and(|g| g.platter.is_some()) {
+                        self.hand_up();
+                    }
+                }
+                controller::Control::Turn(d, n) => {
+                    if let Some(s) = self.grab.as_mut().and_then(|g| g.platter.as_mut()).filter(|_| self.touched[d]) {
+                        *s += n as i64;
+                    }
+                }
+                controller::Control::Edge(n) => {
+                    if self.touched.iter().any(|&t| t) || n == 0 {
+                        continue;
+                    }
+                    if self.grab.is_none() {
+                        self.platter_down(true);
+                    }
+                    if let Some(g) = self.grab.as_mut().filter(|g| g.edge.is_some()) {
+                        *g.platter.as_mut().unwrap() += n as i64;
+                        g.edge.as_mut().unwrap().1 = Instant::now();
+                    }
+                }
+            }
+        }
+        // The edge left alone a moment: the push is over, the motor has
+        // the record (already at its speed: nothing to hear).
+        if self.grab.as_ref().and_then(|g| g.edge).is_some_and(|(_, t)| t.elapsed().as_secs_f64() > EDGE_IDLE_S) {
+            self.hand_up();
+        }
+    }
+
+    /// The speed the motor holds the platter at (times normal): the set
+    /// speed playing, still paused.
+    fn motor_speed(&self) -> f64 {
+        match &self.player {
+            Some(p) if p.is_playing() => self.varispeed(),
+            _ => 0.0,
+        }
+    }
+
+    /// A controller's platter takes the record: touched on top (`edge`
+    /// false), the hand holds it; pushed by its edge, the hand rides along
+    /// at the motor's speed (so taking hold is silent) and adds the push.
+    fn platter_down(&mut self, edge: bool) {
+        let motor = if edge { self.motor_speed() } else { 0.0 };
+        let Some(p) = &self.player else { return };
+        let pos0 = p.engine_pos();
+        let vel = motor * p.track.sample_rate as f64;
+        p.set_grab(true);
+        p.set_hand(pos0, vel);
+        let now = Instant::now();
+        self.grab = Some(Grab {
+            x0: 0.0,
+            pos0,
+            frames_per_px: 0.0,
+            x: 0.0,
+            synthetic: None,
+            prev: pos0,
+            at: now,
+            vel,
+            platter: Some(0),
+            edge: edge.then_some((pos0, now)),
+        });
+    }
+
+    /// Play / pause, as a tap of the space bar: at the end of the tape's
+    /// last track, from its start again.
+    fn play_pause(&mut self) {
+        if let Some(p) = &self.player {
+            if !p.is_playing() && p.audible_pos() >= p.track.frames() as f64 - 1.0 {
+                p.seek_to(0.0);
+            }
+            p.toggle_pause();
+            self.hand_paused = !p.is_playing();
+        }
+    }
+
     /// With a hand on the record, on every mouse move and every frame: tell
     /// the platter where the hand is and how fast it's moving.
     fn steer(&mut self) {
+        let motor = self.motor_speed();
         let (Some(g), Some(p)) = (&mut self.grab, &self.player) else { return };
+        // (A platter's hand is where its steps say: nothing to read here.)
         if let Some(t0) = g.synthetic {
             // Two seconds of back-and-forth, half a second per swing.
             let t = t0.elapsed().as_secs_f64();
@@ -2227,16 +2357,24 @@ impl App {
             }
             // ±40 px at 2 Hz: up to about 3x speed, a typical scratch.
             g.x = g.x0 + (40.0 * (std::f64::consts::TAU * 2.0 * t).sin()) as f32;
-        } else {
+        } else if g.platter.is_none() {
             g.x = self.cursor[0];
         }
         let sr = p.track.sample_rate as f64;
         // (On across a splice into a neighbour the player has; else to the
         // track's ends.)
         let (lo, hi) = p.reach();
-        let hand = (g.pos0 - (g.x - g.x0) as f64 * g.frames_per_px).clamp(lo, hi);
         let now = Instant::now();
         let dt = now.duration_since(g.at).as_secs_f64();
+        if let Some((ride, _)) = &mut g.edge {
+            *ride = (*ride + motor * sr * dt).clamp(lo, hi);
+        }
+        let base = g.edge.map_or(g.pos0, |(ride, _)| ride);
+        let hand = match g.platter {
+            Some(steps) => base + steps as f64 / controller::STEPS_PER_TURN * controller::TURN_S * sr,
+            None => g.pos0 - (g.x - g.x0) as f64 * g.frames_per_px,
+        }
+        .clamp(lo, hi);
         g.at = now;
         if dt > 0.0 {
             let raw = (hand - g.prev) / dt;
@@ -3009,7 +3147,7 @@ impl App {
         let dt = (frame_ms / 1000.0).min(0.1);
         self.last_frame = now;
         if let Some(t) = self.cursor_shown_at {
-            if self.grab.is_some() {
+            if self.mouse_held() {
                 self.cursor_shown_at = Some(now);
             } else if now.duration_since(t) > CURSOR_HIDE {
                 self.cursor_shown_at = None;
@@ -3023,6 +3161,7 @@ impl App {
         if self.scratch_pending {
             self.start_synthetic_scratch();
         }
+        self.platter_poll();
         self.steer();
         if let (Some(t), None) = (self.space_at, self.cue) {
             if now.duration_since(t) >= HOLD && !self.tape.is_empty() {
@@ -4035,7 +4174,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => {
                 self.space_at = None;
                 self.cue = None;
-                self.hand_up();
+                self.mouse_up();
                 self.wind_stop();
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -4052,7 +4191,7 @@ impl ApplicationHandler for App {
                     self.edge = self.edge_at();
                 }
                 self.update_cursor();
-                if self.grab.is_some() {
+                if self.mouse_held() {
                     self.steer();
                 }
             }
@@ -4067,7 +4206,7 @@ impl ApplicationHandler for App {
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => self.span_click(),
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
                 ElementState::Pressed => self.mouse_down(),
-                ElementState::Released => self.hand_up(),
+                ElementState::Released => self.mouse_up(),
             },
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
