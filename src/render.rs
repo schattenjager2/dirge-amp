@@ -649,6 +649,36 @@ pub struct Renderer {
     pipes: Pipelines,
     shaders: Vec<Watched>, // beam, gonio, spectrum, present, wave, overlay, common, meters, spectrogram, overview
     frame_no: u32,
+    /// Where the text layers outside their panels were last placed (strobe
+    /// caption, scope readout, band captions), to clip their draws to.
+    text_rects: TextRects,
+}
+
+#[derive(Default)]
+struct TextRects {
+    strobe: [f32; 4],
+    scope: [f32; 4],
+    lanes: [f32; 4],
+}
+
+/// Each draw on the canvas is a full-canvas triangle whose shader leaves
+/// everything outside its rect alone; clipping it to that rect (a pixel
+/// over, for rounding) spares the GPU the rest of the canvas and changes
+/// nothing on it.
+fn clip(rp: &mut wgpu::RenderPass<'static>, r: [f32; 4], canvas: (u32, u32)) {
+    let (cw, ch) = (canvas.0 as f32, canvas.1 as f32);
+    let x0 = (r[0].floor() - 1.0).clamp(0.0, cw);
+    let y0 = (r[1].floor() - 1.0).clamp(0.0, ch);
+    let x1 = ((r[0] + r[2]).ceil() + 1.0).clamp(x0, cw);
+    let y1 = ((r[1] + r[3]).ceil() + 1.0).clamp(y0, ch);
+    rp.set_scissor_rect(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
+}
+
+/// The smallest rect holding both.
+fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
+    let (x1, y1) = ((a[0] + a[2]).max(b[0] + b[2]), (a[1] + a[3]).max(b[1] + b[3]));
+    [x0, y0, x1 - x0, y1 - y0]
 }
 
 /// Index of shaders/common.wgsl, and the shaders it is prepended to.
@@ -1059,6 +1089,7 @@ impl Renderer {
             pipes: Pipelines::default(),
             shaders,
             frame_no: 0,
+            text_rects: TextRects::default(),
         };
         r.check_reload();
         Ok(r)
@@ -1828,6 +1859,7 @@ impl Renderer {
                     self.ov_text = Some(self.upload_text(old, &img, &self.ov_text_ubuf));
                 }
                 self.queue.write_buffer(&self.ov_text_ubuf, 0, bytes(&[lrect, [0.0; 4]]));
+                self.text_rects.lanes = lrect;
             }
             Some(rect)
         });
@@ -1876,6 +1908,7 @@ impl Renderer {
                     self.strobe_text = Some(self.upload_text(old, &img, &self.strobe_text_ubuf));
                 }
                 self.queue.write_buffer(&self.strobe_text_ubuf, 0, bytes(&[lrect, [0.0; 4], [0.0; 4]]));
+                self.text_rects.strobe = lrect;
                 (gap > 0.0).then_some(rect)
             }
             _ => None,
@@ -2058,6 +2091,7 @@ impl Renderer {
                 let left = crate::labels::SCOPE_LEFT * self.canvas_size.1 as f32 / 2160.0;
                 let trect = [rect[0] - left, rect[1], rect[2] + left, rect[3]];
                 self.queue.write_buffer(&self.scope_text_ubuf, 0, bytes(&[trect, [0.0; 4]]));
+                self.text_rects.scope = trect;
                 true
             }
             _ => false,
@@ -2263,6 +2297,11 @@ impl Renderer {
         if p.clear_scope || scope_beam {
             let clear = p.clear_scope.then_some(wgpu::Color::TRANSPARENT);
             let mut rp = pass(&mut enc, &self.scope_view, clear);
+            // The phosphor lives in the scope's panel (beam segments are
+            // clamped to its lanes); a clear still takes the whole layer.
+            if !p.clear_scope && spec_rect.is_some() {
+                clip(&mut rp, s, self.canvas_size);
+            }
             if let (true, Some(k), Some(decay)) = (scope_beam, p.decay, &self.pipes.decay) {
                 rp.set_pipeline(decay);
                 rp.set_blend_constant(decay_color(k));
@@ -2302,6 +2341,11 @@ impl Renderer {
                 })
                 .forget_lifetime();
             rp.set_bind_group(1, &self.theme_bg, &[]);
+            let cs = self.canvas_size;
+            // The left panel's layers (with the correlation meter under it).
+            if let Some(g) = gonio_rect {
+                clip(&mut rp, union(g, bar_rect), cs);
+            }
             if let (Some(pipe), true) = (&self.pipes.gonio, gonio_rect.is_some()) {
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, &self.gonio_bg, &[]);
@@ -2338,7 +2382,8 @@ impl Renderer {
             };
             let labels_ready = p.right == RightPanel::Scope || self.labels.is_some();
             let labels_ready = labels_ready && (p.right != RightPanel::Bars || p.bars.is_some());
-            if let (Some(pipe), true, true) = (right_pipe, spec_rect.is_some(), labels_ready) {
+            if let (Some(pipe), Some(r), true) = (right_pipe, spec_rect, labels_ready) {
+                clip(&mut rp, r, cs);
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, right_bg, &[]);
                 if let (true, Some((_, lbg))) = (p.right != RightPanel::Scope, &self.labels) {
@@ -2346,45 +2391,55 @@ impl Renderer {
                 }
                 rp.draw(0..3, 0..1);
             }
-            if let (Some(pipe), true) = (&self.pipes.overview, ov_rect.is_some()) {
+            if let (Some(pipe), Some(r)) = (&self.pipes.overview, ov_rect) {
+                clip(&mut rp, r, cs);
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, &self.ov_bg, &[]);
                 rp.draw(0..3, 0..1);
             }
-            if let (Some(pipe), true) = (&self.pipes.overview, strobe_rect.is_some()) {
+            if let (Some(pipe), Some(r)) = (&self.pipes.overview, strobe_rect) {
+                clip(&mut rp, r, cs);
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, &self.strobe_bg, &[]);
                 rp.draw(0..3, 0..1);
                 if let (Some(card), Some((_, tbg))) = (&self.pipes.card, &self.strobe_text) {
+                    clip(&mut rp, self.text_rects.strobe, cs);
                     rp.set_pipeline(card);
                     rp.set_bind_group(0, tbg, &[]);
                     rp.draw(0..3, 0..1);
                 }
             }
-            if let (Some(pipe), true) = (&self.pipes.overview, metro_rect.is_some()) {
+            if let (Some(pipe), Some(r)) = (&self.pipes.overview, metro_rect) {
+                clip(&mut rp, r, cs);
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, &self.metro_bg, &[]);
                 rp.draw(0..3, 0..1);
             }
             if let (Some(pipe), Some((_, bg)), true) = (&self.pipes.card, &self.scope_text, scope_labels) {
+                clip(&mut rp, self.text_rects.scope, cs);
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, bg, &[]);
                 rp.draw(0..3, 0..1);
             }
             let band_labels = ov_rect.is_some() && p.overview.as_ref().is_some_and(|o| o.bands && !o.wave);
             if let (Some(pipe), Some((_, bg)), true) = (&self.pipes.card, &self.ov_text, band_labels) {
+                clip(&mut rp, self.text_rects.lanes, cs);
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, bg, &[]);
                 rp.draw(0..3, 0..1);
             }
-            if let (Some(pipe), Some((_, bg)), true) = (&self.pipes.card, &self.card_text, card_rect.is_some()) {
+            if let (Some(pipe), Some((_, bg)), Some(r)) = (&self.pipes.card, &self.card_text, card_rect) {
+                // (The most its border glow reaches past it: see the card's pad.)
+                let card_pad = DRAG_PAD * self.canvas_size.1 as f32 / 2160.0 * self.card_scale;
+                clip(&mut rp, [r[0] - card_pad, r[1] - card_pad, r[2] + 2.0 * card_pad, r[3] + 2.0 * card_pad], cs);
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, bg, &[]);
                 rp.draw(0..3, 0..1);
             }
-            if let (Some(pipe), Some((_, bg)), true) =
-                (&self.pipes.meters, &self.meter_text, strip_rect.is_some())
+            if let (Some(pipe), Some((_, bg)), Some(r)) =
+                (&self.pipes.meters, &self.meter_text, strip_rect)
             {
+                clip(&mut rp, r, cs);
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, bg, &[]);
                 rp.draw(0..3, 0..1);
