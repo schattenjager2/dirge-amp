@@ -521,6 +521,8 @@ struct Prep {
     tempo: Option<TempoResult>,
     art: Option<Option<Arc<art::Art>>>,
     failed: bool,
+    /// Why it failed (the decoder's word), for the card.
+    error: Option<String>,
     /// Whether the player took it for a gapless handoff (None: not offered).
     queued: Option<bool>,
 }
@@ -618,6 +620,7 @@ impl Prep {
             tempo: None,
             art: None,
             failed: false,
+            error: None,
             queued: None,
         }
     }
@@ -628,6 +631,7 @@ impl Prep {
                 Ok(Ok(t)) => self.track = Some(t),
                 Ok(Err(e)) => {
                     eprintln!("could not load {}: {e}", self.name);
+                    self.error = Some(e.to_string());
                     self.failed = true;
                 }
                 Err(_) => {}
@@ -1161,7 +1165,9 @@ struct App {
     /// Where the needle is in the playing track (s; the last frame's), for
     /// the tape pane's running time.
     tape_secs: Option<f64>,
-    tape_rx: Option<Receiver<Vec<audio::TapeEntry>>>,
+    tape_rx: Option<Receiver<audio::TapeBuilt>>,
+    /// Something that went wrong, said on the card as NOTE (see note).
+    notice: Option<(String, Instant)>,
     /// Files from the drop in progress (a multi-file drop arrives as one
     /// event per file).
     drops: Vec<PathBuf>,
@@ -1402,6 +1408,7 @@ impl App {
             tape_pos: 0,
             tape_secs: None,
             tape_rx: None,
+            notice: None,
             drops: Vec::new(),
             drop_at: Instant::now(),
             next: None,
@@ -1574,11 +1581,22 @@ impl App {
         }
     }
 
+    /// Say on the card what went wrong (a file left off, a track that
+    /// wouldn't play, the audio output), not only on stderr: it stays while
+    /// the deck stands still, 15 s while it plays, and the next drop clears
+    /// it.
+    fn note(&mut self, text: String) {
+        const MAX: usize = 60;
+        let text = if text.chars().count() > MAX { text.chars().take(MAX - 1).collect::<String>() + "\u{2026}" } else { text };
+        self.notice = Some((text, Instant::now()));
+    }
+
     /// Drops become tapes; the next track is decoded ahead and handed to
     /// the player for a gapless join; the tape moves on at a track's end.
     fn poll_tape(&mut self) {
         if !self.drops.is_empty() && self.drop_at.elapsed() > Duration::from_millis(150) {
             let paths = std::mem::take(&mut self.drops);
+            self.notice = None;
             let (tx, rx) = channel();
             std::thread::spawn(move || {
                 let _ = tx.send(audio::tape_from(&paths));
@@ -1586,11 +1604,27 @@ impl App {
             self.tape_rx = Some(rx);
         }
         if let Some(rx) = &self.tape_rx {
-            if let Ok(tape) = rx.try_recv() {
+            if let Ok(built) = rx.try_recv() {
                 self.tape_rx = None;
+                let tape = built.tape;
+                // What was left off, on the card: how many (first, where a
+                // long line is cut), and the first of them.
+                let n = built.skipped.len();
+                let left_off = built.skipped.first().map(|(p, why)| {
+                    let name = p.file_name().map_or(p.to_string_lossy(), |n| n.to_string_lossy());
+                    format!("{name} {why}")
+                });
                 if tape.is_empty() {
                     eprintln!("nothing playable in that drop");
+                    self.note(match left_off {
+                        None => "nothing playable in that drop".into(),
+                        Some(l) if n == 1 => format!("nothing playable: {l}"),
+                        Some(l) => format!("nothing playable ({n} files): {l}; \u{2026}"),
+                    });
                 } else {
+                    if let Some(l) = left_off {
+                        self.note(if n == 1 { format!("1 left off: {l}") } else { format!("{n} left off: {l}; \u{2026}") });
+                    }
                     eprintln!("tape: {} track(s)", tape.len());
                     self.tape = tape;
                     self.tape_level = None;
@@ -1795,6 +1829,7 @@ impl App {
             tempo: self.tempo.take(),
             art: self.art.take(),
             failed: false,
+            error: None,
             queued: None,
         }
     }
@@ -1902,8 +1937,11 @@ impl App {
         let Some(prep) = &mut self.loading else { return };
         prep.poll();
         if prep.failed {
+            let why = prep.error.take().unwrap_or_default();
+            let name = prep.name.clone();
             self.loading = None;
             self.tape_play = None;
+            self.note(format!("{name}: {why}"));
             return;
         }
         let Some(track) = prep.track.clone() else { return };
@@ -1936,7 +1974,10 @@ impl App {
                 self.adopt(prep);
                 self.run_pending_keys();
             }
-            Err(e) => eprintln!("audio output failed: {e}"),
+            Err(e) => {
+                eprintln!("audio output failed: {e}");
+                self.note(format!("audio output failed: {e}"));
+            }
         }
     }
 
@@ -3778,6 +3819,14 @@ impl App {
                     ("HELP".into(), "i".into()),
                 ];
                 self.card_file_fields = 1;
+            }
+        }
+        if self.k.card {
+            let playing = self.player.as_ref().is_some_and(|p| p.is_playing());
+            if let Some((text, at)) = &self.notice {
+                if !playing || at.elapsed() < Duration::from_secs(15) {
+                    self.card_fields.push(("NOTE".into(), text.clone()));
+                }
             }
         }
         self.sync_help();

@@ -353,21 +353,43 @@ fn probe_aiff(path: &Path) -> Option<TapeEntry> {
 
 /// Read a file's tags and length without decoding it. `None` if it isn't
 /// audio symphonia can open.
-pub fn probe_entry(path: &Path) -> Option<TapeEntry> {
-    let ext = path.extension()?.to_str()?.to_lowercase();
+/// Why a file isn't on the tape.
+#[derive(Debug, PartialEq)]
+pub enum Skip {
+    /// Not named as audio (a cover, a cue sheet, notes): nothing to say.
+    NotAudio,
+    /// Named as audio, but not playable here, for this reason.
+    Unplayable(String),
+}
+
+/// A file as a tape entry, or why it can't be one.
+pub fn probe(path: &Path) -> Result<TapeEntry, Skip> {
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_lowercase).ok_or(Skip::NotAudio)?;
     if !AUDIO_EXTS.contains(&ext.as_str()) {
-        return None;
+        return Err(Skip::NotAudio);
+    }
+    let why = |w: &str| Skip::Unplayable(w.to_string());
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(why("not found")),
+        Err(_) => return Err(why("can't be read")),
+        Ok(m) if m.len() == 0 => return Err(why("is empty (0 bytes)")),
+        Ok(_) => {}
     }
     if crate::aiff::is_aiff(path) {
-        return probe_aiff(path);
+        return probe_aiff(path).ok_or_else(|| why("isn't AIFF this can read"));
     }
-    let file = std::fs::File::open(path).ok()?;
+    probe_other(path, &ext).map_err(why)
+}
+
+fn probe_other(path: &Path, ext: &str) -> Result<TapeEntry, &'static str> {
+    const DAMAGED: &str = "can't be read (damaged?)";
+    let file = std::fs::File::open(path).map_err(|_| "can't be read")?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
-    hint.with_extension(&ext);
+    hint.with_extension(ext);
     let mut probed = symphonia::default::get_probe()
         .format(&hint, mss, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
-        .ok()?;
+        .map_err(|_| DAMAGED)?;
     let mut tags: Vec<symphonia::core::meta::Tag> = Vec::new();
     if let Some(rev) = probed.metadata.get().as_ref().and_then(|m| m.current().cloned()) {
         tags.extend(rev.tags().iter().cloned());
@@ -376,10 +398,12 @@ pub fn probe_entry(path: &Path) -> Option<TapeEntry> {
     if let Some(rev) = format.metadata().current() {
         tags.extend(rev.tags().iter().cloned());
     }
-    let params = &format.default_track()?.codec_params;
+    let params = &format.default_track().ok_or(DAMAGED)?.codec_params;
     // A container this can open around a codec it can't decode (an .m4a of
     // AAC) isn't playable: it stays off the tape.
-    symphonia::default::get_codecs().get_codec(params.codec)?;
+    if symphonia::default::get_codecs().get_codec(params.codec).is_none() {
+        return Err(if params.codec == symphonia::core::codecs::CODEC_TYPE_AAC { "is AAC (not played)" } else { "is in a codec not played" });
+    }
     let secs = match (params.n_frames, params.sample_rate) {
         (Some(n), Some(sr)) if sr > 0 => Some(n as f64 / sr as f64),
         _ => None,
@@ -389,7 +413,7 @@ pub fn probe_entry(path: &Path) -> Option<TapeEntry> {
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let title = if info.title.is_some() { info.title.clone().unwrap() } else { stem };
     let bytes = std::fs::metadata(path).ok().map(|m| m.len());
-    Some(TapeEntry { path: path.to_path_buf(), title, artist: info.artist, album: info.album, secs, bytes, disc, number })
+    Ok(TapeEntry { path: path.to_path_buf(), title, artist: info.artist, album: info.album, secs, bytes, disc, number })
 }
 
 /// Compare strings with runs of digits compared as numbers ("2" < "10").
@@ -434,7 +458,23 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 /// and track-number tags when every file has a track number, else by file
 /// name with numbers compared as numbers. The order things were selected or
 /// dragged in plays no part.
-pub fn tape_from(paths: &[PathBuf]) -> Vec<TapeEntry> {
+/// A tape, and the audio files that didn't make it on (with why).
+pub struct TapeBuilt {
+    pub tape: Vec<TapeEntry>,
+    pub skipped: Vec<(PathBuf, String)>,
+}
+
+pub fn tape_from(paths: &[PathBuf]) -> TapeBuilt {
+    let mut skipped = Vec::new();
+    let mut bad_lists = Vec::new();
+    let mut take = |p: &PathBuf| match probe(p) {
+        Ok(e) => Some(e),
+        Err(Skip::Unplayable(w)) => {
+            skipped.push((p.clone(), w));
+            None
+        }
+        Err(Skip::NotAudio) => None,
+    };
     // Dropped playlists play in their own order, ahead of any loose files
     // (sorted as below). Several playlists go in name order. Playlists
     // inside a dropped folder are ignored: albums often carry one that
@@ -446,13 +486,16 @@ pub fn tape_from(paths: &[PathBuf]) -> Vec<TapeEntry> {
         match crate::shortlist::playlist_paths(l) {
             Ok(ps) => {
                 let n = ps.len();
-                let found: Vec<TapeEntry> = ps.iter().filter_map(|p| probe_entry(p)).collect();
+                let found: Vec<TapeEntry> = ps.iter().filter_map(&mut take).collect();
                 if found.len() < n {
                     eprintln!("{}: {} of {n} entries not found or not playable", l.display(), n - found.len());
                 }
                 listed.extend(found);
             }
-            Err(e) => eprintln!("{}: {e}", l.display()),
+            Err(e) => {
+                eprintln!("{}: {e}", l.display());
+                bad_lists.push((l.clone(), "can't be read".to_string()));
+            }
         }
     }
     let mut files = Vec::new();
@@ -465,7 +508,7 @@ pub fn tape_from(paths: &[PathBuf]) -> Vec<TapeEntry> {
             files.push(p.clone());
         }
     }
-    let mut tape: Vec<TapeEntry> = files.iter().filter_map(|p| probe_entry(p)).collect();
+    let mut tape: Vec<TapeEntry> = files.iter().filter_map(&mut take).collect();
     let name = |e: &TapeEntry| e.path.to_string_lossy().into_owned();
     if !tape.is_empty() && tape.iter().all(|e| e.number.is_some()) {
         tape.sort_by(|a, b| {
@@ -475,7 +518,11 @@ pub fn tape_from(paths: &[PathBuf]) -> Vec<TapeEntry> {
         tape.sort_by(|a, b| natural_cmp(&name(a), &name(b)));
     }
     listed.extend(tape);
-    listed
+    skipped.extend(bad_lists);
+    for (p, w) in &skipped {
+        eprintln!("left off the tape: {} {w}", p.display());
+    }
+    TapeBuilt { tape: listed, skipped }
 }
 
 /// Snapshot published by the audio callback each time it runs.
