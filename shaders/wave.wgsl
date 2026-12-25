@@ -7,10 +7,12 @@ struct WaveU {
     rect: vec4<f32>, // panel in canvas px
     p: vec4<f32>,    // x: point count, y: gain, z: grid on, w: line width (px)
     q: vec4<f32>,    // x: headroom, y: envelope on, z: phosphor on, w: exposure
-    m: vec4<f32>,    // x: mid/side lanes, y: lane count
+    m: vec4<f32>,    // x: mid/side lanes, y: lane count, z: bounded columns (0: none)
 };
 @group(0) @binding(0) var<uniform> u: WaveU;
-// Per point and lane (index = point * lanes + lane): (trace, env low, env high, 0).
+// Per point and lane (index = point * lanes + lane): (trace, env low, env high, 0);
+// then, from index points * lanes, each lane's per-column bounds (render.rs,
+// scope_bounds): (trace low, trace high, envelope low, envelope high).
 @group(0) @binding(1) var<storage, read> pts: array<vec4<f32>>;
 // Phosphor accumulation, in canvas pixels.
 @group(0) @binding(2) var phosphor: texture_2d<f32>;
@@ -115,7 +117,19 @@ fn fs(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
         let i0 = i32(floor(fi));
         var d = 1e9;
         var de = 1e9;
-        for (var k = -reach; k <= reach; k++) {
+        // Skip the loop where nothing it measures can reach this pixel: the
+        // trace (drawn only as a vector stroke; the beam's is the phosphor's)
+        // and the envelope's edges, against their range in this column.
+        var near = true;
+        let bcols = i32(u.m.z);
+        if (bcols > 0) {
+            let b = pts[i32(n) * lanes + ch * bcols + clamp(i32(floor(px.x - r.x)), 0, bcols - 1)];
+            let gap = lw + 1.0;
+            let trace = !beam && px.y >= yc - b.y * amp - gap && px.y <= yc - b.x * amp + gap;
+            let env = envelope && px.y >= yc - b.w * amp - gap && px.y <= yc - b.z * amp + gap;
+            near = trace || env;
+        }
+        for (var k = -reach; k <= reach && near; k++) {
             let i = i0 + k;
             if (i < 0 || i >= i32(n) - 1) {
                 continue;

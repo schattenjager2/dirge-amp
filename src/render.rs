@@ -652,6 +652,8 @@ pub struct Renderer {
     /// Where the text layers outside their panels were last placed (strobe
     /// caption, scope readout, band captions), to clip their draws to.
     text_rects: TextRects,
+    /// The scope's per-column bounds (see scope_bounds), kept for reuse.
+    scope_bounds: Vec<[f32; 4]>,
 }
 
 #[derive(Default)]
@@ -672,6 +674,53 @@ fn clip(rp: &mut wgpu::RenderPass<'static>, r: [f32; 4], canvas: (u32, u32)) {
     let x1 = ((r[0] + r[2]).ceil() + 1.0).clamp(x0, cw);
     let y1 = ((r[1] + r[3]).ceil() + 1.0).clamp(y0, ch);
     rp.set_scissor_rect(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
+}
+
+/// The most canvas columns the scope keeps bounds for (see scope_bounds);
+/// a wider scope draws without them.
+const SCOPE_BOUND_COLS: usize = 8192;
+
+/// For each canvas column of the scope (`cols` of them, `dx` px between
+/// points), the range of each lane's trace (x) and envelope (y..z) over
+/// every point wave.wgsl's segment loop could visit from a pixel in that
+/// column, with `reach` its loop's reach in segments: (trace low, trace
+/// high, envelope low, envelope high), lane after lane. A pixel farther
+/// than a line from all of it can't be touched by any of those segments (a
+/// segment never strays outside its ends' range), so the shader skips the
+/// loop there. Windows are a point wider each side than the loop needs.
+fn scope_bounds(pts: &[[f32; 4]], lanes: usize, dx: f32, reach: usize, cols: usize, out: &mut Vec<[f32; 4]>) {
+    let n = pts.len() / lanes;
+    out.clear();
+    if n == 0 {
+        return;
+    }
+    // A column's points: from the loop's first for its left edge to its
+    // last for its right, all within a fixed-width window.
+    let w = (1.0 / dx).ceil() as usize + 2 * reach + 4;
+    // Van Herk / Gil-Werman: the window's extremes from running ones,
+    // forward and back, within blocks of its width.
+    let mut fwd = vec![[0.0f32; 4]; n];
+    let mut back = vec![[0.0f32; 4]; n];
+    let merge = |a: [f32; 4], b: [f32; 4]| [a[0].min(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].max(b[3])];
+    let at = |i: usize, lane: usize| {
+        let v = pts[i * lanes + lane];
+        [v[0], v[0], v[1].min(v[2]), v[1].max(v[2])]
+    };
+    for lane in 0..lanes {
+        for i in 0..n {
+            fwd[i] = if i % w == 0 { at(i, lane) } else { merge(fwd[i - 1], at(i, lane)) };
+        }
+        for i in (0..n).rev() {
+            back[i] = if i + 1 == n || (i + 1) % w == 0 { at(i, lane) } else { merge(back[i + 1], at(i, lane)) };
+        }
+        for c in 0..cols {
+            let lo = ((c as f32 / dx).floor() as i64 - reach as i64 - 1).clamp(0, n as i64 - 1) as usize;
+            let hi = (lo + w - 1).min(n - 1);
+            // (Within one block, back[lo] runs to the block's end: wider
+            // than the window, which only makes the bound looser.)
+            out.push(merge(back[lo], fwd[hi]));
+        }
+    }
 }
 
 /// The smallest rect holding both.
@@ -789,7 +838,7 @@ impl Renderer {
         let spec_sbuf = buf("spec data", (SPEC_COLS * 8) as u64, wgpu::BufferUsages::STORAGE);
         let wave_ubuf = buf("wave u", 64, uni);
         let wave_sbuf =
-            buf("wave data", (WAVE_MAX_POINTS * MAX_WAVE_LANES * 16) as u64, wgpu::BufferUsages::STORAGE);
+            buf("wave data", ((WAVE_MAX_POINTS + SCOPE_BOUND_COLS) * MAX_WAVE_LANES * 16) as u64, wgpu::BufferUsages::STORAGE);
         let present_ubuf = buf("present u", 80, uni);
         let overlay_ubuf = buf("overlay u", 32, uni);
         let theme_ubuf = buf("theme u", 224, uni);
@@ -1090,6 +1139,7 @@ impl Renderer {
             shaders,
             frame_no: 0,
             text_rects: TextRects::default(),
+            scope_bounds: Vec::new(),
         };
         r.check_reload();
         Ok(r)
@@ -2165,6 +2215,18 @@ impl Renderer {
         let lanes = p.wave_lanes.clamp(1, MAX_WAVE_LANES);
         let wn = (p.wave.len() / lanes).min(WAVE_MAX_POINTS);
         let flag = |b: bool| b as u32 as f32;
+        // The trace's reach per canvas column, so most of the panel skips
+        // the shader's segment loop (see scope_bounds). Its reach as the
+        // shader works it out, one segment more for rounding.
+        let scope_cols = if p.right == RightPanel::Scope && spec_rect.is_some() && wn >= 2 && s[2].ceil() as usize <= SCOPE_BOUND_COLS {
+            let dx = s[2] / (wn - 1) as f32;
+            let reach = (((line_px * 4.0 + 1.0) / dx).ceil() as usize + 1).min(64) + 1;
+            let cols = s[2].ceil() as usize;
+            scope_bounds(&p.wave[..wn * lanes], lanes, dx, reach, cols, &mut self.scope_bounds);
+            cols
+        } else {
+            0
+        };
         q.write_buffer(
             &self.wave_ubuf,
             0,
@@ -2172,11 +2234,14 @@ impl Renderer {
                 s,
                 [wn as f32, p.wave_gain, flag(p.grid), line_px],
                 [WAVE_HEADROOM, flag(p.envelope), flag(p.phosphor), p.exposure],
-                [flag(p.mid_side), lanes as f32, 0.0, 0.0],
+                [flag(p.mid_side), lanes as f32, scope_cols as f32, 0.0],
             ]),
         );
         if wn > 0 {
             q.write_buffer(&self.wave_sbuf, 0, bytes(&p.wave[..wn * lanes]));
+        }
+        if scope_cols > 0 {
+            q.write_buffer(&self.wave_sbuf, (wn * lanes * 16) as u64, bytes(&self.scope_bounds));
         }
 
         // Waveform phosphor: the trace as beam segments in canvas pixels, each
@@ -2468,5 +2533,48 @@ impl Renderer {
         frame.present();
         let ms = |d: std::time::Duration| d.as_secs_f32() * 1000.0;
         self.timing = FrameTiming { acquire: ms(t1 - t0), encode: ms(t2 - t1), present: ms(t2.elapsed()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bounds hold every point the shader's loop reads from anywhere in
+    /// each column, wherever the panel sits on the pixel grid.
+    #[test]
+    fn scope_bounds_cover_the_loop() {
+        let mut seed = 7u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+        };
+        for &(n, width, lw) in &[(8192usize, 1390.0f32, 2.0f32), (2048, 2780.0, 2.0), (1024, 700.0, 1.0), (300, 2000.0, 3.0)] {
+            let lanes = 2;
+            let pts: Vec<[f32; 4]> = (0..n * lanes).map(|_| [rnd(), rnd(), rnd(), 0.0]).collect();
+            let dx = width / (n - 1) as f32;
+            let shader_reach = (((lw * 4.0 + 1.0) / dx).ceil() as usize + 1).min(64);
+            let cols = width.ceil() as usize;
+            let mut out = Vec::new();
+            scope_bounds(&pts, lanes, dx, shader_reach + 1, cols, &mut out);
+            for lane in 0..lanes {
+                for c in 0..cols {
+                    let b = out[lane * cols + c];
+                    // Pixel centres across the column, as the shader sees them.
+                    for k in 0..8 {
+                        let fi = (c as f32 + k as f32 / 8.0) / dx;
+                        let i0 = fi.floor() as i64;
+                        for i in (i0 - shader_reach as i64)..=(i0 + shader_reach as i64 + 1) {
+                            if i < 0 || i >= n as i64 {
+                                continue;
+                            }
+                            let v = pts[i as usize * lanes + lane];
+                            assert!(v[0] >= b[0] && v[0] <= b[1], "trace outside at col {c}");
+                            assert!(v[1].min(v[2]) >= b[2] && v[1].max(v[2]) <= b[3], "envelope outside at col {c}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }
