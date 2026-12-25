@@ -1118,6 +1118,10 @@ const WHEEL_AIM_FOR: Duration = Duration::from_millis(300);
 /// How long space must be held before the tape pane appears (shorter is a
 /// tap: play / pause).
 const HOLD: Duration = Duration::from_millis(250);
+/// How often to ask whether the window's minimized (a round trip to the
+/// window system), and how often the deck ticks while it is.
+const MINIMIZED_CHECK: Duration = Duration::from_millis(250);
+const IDLE_TICK: Duration = Duration::from_millis(33);
 /// Tape pane rows shown at once (it scrolls with the cue).
 const TAPE_ROWS: usize = 30;
 
@@ -1340,6 +1344,11 @@ struct App {
     clear_gonio: bool,
     last_frame: Instant,
     last_title: Instant,
+    /// The window's minimized (checked every MINIMIZED_CHECK): nothing on
+    /// screen to draw, so the deck runs on without drawing, at IDLE_TICK.
+    minimized: bool,
+    minimized_at: Instant,
+    idle_next: Instant,
     last_reload_check: Instant,
     mods: ModifiersState,
     k: Knobs,
@@ -1472,6 +1481,9 @@ impl App {
             clear_gonio: true,
             last_frame: Instant::now(),
             last_title: Instant::now(),
+            minimized: false,
+            minimized_at: Instant::now(),
+            idle_next: Instant::now(),
             last_reload_check: Instant::now(),
             mods: ModifiersState::empty(),
             help_shown: Vec::new(),
@@ -3133,10 +3145,22 @@ impl App {
         self.wind();
         self.wheel_jog();
         self.apply_level();
-        let view = self.k.view();
-        let real = std::mem::replace(&mut self.k, view);
-        self.frame_inner();
-        self.k = real;
+        if self.minimized {
+            // Nothing to see: the instruments and the screen rest (they
+            // pick up from the record's place on return, as after a seek),
+            // while the tape runs on, and the controller's platters and the
+            // title (the taskbar's) keep up with it.
+            self.platter_poll();
+            if self.last_title.elapsed() > Duration::from_millis(250) {
+                self.last_title = Instant::now();
+                self.update_title();
+            }
+        } else {
+            let view = self.k.view();
+            let real = std::mem::replace(&mut self.k, view);
+            self.frame_inner();
+            self.k = real;
+        }
         self.autosave(Instant::now(), false);
     }
 
@@ -4221,8 +4245,23 @@ impl ApplicationHandler for App {
         self.autosave(Instant::now(), true);
     }
 
-    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
-        if let Some(w) = &self.window {
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let Some(w) = self.window.clone() else { return };
+        let now = Instant::now();
+        if now.duration_since(self.minimized_at) >= MINIMIZED_CHECK {
+            self.minimized_at = now;
+            self.minimized = w.is_minimized().unwrap_or(false);
+        }
+        if self.minimized {
+            // Drawing is what paces frames (the display's refresh); without
+            // it, tick on a timer instead.
+            if now >= self.idle_next {
+                self.idle_next = now + IDLE_TICK;
+                self.frame();
+            }
+            el.set_control_flow(ControlFlow::WaitUntil(self.idle_next.min(self.minimized_at + MINIMIZED_CHECK)));
+        } else {
+            el.set_control_flow(ControlFlow::Poll);
             w.request_redraw();
         }
     }

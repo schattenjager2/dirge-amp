@@ -24,7 +24,9 @@ real files sample for sample. Rendering happens on a fixed-size canvas
 is supersampled and the look doesn't change with window size. On X11 the
 window keeps the canvas's shape as you resize it (an ICCCM aspect hint the
 window manager enforces), so the canvas always fills it; maximised, full
-screen on an odd-shaped screen, or on Wayland, it is letterboxed instead.
+screen on an odd-shaped screen, or on Wayland, it is letterboxed instead. Minimized, it
+draws nothing (the tape plays on, through its splices; the instruments pick
+up from the record's place when the window comes back).
 
 ## Keys
 
