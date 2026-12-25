@@ -2,6 +2,11 @@
 name = "dirge-amp"
 version = "0.1.0"
 edition = "2024"
+description = "An album-at-a-time music player with honest instruments: goniometer, scope, spectrum, loudness"
+license = "MIT"
+readme = "README.md"
+keywords = ["audio", "music-player", "oscilloscope", "goniometer", "loudness"]
+categories = ["multimedia::audio"]
 
 [dependencies]
 ab_glyph = "0.2"

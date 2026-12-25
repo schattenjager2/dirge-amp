@@ -1,10 +1,33 @@
 # dirge-amp
 
-A measurement-grade music visualizer. Left panel: goniometer, polar sample
-display, or phase portrait, drawn with a physically modeled CRT beam, plus a
-stereo correlation meter. Right panel: a calibrated log-frequency spectrum
-analyzer, a multi-trace waveform scope, or a scrolling spectrogram. Optional meter strip: true peak,
-RMS, and EBU R128 loudness. Built for watching, OBS capture, and live use.
+A music player that plays one tape at a time and shows you what's on it.
+
+![dirge-amp playing an album: goniometer, two-channel scope, meter strip, file card](docs/deck-ice.png)
+
+You put a tape in the deck: an album folder, a few files, a playlist or a
+DJ set. It plays through, gapless, and then the deck stands empty until
+you go back to the shelf for another. There's no library, no queue and no
+"up next" pane. Choosing the next record is part of listening, as on a
+turntable.
+
+While it plays, every panel is an instrument, not a visualizer: a
+goniometer with a modeled CRT beam, a triggered two-channel scope, a
+calibrated spectrum, a spectrogram or RTA bars, true-peak and EBU R128
+loudness meters, and a file card that says exactly what's playing (format,
+bit depth, rate, the output path, and whether it's resampled). Nothing is
+generated or beat-synced for effect: what's on screen is the signal. The
+transport is a turntable's: scratch, cue, wind, varispeed, 45-at-33. There
+are no EQs, filters or effects. Between the file and the speakers there's
+only the level (raw unless you ask for a loudness match), the speed you set,
+a mono switch, and resampling where the output runs at another rate. The
+card says when any of these is on.
+
+![The same deck in the P31 theme, with RTA bars](docs/deck-p31-bars.png)
+
+This is one person's daily player, built to taste and shared as is: it
+works nicely for me, your mileage may vary. It's written for Linux (X11,
+PipeWire or ALSA) and a GPU with Vulkan or OpenGL. It may build elsewhere,
+untested. Issues are welcome, but no promises.
 
 ## Run
 
@@ -24,9 +47,9 @@ packaging/install-local.sh      # packaging/uninstall-local.sh takes it out
 
 That puts `dirge-amp` in `~/.local/bin` (a link to this checkout's release
 build, so rebuilding updates it), a menu entry and its icon under
-`~/.local/share`. It doesn't make itself the default for anything. Opened
-from the menu there's no terminal, so what it would print there (a file it
-couldn't read, say) goes unseen.
+`~/.local/share`. It doesn't make itself the default for anything. A file
+it couldn't play, or anything else that goes wrong, is said on the file
+card as NOTE (and in more detail on stderr).
 
 There is one deck: launching it again while it runs (the menu, Open With,
 the command line) hands the new files to the deck that's open, as if they
