@@ -63,7 +63,8 @@ pub fn tag_year(v: &str) -> Option<u32> {
 }
 
 impl FileInfo {
-    /// e.g. "24-bit PCM", "32-bit float", "16-bit", "320 kbps", "VBR 245 kbps".
+    /// e.g. "24-bit PCM", "32-bit float", "16-bit", "ALAC 16-bit", "320 kbps",
+    /// "VBR 245 kbps".
     pub fn encoding(&self) -> String {
         let pcm = self.codec.starts_with("pcm");
         let float = self.codec.starts_with("pcm_f");
@@ -71,6 +72,8 @@ impl FileInfo {
         match (self.bits, self.kbps) {
             (Some(b), _) if float => format!("{b}-bit float"),
             (Some(b), _) if pcm => format!("{b}-bit PCM"),
+            // (An .m4a's container says nothing of its codec: say it's ALAC.)
+            (Some(b), _) if self.codec == "alac" => format!("ALAC {b}-bit"),
             (Some(b), _) => format!("{b}-bit"),
             (None, Some((k, vbr))) => format!("{}{:.0} kbps", if vbr { "VBR " } else { "" }, k),
             _ => self.codec.to_uppercase(),
@@ -236,6 +239,11 @@ pub fn decode(path: &Path) -> Result<Track, String> {
     if info.container == "MP3" {
         info.encoder = crate::lame::read(path);
     }
+    // ALAC states its bit depth only in its configuration (the "magic
+    // cookie", 24 or 48 bytes; the depth is its sixth byte).
+    if info.bits.is_none() && params.codec == symphonia::core::codecs::CODEC_TYPE_ALAC {
+        info.bits = params.extra_data.as_deref().filter(|c| c.len() == 24 || c.len() == 48).map(|c| c[5] as u32);
+    }
     // Later tags (the container's own) win over earlier ones.
     apply_tags(&mut info, &tags);
     let mut packet_sizes: Vec<u32> = Vec::new();
@@ -312,7 +320,7 @@ pub struct TapeEntry {
     number: Option<u32>,
 }
 
-const AUDIO_EXTS: [&str; 7] = ["wav", "wave", "aif", "aiff", "aifc", "flac", "mp3"];
+const AUDIO_EXTS: [&str; 8] = ["wav", "wave", "aif", "aiff", "aifc", "flac", "mp3", "m4a"];
 
 /// Leading number of a tag like "3", "03" or "3/12".
 fn tag_number(v: &str) -> Option<u32> {
@@ -369,6 +377,9 @@ pub fn probe_entry(path: &Path) -> Option<TapeEntry> {
         tags.extend(rev.tags().iter().cloned());
     }
     let params = &format.default_track()?.codec_params;
+    // A container this can open around a codec it can't decode (an .m4a of
+    // AAC) isn't playable: it stays off the tape.
+    symphonia::default::get_codecs().get_codec(params.codec)?;
     let secs = match (params.n_frames, params.sample_rate) {
         (Some(n), Some(sr)) if sr > 0 => Some(n as f64 / sr as f64),
         _ => None,

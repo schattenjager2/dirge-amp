@@ -14,7 +14,7 @@ cargo run --release -- --canvas 1920x1080 file.wav
 cargo run --release -- --tempo a.mp3 b.wav  # print tempo analysis and exit
 ```
 
-Accepts WAV, AIFF (and uncompressed AIFF-C), FLAC, MP3. AIFF is read by the
+Accepts WAV, AIFF (and uncompressed AIFF-C), FLAC, ALAC (.m4a), MP3. AIFF is read by the
 program itself rather than the decoding library, whose AIFF reader (as of
 symphonia 0.5.5) reads 8 bytes past the sound data (a frame or two of the next
 chunk played as noise, or the last packet lost where the sound ends the file)
