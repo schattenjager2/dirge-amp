@@ -17,3 +17,4 @@ cp "$here/packaging/dirge-amp.png" "$data/icons/hicolor/256x256/apps/dirge-amp.p
 update-desktop-database "$data/applications" 2>/dev/null || true
 gtk-update-icon-cache -q -t "$data/icons/hicolor" 2>/dev/null || true
 echo "installed: menu entry, icon, ~/.local/bin/dirge-amp -> $bin"
+echo "(a menu that was already running may show the icon only after logging in again)"
