@@ -14,6 +14,20 @@ cargo run --release -- --canvas 1920x1080 file.wav
 cargo run --release -- --tempo a.mp3 b.wav  # print tempo analysis and exit
 ```
 
+To launch it like any other program (the desktop menu, and the file
+manager's Open With for audio files, playlists and folders):
+
+```
+cargo build --release
+packaging/install-local.sh      # packaging/uninstall-local.sh takes it out
+```
+
+That puts `dirge-viz` in `~/.local/bin` (a link to this checkout's release
+build, so rebuilding updates it), a menu entry and its icon under
+`~/.local/share`. It doesn't make itself the default for anything. Opened
+from the menu there's no terminal, so what it would print there (a file it
+couldn't read, say) goes unseen.
+
 Accepts WAV, AIFF (and uncompressed AIFF-C), FLAC, ALAC (.m4a), MP3. AIFF is read by the
 program itself rather than the decoding library, whose AIFF reader (as of
 symphonia 0.5.5) reads 8 bytes past the sound data (a frame or two of the next

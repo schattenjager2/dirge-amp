@@ -4153,6 +4153,7 @@ impl ApplicationHandler for App {
             .unwrap_or(if self.k.compact { COMPACT_SIZE } else { START_SIZE });
         let attrs = Window::default_attributes()
             .with_title("dirge-viz")
+            .with_window_icon(window_icon())
             .with_inner_size(LogicalSize::new(size.0, size.1))
             // DIRGE_ON_TOP=1: keep the window above others (screenshot tests).
             .with_window_level(if std::env::var_os("DIRGE_ON_TOP").is_some() {
@@ -4291,6 +4292,14 @@ impl ApplicationHandler for App {
             w.request_redraw();
         }
     }
+}
+
+/// The window's icon (the taskbar's, the window switcher's): the same
+/// picture as the desktop menu's (packaging/).
+fn window_icon() -> Option<winit::window::Icon> {
+    let img = image::load_from_memory(include_bytes!("../packaging/dirge-viz.png")).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
 /// One line per file: pulse, precision, clarity, strong metrical levels and
