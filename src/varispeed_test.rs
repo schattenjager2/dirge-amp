@@ -1,4 +1,4 @@
-//! `dirge-viz --varispeed-test [FILE]`: do the instruments show what the
+//! `dirge-amp --varispeed-test [FILE]`: do the instruments show what the
 //! speakers get at a held speed?
 //!
 //! For each speed, the deck plays the signal and the exact output is

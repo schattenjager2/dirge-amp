@@ -1,4 +1,4 @@
-# dirge-viz
+# dirge-amp
 
 A measurement-grade music visualizer. Left panel: goniometer, polar sample
 display, or phase portrait, drawn with a physically modeled CRT beam, plus a
@@ -22,7 +22,7 @@ cargo build --release
 packaging/install-local.sh      # packaging/uninstall-local.sh takes it out
 ```
 
-That puts `dirge-viz` in `~/.local/bin` (a link to this checkout's release
+That puts `dirge-amp` in `~/.local/bin` (a link to this checkout's release
 build, so rebuilding updates it), a menu entry and its icon under
 `~/.local/share`. It doesn't make itself the default for anything. Opened
 from the menu there's no terminal, so what it would print there (a file it
@@ -548,7 +548,7 @@ out.)
   finely tabulated Kaiser-windowed sinc, stretched to cut off exactly at the
   output's Nyquist frequency at every speed) is exact to -146 dB or better
   at every speed, flat to 20 kHz, with aliasing below -140 dB.
-  `dirge-viz --resample-test` measures it against linear interpolation
+  `dirge-amp --resample-test` measures it against linear interpolation
   (what Mixxx plays through with keylock off). 1x and -1x are bit-exact.
 - The instruments hear the speed: playing at speed s is the file stretched
   in time, so each measures the file as if its rate were rate x s, which is
@@ -557,7 +557,7 @@ out.)
   spectrogram's scroll stay in tape time. Loudness (momentary, short-term)
   is measured live, as heard. The bars and K-weighting are state-variable
   filters, so they follow speed changes smoothly instead of ringing.
-- `dirge-viz --varispeed-test [FILE]` plays a tone chord (and FILE) through
+- `dirge-amp --varispeed-test [FILE]` plays a tone chord (and FILE) through
   the real deck at ±4%, ±8%, in reverse, and at 45 at 33 and half speed
   (with the pitch at its ends), records what the speakers get, and
   compares each instrument with itself on the recording: tone peaks within
@@ -717,7 +717,7 @@ it were wrong, you'd see it drift off within a few bars. **x** toggles it.
   backwards included. Beats are where the reading's octave puts them (dub at
   140, not 70); one beat per swing, no claim about bars or downbeats.
 
-`dirge-viz --tempo FILE...` prints the measurements behind the reading for
+`dirge-amp --tempo FILE...` prints the measurements behind the reading for
 each file and exits (pulse, precision, coverage, local spread, 3:2 score);
 with `TEMPO_LOCAL=1` it also lists every window and the metronome's focus.
 
@@ -806,7 +806,7 @@ A list taller than the window is drawn smaller, to fit.
 
 ## Settings
 
-The last-used settings are saved to `~/.config/dirge-viz/settings.conf`
+The last-used settings are saved to `~/.config/dirge-amp/settings.conf`
 (a plain `key value` file, safe to hand-edit) and restored on launch.
 
 ## Hacking on the look

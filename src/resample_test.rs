@@ -1,4 +1,4 @@
-//! `dirge-viz --resample-test`: measure the playback interpolator against
+//! `dirge-amp --resample-test`: measure the playback interpolator against
 //! the exact answer, with sine tones (a varispeed of a sine is a sine, so
 //! the ideal output is known exactly) at speeds a deck can play at.
 //!

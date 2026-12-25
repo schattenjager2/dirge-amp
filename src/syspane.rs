@@ -367,7 +367,7 @@ impl App {
                 // where one holds the card, the card.
                 let mut path = vec![format!("ALSA \"{}\"", p.device_name)];
                 let owners: Vec<&sysinfo::HwOut> = hw.iter().collect();
-                let server = owners.iter().find_map(|h| h.owner.clone().filter(|o| o != "dirge-viz"));
+                let server = owners.iter().find_map(|h| h.owner.clone().filter(|o| o != env!("CARGO_BIN_NAME")));
                 match server {
                     Some(o) => path.push(o),
                     None if pw => path.push("pipewire".into()),
@@ -450,7 +450,7 @@ impl App {
         // SYSTEM
         row("SYSTEM", String::new());
         let commit = env!("DIRGE_COMMIT");
-        let mut build = vec![format!("dirge-viz {}", env!("CARGO_PKG_VERSION"))];
+        let mut build = vec![format!("dirge-amp {}", env!("CARGO_PKG_VERSION"))];
         if !commit.is_empty() {
             build.push(commit.to_string());
         }

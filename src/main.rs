@@ -51,7 +51,7 @@ use scope::{Acquisition, Band, Lanes, Scope, ScopeParams, Trigger};
 use theme::Theme;
 
 const HELP: &str = "\
-dirge-viz — drop a WAV / AIFF / FLAC / ALAC / MP3 onto the window (or pass a path)
+dirge-amp — drop a WAV / AIFF / FLAC / ALAC / MP3 onto the window (or pass a path)
 
   space        play / pause; hold for the tape (↑↓ cue, release to drop the needle, esc cancels)
                left/right   jog 5 s along the tape, across splices (shift: 30 s);
@@ -4089,11 +4089,11 @@ impl App {
         let Some(w) = &self.window else { return };
         let mmss = |s: f64| format!("{}:{:02}", (s / 60.0) as u64, (s % 60.0) as u64);
         let title = if let Some(prep) = &self.loading {
-            format!("dirge-viz · loading {}…", prep.name)
+            format!("dirge-amp · loading {}…", prep.name)
         } else if let Some(p) = &self.player {
             let sr = p.track.sample_rate as f64;
             format!(
-                "dirge-viz · {} · {} / {}{} · sync {:+.0} ms · persist {:.0} ms · {}",
+                "dirge-amp · {} · {} / {}{} · sync {:+.0} ms · persist {:.0} ms · {}",
                 p.track.name,
                 mmss(p.audible_pos() / sr),
                 mmss(p.track.duration_secs()),
@@ -4134,7 +4134,7 @@ impl App {
                 },
             )
         } else {
-            "dirge-viz · drop an audio file here".into()
+            "dirge-amp · drop an audio file here".into()
         };
         w.set_title(&title);
     }
@@ -4152,7 +4152,7 @@ impl ApplicationHandler for App {
             // Compact mode (saved from last time) starts small.
             .unwrap_or(if self.k.compact { COMPACT_SIZE } else { START_SIZE });
         let attrs = Window::default_attributes()
-            .with_title("dirge-viz")
+            .with_title("dirge-amp")
             .with_window_icon(window_icon())
             .with_inner_size(LogicalSize::new(size.0, size.1))
             // DIRGE_ON_TOP=1: keep the window above others (screenshot tests).
@@ -4297,7 +4297,7 @@ impl ApplicationHandler for App {
 /// The window's icon (the taskbar's, the window switcher's): the same
 /// picture as the desktop menu's (packaging/).
 fn window_icon() -> Option<winit::window::Icon> {
-    let img = image::load_from_memory(include_bytes!("../packaging/dirge-viz.png")).ok()?.into_rgba8();
+    let img = image::load_from_memory(include_bytes!("../packaging/dirge-amp.png")).ok()?.into_rgba8();
     let (w, h) = img.dimensions();
     winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
 }
@@ -4374,7 +4374,7 @@ fn main() {
                 return;
             }
             "-h" | "--help" => {
-                print!("{HELP}\nusage: dirge-viz [--canvas WxH] [FILE|FOLDER...]\n");
+                print!("{HELP}\nusage: dirge-amp [--canvas WxH] [FILE|FOLDER...]\n");
                 return;
             }
             _ => paths.push(PathBuf::from(a)),

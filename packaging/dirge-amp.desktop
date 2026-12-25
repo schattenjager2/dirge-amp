@@ -1,12 +1,12 @@
 [Desktop Entry]
 Type=Application
-Name=dirge-viz
+Name=dirge-amp
 GenericName=Music Player
 Comment=Play a record, an album or a set, and see it
-Exec=dirge-viz %F
-Icon=dirge-viz
+Exec=dirge-amp %F
+Icon=dirge-amp
 Terminal=false
 Categories=AudioVideo;Audio;Player;
 Keywords=music;audio;player;flac;alac;mp3;spectrum;oscilloscope;
 MimeType=audio/flac;audio/x-flac;audio/mpeg;audio/mp3;audio/wav;audio/x-wav;audio/vnd.wave;audio/aiff;audio/x-aiff;audio/mp4;audio/x-m4a;audio/x-mpegurl;audio/mpegurl;inode/directory;
-StartupWMClass=dirge-viz
+StartupWMClass=dirge-amp

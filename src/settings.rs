@@ -1,5 +1,5 @@
 //! Remembers the last-used settings between runs, as a small human-readable
-//! `key value` file in ~/.config/dirge-viz/settings.conf. Unknown or invalid
+//! `key value` file in ~/.config/dirge-amp/settings.conf. Unknown or invalid
 //! lines are ignored, so the file can be hand-edited safely.
 
 use std::path::PathBuf;
@@ -8,7 +8,14 @@ fn path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("dirge-viz").join("settings.conf"))
+    let dir = base.join("dirge-amp");
+    // The settings kept under the deck's old name (dirge-viz) come along,
+    // once.
+    let old = base.join("dirge-viz");
+    if !dir.exists() && old.is_dir() {
+        let _ = std::fs::rename(&old, &dir);
+    }
+    Some(dir.join("settings.conf"))
 }
 
 /// Where the settings are kept (None: not kept, DIRGE_NO_SETTINGS).
@@ -40,7 +47,7 @@ pub fn save(text: &str) {
     let result = (|| {
         std::fs::create_dir_all(p.parent().unwrap())?;
         let tmp = p.with_extension("conf.tmp");
-        std::fs::write(&tmp, format!("# dirge-viz settings (saved automatically)\n{text}"))?;
+        std::fs::write(&tmp, format!("# dirge-amp settings (saved automatically)\n{text}"))?;
         std::fs::rename(&tmp, &p)
     })();
     if let Err(e) = result {

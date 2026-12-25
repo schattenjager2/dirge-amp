@@ -51,7 +51,7 @@ pub fn watch() -> Receiver<Control> {
 fn run(tx: Sender<Control>) {
     let mut conn: Option<MidiInputConnection<()>> = None;
     loop {
-        let found = MidiInput::new("dirge-viz").ok().and_then(|m| {
+        let found = MidiInput::new("dirge-amp").ok().and_then(|m| {
             let port = m.ports().into_iter().find(|p| m.port_name(p).is_ok_and(|n| n.contains(PORT)))?;
             Some((m, port))
         });

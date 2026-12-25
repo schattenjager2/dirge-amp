@@ -354,7 +354,7 @@ mod tests {
 
     #[test]
     fn status() {
-        let t = "Name:\tdirge-viz\nVmHWM:\t   99440 kB\nVmRSS:\t   95076 kB\nRssAnon:\t   19856 kB\nRssFile:\t   75208 kB\nRssShmem:\t      12 kB\nVmSwap:\t       0 kB\nThreads:\t12\n";
+        let t = "Name:\tdirge-amp\nVmHWM:\t   99440 kB\nVmRSS:\t   95076 kB\nRssAnon:\t   19856 kB\nRssFile:\t   75208 kB\nRssShmem:\t      12 kB\nVmSwap:\t       0 kB\nThreads:\t12\n";
         let m = parse_status(t);
         assert_eq!(m.rss, 95076 * 1024);
         assert_eq!(m.peak, 99440 * 1024);

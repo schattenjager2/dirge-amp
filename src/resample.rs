@@ -13,7 +13,7 @@
 //!
 //! Design: stopband from the output's Nyquist frequency up, at least
 //! STOPBAND_DB down; passband flat to 0.467 of the rate (20.6 kHz at
-//! 44.1 kHz, 22.4 kHz at 48 kHz). `dirge-viz --resample-test` measures it.
+//! 44.1 kHz, 22.4 kHz at 48 kHz). `dirge-amp --resample-test` measures it.
 
 use crate::audio::Track;
 

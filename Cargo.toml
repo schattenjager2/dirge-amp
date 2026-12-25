@@ -1,5 +1,5 @@
 [package]
-name = "dirge-viz"
+name = "dirge-amp"
 version = "0.1.0"
 edition = "2024"
 
