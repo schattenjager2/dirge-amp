@@ -51,6 +51,9 @@ build, so rebuilding updates it), a menu entry and its icon under
 it couldn't play, or anything else that goes wrong, is said on the file
 card as NOTE (and in more detail on stderr).
 
+On a Wayland desktop (GNOME, KDE and others) it runs through XWayland, so
+that albums can still be dragged onto it from the file manager.
+
 There is one deck: launching it again while it runs (the menu, Open With,
 the command line) hands the new files to the deck that's open, as if they
 were dropped on its window, and launching it with nothing brings that deck
@@ -976,3 +979,7 @@ reads `shaders/` only where that folder is still there.
 - `DIRGE_SIZE=WxH` sets the starting window size (default 1600x900)
 - `DIRGE_SHORTLIST_DIR=path` keeps shortlists there instead of ~/Music/Shortlists
 - `DIRGE_MUTE=1` plays silently (the clock still runs), useful for testing
+- `DIRGE_SEPARATE=1` opens a deck of its own instead of handing files to the
+  one running; `DIRGE_SOCKET=path` uses another socket for that
+- `DIRGE_WAYLAND=1` runs as a native Wayland window instead of through
+  XWayland (files can't be dropped on it then: winit 0.30 doesn't take them)

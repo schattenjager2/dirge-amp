@@ -4364,6 +4364,27 @@ impl ApplicationHandler<remote::Open> for App {
     }
 }
 
+/// The event loop, on X11 wherever there's an X display, Wayland desktops
+/// included (through XWayland, which every one of them runs): winit's own
+/// Wayland backend takes no dropped files (as of 0.30), and a deck you
+/// can't drop a tape on isn't this deck. XWayland carries drags from
+/// Wayland apps (the file manager) to X11 windows. X11 also keeps the
+/// pop-out's place on top. DIRGE_WAYLAND=1 runs natively on Wayland
+/// anyway (no drops: Open With and the command line still load tapes).
+fn event_loop() -> EventLoop<remote::Open> {
+    let mut b = EventLoop::<remote::Open>::with_user_event();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        let native = std::env::var_os("DIRGE_WAYLAND").is_some_and(|v| v != "0");
+        let x = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
+        if x && !native {
+            b.with_x11();
+        }
+    }
+    b.build().expect("event loop")
+}
+
 /// The window's icon (the taskbar's, the window switcher's): the same
 /// picture as the desktop menu's (packaging/).
 fn window_icon() -> Option<winit::window::Icon> {
@@ -4458,7 +4479,7 @@ fn main() {
         return;
     }
     eprint!("{HELP}");
-    let el = EventLoop::<remote::Open>::with_user_event().build().expect("event loop");
+    let el = event_loop();
     el.set_control_flow(ControlFlow::Poll);
     // (Listening until the deck closes; the socket goes with it.)
     let _served = match launch {
