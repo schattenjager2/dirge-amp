@@ -28,6 +28,11 @@ build, so rebuilding updates it), a menu entry and its icon under
 from the menu there's no terminal, so what it would print there (a file it
 couldn't read, say) goes unseen.
 
+There is one deck: launching it again while it runs (the menu, Open With,
+the command line) hands the new files to the deck that's open, as if they
+were dropped on its window, and launching it with nothing brings that deck
+forward. `DIRGE_SEPARATE=1` opens a separate deck anyway.
+
 Accepts WAV, AIFF (and uncompressed AIFF-C), FLAC, ALAC (.m4a), MP3. AIFF is read by the
 program itself rather than the decoding library, whose AIFF reader (as of
 symphonia 0.5.5) reads 8 bytes past the sound data (a frame or two of the next

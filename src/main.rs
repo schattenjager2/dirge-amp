@@ -11,6 +11,7 @@ mod hist;
 mod card;
 mod labels;
 mod meters;
+mod remote;
 mod controller;
 mod audio;
 mod render;
@@ -4140,7 +4141,27 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<remote::Open> for App {
+    /// A later launch's files (see remote): in they go, as a drop onto the
+    /// window, and the deck comes forward (with none, it only comes
+    /// forward).
+    fn user_event(&mut self, _el: &ActiveEventLoop, open: remote::Open) {
+        if let Some(w) = &self.window {
+            w.set_minimized(false);
+            w.focus_window();
+            self.minimized = false;
+        }
+        if !open.is_empty() {
+            let now = Instant::now();
+            self.drops.extend(open);
+            // (Already gathered: no wait for more files to arrive.)
+            self.drop_at = now.checked_sub(Duration::from_millis(150)).unwrap_or(now);
+            self.drag_over = false;
+            self.drag_glow = 0.0;
+            self.dropped_at = Some(now);
+        }
+    }
+
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -4380,9 +4401,26 @@ fn main() {
             _ => paths.push(PathBuf::from(a)),
         }
     }
+    // One deck: a deck already running takes these files (or comes
+    // forward), and this launch is done.
+    let launch = remote::launch(&paths);
+    if let remote::Launch::HandedOver = launch {
+        eprintln!("dirge-amp: handed to the deck already running");
+        return;
+    }
     eprint!("{HELP}");
-    let el = EventLoop::new().expect("event loop");
+    let el = EventLoop::<remote::Open>::with_user_event().build().expect("event loop");
     el.set_control_flow(ControlFlow::Poll);
+    // (Listening until the deck closes; the socket goes with it.)
+    let _served = match launch {
+        remote::Launch::Deck(l) => {
+            let proxy = el.create_proxy();
+            Some(l.serve(move |open| {
+                let _ = proxy.send_event(open);
+            }))
+        }
+        _ => None,
+    };
     let mut app = App::new(canvas, paths);
     el.run_app(&mut app).expect("run");
 }
