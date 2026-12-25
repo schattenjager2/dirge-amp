@@ -445,10 +445,43 @@ fn bytes<T: Copy>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
+/// A shader: built into the program, and hot-reloaded from its file in
+/// the source tree (`shaders/`) while that's there to edit.
 struct Watched {
     path: PathBuf,
+    /// The copy built in, used when the source tree isn't on this machine
+    /// (a binary moved, installed or packaged).
+    builtin: &'static str,
     mtime: Option<SystemTime>,
+    loaded: bool,
 }
+
+impl Watched {
+    fn source(&self) -> Result<String, String> {
+        if !self.path.exists() {
+            return Ok(self.builtin.to_string());
+        }
+        std::fs::read_to_string(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+}
+
+/// The shaders, in pipeline order (see Renderer::build), as built in.
+const SHADERS: [(&str, &str); 14] = [
+    ("beam", include_str!("../shaders/beam.wgsl")),
+    ("gonio", include_str!("../shaders/gonio.wgsl")),
+    ("spectrum", include_str!("../shaders/spectrum.wgsl")),
+    ("present", include_str!("../shaders/present.wgsl")),
+    ("wave", include_str!("../shaders/wave.wgsl")),
+    ("overlay", include_str!("../shaders/overlay.wgsl")),
+    ("common", include_str!("../shaders/common.wgsl")),
+    ("meters", include_str!("../shaders/meters.wgsl")),
+    ("spectrogram", include_str!("../shaders/spectrogram.wgsl")),
+    ("overview", include_str!("../shaders/overview.wgsl")),
+    ("card", include_str!("../shaders/card.wgsl")),
+    ("bars", include_str!("../shaders/bars.wgsl")),
+    ("hist", include_str!("../shaders/hist.wgsl")),
+    ("art", include_str!("../shaders/art.wgsl")),
+];
 
 #[derive(Default)]
 struct Pipelines {
@@ -906,9 +939,9 @@ impl Renderer {
         let present_layout = pl(&[&present_bgl]);
         let overlay_layout = pl(&[&tex_bgl]);
 
-        let shaders = ["beam", "gonio", "spectrum", "present", "wave", "overlay", "common", "meters", "spectrogram", "overview", "card", "bars", "hist", "art"]
+        let shaders = SHADERS
             .iter()
-            .map(|n| Watched { path: shader_dir().join(format!("{n}.wgsl")), mtime: None })
+            .map(|&(n, builtin)| Watched { path: shader_dir().join(format!("{n}.wgsl")), builtin, mtime: None, loaded: false })
             .collect();
 
         let mut r = Self {
@@ -1044,8 +1077,9 @@ impl Renderer {
     pub fn check_reload(&mut self) {
         for i in 0..self.shaders.len() {
             let m = std::fs::metadata(&self.shaders[i].path).and_then(|m| m.modified()).ok();
-            if m.is_some() && m != self.shaders[i].mtime {
-                let first = self.shaders[i].mtime.is_none();
+            let first = !self.shaders[i].loaded;
+            if first || (m.is_some() && m != self.shaders[i].mtime) {
+                self.shaders[i].loaded = true;
                 self.shaders[i].mtime = m;
                 if i == COMMON {
                     // Shared material code: rebuild every panel that includes it.
@@ -1064,18 +1098,18 @@ impl Renderer {
 
     fn build(&mut self, which: usize) -> bool {
         let path = &self.shaders[which].path;
-        let mut src = match std::fs::read_to_string(path) {
+        let mut src = match self.shaders[which].source() {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("{}: {e}", path.display());
+                eprintln!("{e}");
                 return false;
             }
         };
         if PANELS.contains(&which) {
-            match std::fs::read_to_string(&self.shaders[COMMON].path) {
+            match self.shaders[COMMON].source() {
                 Ok(common) => src = common + &src,
                 Err(e) => {
-                    eprintln!("{}: {e}", self.shaders[COMMON].path.display());
+                    eprintln!("{e}");
                     return false;
                 }
             }

@@ -797,6 +797,9 @@ The last-used settings are saved to `~/.config/dirge-viz/settings.conf`
 
 Shaders in `shaders/` hot-reload on save while the app runs. A shader with an
 error is reported in the terminal and the last working version stays on screen.
+The shaders are also built into the program, so a binary moved off the machine
+it was built on (or installed, or packaged) runs without the source tree; it
+reads `shaders/` only where that folder is still there.
 
 - `beam.wgsl` — scope beam (time-integrated moving Gaussian spot) and persistence
 - `gonio.wgsl` — left panel graticules (goniometer, polar, phase, return map), correlation meter
