@@ -7,6 +7,10 @@
 //! behind), so a long tape's neighbours are ready first, and a jump moves
 //! the survey's attention with it. Each track's analysis is published in
 //! two stages: the envelope and loudness, then the band split.
+//!
+//! A track the deck is loading anyway (decoded for playback, and measured
+//! alongside) is claimed from the survey instead, and its measurements
+//! handed in as they come: no track is decoded or measured twice at once.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -41,13 +45,35 @@ struct Shared {
 
 pub struct Survey {
     shared: Arc<Shared>,
+    paths: Arc<Vec<PathBuf>>,
+    xo: Crossover,
+}
+
+/// Where a claimed track's measurements go (see Survey::claim).
+pub struct Sink {
+    shared: Arc<Shared>,
+    index: usize,
+}
+
+impl Sink {
+    /// Measured: its length, and the analysis so far (bands once they're
+    /// in).
+    pub fn ready(&self, frames: u64, rate: u32, loud: Arc<FileLoudness>) {
+        self.shared.slots.lock().unwrap()[self.index] = Slot::Ready { frames, rate, loud };
+    }
+
+    pub fn failed(&self) {
+        self.shared.slots.lock().unwrap()[self.index] = Slot::Failed;
+    }
 }
 
 /// Worker threads (the playing track's own analysis runs alongside).
 const WORKERS: usize = 3;
 
 impl Survey {
-    pub fn start(paths: Vec<PathBuf>, focus: usize, xo: Crossover) -> Self {
+    /// A survey of these tracks, not yet running: claim what's being loaded
+    /// first (see claim), then run.
+    pub fn new(paths: Vec<PathBuf>, focus: usize, xo: Crossover) -> Self {
         let n = paths.len();
         let shared = Arc::new(Shared {
             slots: Mutex::new(vec![Slot::Pending; n]),
@@ -56,9 +82,14 @@ impl Survey {
             stop: AtomicBool::new(false),
             working: AtomicUsize::new(0),
         });
-        let paths = Arc::new(paths);
+        Self { shared, paths: Arc::new(paths), xo }
+    }
+
+    /// Start the workers.
+    pub fn run(&self) {
+        let (n, xo) = (self.paths.len(), self.xo);
         for _ in 0..WORKERS.min(n) {
-            let (sh, paths) = (shared.clone(), paths.clone());
+            let (sh, paths) = (self.shared.clone(), self.paths.clone());
             std::thread::spawn(move || {
                 while let Some(i) = next_job(&sh) {
                     sh.working.fetch_add(1, Ordering::Relaxed);
@@ -80,7 +111,30 @@ impl Survey {
                 }
             });
         }
-        Self { shared }
+    }
+
+    /// Take track `i` off the survey's hands, for a loader that decodes and
+    /// measures it anyway: None if a worker has it already (or had).
+    pub fn claim(&self, i: usize) -> Option<Sink> {
+        let mut taken = self.shared.taken.lock().unwrap();
+        let t = taken.get_mut(i)?;
+        if *t {
+            return None;
+        }
+        *t = true;
+        Some(Sink { shared: self.shared.clone(), index: i })
+    }
+
+    /// Track `i`'s analysis, if it's measured through the band split at
+    /// this crossover: a loader needn't measure it again.
+    pub fn measured(&self, i: usize, xo: Crossover) -> Option<Arc<FileLoudness>> {
+        if xo != self.xo {
+            return None;
+        }
+        match self.get(i) {
+            Slot::Ready { loud, .. } if loud.has_bands() => Some(loud),
+            _ => None,
+        }
     }
 
     /// Workers busy with a track now (each holds that track decoded while

@@ -238,7 +238,7 @@ fn find_trigger<S: Frames + ?Sized>(track: &S, at: f64, search: f64) -> Option<f
 }
 
 /// Three-band crossover, like a DJ mixer's EQ split.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Crossover {
     pub low_hz: f32,
     pub high_hz: f32,

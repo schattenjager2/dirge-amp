@@ -525,7 +525,12 @@ struct Prep {
 }
 
 impl Prep {
-    fn spawn(index: usize, path: &std::path::Path, xo: analysis::Crossover) -> Self {
+    /// Decode and measure track `index` of the tape. With the tape's survey:
+    /// a track it hasn't taken yet is claimed, and its measurements handed
+    /// in; one it's measured already isn't measured again.
+    fn spawn(index: usize, path: &std::path::Path, xo: analysis::Crossover, survey: Option<&survey::Survey>) -> Self {
+        let sink = survey.and_then(|s| s.claim(index));
+        let known = survey.and_then(|s| s.measured(index, xo));
         let path = path.to_path_buf();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let (tx, track_rx) = channel();
@@ -557,21 +562,34 @@ impl Prep {
                     eprintln!("tempo analysis: {:.1} s, {}", t.elapsed().as_secs_f32(), result.0.text());
                     let _ = ttx.send(result);
                 });
-                // In stages, each sent as it's done, so the overview's dots
-                // don't wait for the band split or the histograms.
                 let t = Instant::now();
-                let mut loud = FileLoudness::analyze(&track);
-                let _ = ltx.send(loud.clone());
-                // The band split (the lanes', the waveform's) as it goes, a
-                // piece every PRINT_S, so they print in from the file's
-                // start rather than all at once after a wait.
-                let mut sent = Instant::now();
-                loud.compute_bands(&track, xo, |l| {
-                    if sent.elapsed().as_secs_f64() >= PRINT_S {
-                        let _ = ltx.send(l.clone());
-                        sent = Instant::now();
+                let (frames, rate) = (track.frames() as u64, track.sample_rate);
+                let mut loud = if let Some(known) = known {
+                    // The survey's measured it: all but the histograms.
+                    (*known).clone()
+                } else {
+                    // In stages, each sent as it's done, so the overview's
+                    // dots don't wait for the band split or the histograms.
+                    let mut loud = FileLoudness::analyze(&track);
+                    let _ = ltx.send(loud.clone());
+                    if let Some(s) = &sink {
+                        s.ready(frames, rate, Arc::new(loud.clone()));
                     }
-                });
+                    // The band split (the lanes', the waveform's) as it goes,
+                    // a piece every PRINT_S, so they print in from the file's
+                    // start rather than all at once after a wait.
+                    let mut sent = Instant::now();
+                    loud.compute_bands(&track, xo, |l| {
+                        if sent.elapsed().as_secs_f64() >= PRINT_S {
+                            let _ = ltx.send(l.clone());
+                            sent = Instant::now();
+                        }
+                    });
+                    if let Some(s) = &sink {
+                        s.ready(frames, rate, Arc::new(loud.clone()));
+                    }
+                    loud
+                };
                 let _ = ltx.send(loud.clone());
                 loud.hist = Some([
                     hist::Histogram::of_track(&track, hist::Scale::Linear),
@@ -581,6 +599,9 @@ impl Prep {
                 let _ = ltx.send(loud);
             }
             Err(e) => {
+                if let Some(s) = &sink {
+                    s.failed();
+                }
                 let _ = tx.send(Err(e));
             }
         });
@@ -1512,7 +1533,7 @@ impl App {
             self.loading = Some(b);
         } else if let Some(e) = self.tape.get(index) {
             eprintln!("loading {}", e.path.display());
-            self.loading = Some(Prep::spawn(index, &e.path, self.k.crossover()));
+            self.loading = Some(Prep::spawn(index, &e.path, self.k.crossover(), self.survey.as_ref()));
         }
     }
 
@@ -1573,7 +1594,7 @@ impl App {
                     self.tape = tape;
                     self.tape_level = None;
                     let paths = self.tape.iter().map(|e| e.path.clone()).collect();
-                    self.survey = Some(survey::Survey::start(paths, 0, self.k.crossover()));
+                    self.survey = Some(survey::Survey::new(paths, 0, self.k.crossover()));
                     self.ov_anchor = None;
                     self.needle_to = None;
                     self.mark = None;
@@ -1587,7 +1608,12 @@ impl App {
                     self.cur_track = None;
                     self.next = None;
                     self.cue = None;
+                    // (The first track is claimed from the survey as it
+                    // loads, before the survey's workers start.)
                     self.load(0);
+                    if let Some(sv) = &self.survey {
+                        sv.run();
+                    }
                 }
             }
         }
@@ -1623,7 +1649,7 @@ impl App {
             if winding || backwards || settled || held {
                 self.behind = Some(match self.prev.take_if(|p| p.index == i) {
                     Some(p) => p,
-                    None => Prep::spawn(i, &self.tape[i].path, self.k.crossover()),
+                    None => Prep::spawn(i, &self.tape[i].path, self.k.crossover(), self.survey.as_ref()),
                 });
             }
         }
@@ -1637,7 +1663,7 @@ impl App {
         if want < self.tape.len() && self.next.is_none() && (winding || settled || held) {
             self.next = Some(match self.prev.take_if(|p| p.index == want).or_else(|| self.spare.take_if(|p| p.index == want)) {
                 Some(p) => p,
-                None => Prep::spawn(want, &self.tape[want].path, self.k.crossover()),
+                None => Prep::spawn(want, &self.tape[want].path, self.k.crossover(), self.survey.as_ref()),
             });
         }
         if let (Some(n), Some(p)) = (&mut self.next, &self.player) {
