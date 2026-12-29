@@ -4,16 +4,21 @@ A music player for Linux that feels like a tape deck.
 
 ![dirge-amp in the Ice theme, with the goniometer and scope](docs/deck-ice.png)
 
-Drop in an album, a few files or a playlist. It plays through, gapless, and
-stops. There's no library and no queue.
+Drop an album folder, a few files or a playlist onto the window and the tracks
+are spliced together into one continuous tape. It plays through, gapless, and
+stops. Perfect for close listening to whole records while avoiding playlist
+anxiety.
 
-The tracks are spliced together into one long tape. Hold the arrow keys to
-wind through it, and you'll hear it run from one song straight into the next,
-forwards or back.
+Click and drag to grab the timeline and scratch, throw or cue by hand. Hold the
+arrow keys to wind through the tape, and it runs seamlessly from one song into
+the next. Hold space for a J-card view to select a tune.
 
-While it plays you get a goniometer, scope, spectrum, spectrogram and
-loudness meters, all drawn straight from the signal. You can also scratch,
-play backwards and change the speed.
+During playback you can view a goniometer, scope, spectrum, spectrogram,
+loudness meters and more, all drawn straight from the signal, in a variety of
+hardware-flavored themes.
+
+Audition tracks for DJ sets and build playlists on the fly by pressing `k` to
+keep. BPM is measured automatically and shows up on the file card.
 
 ![dirge-amp in the Stereo Pair theme, with the waveform timeline and bars](docs/deck-stereo-pair.png)
 
