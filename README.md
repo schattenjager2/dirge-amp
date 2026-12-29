@@ -983,3 +983,8 @@ reads `shaders/` only where that folder is still there.
   one running; `DIRGE_SOCKET=path` uses another socket for that
 - `DIRGE_WAYLAND=1` runs as a native Wayland window instead of through
   XWayland (files can't be dropped on it then: winit 0.30 doesn't take them)
+
+## License
+
+MIT, see [LICENSE](LICENSE). The embedded font, DejaVu Sans Mono, is under its
+own license: [assets/DejaVuSansMono-LICENSE](assets/DejaVuSansMono-LICENSE).
