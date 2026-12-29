@@ -22,7 +22,7 @@ only the level (raw unless you ask for a loudness match), the speed you set,
 a mono switch, and resampling where the output runs at another rate. The
 card says when any of these is on.
 
-![The same deck in the P31 theme, with RTA bars](docs/deck-p31-bars.png)
+![The Stereo Pair theme: the overview as a waveform coloured by frequency band, goniometer, RTA bars](docs/deck-stereo-pair.png)
 
 This is one person's daily player, built to taste and shared as is: it
 works nicely for me, your mileage may vary. It's written for Linux (X11,
